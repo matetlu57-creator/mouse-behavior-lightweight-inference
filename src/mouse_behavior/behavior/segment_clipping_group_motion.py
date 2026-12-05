@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from mouse_behavior.behavior.duration_policy import resolve_duration_policy
 from mouse_behavior.behavior.segment_clipping_common import (
     MAX_DURATION_S_BY_BEHAVIOR,
     _clip_multi_track_series,
@@ -19,6 +20,7 @@ from mouse_behavior.behavior.segment_clipping_common import (
     _resolve_fps,
     _resolve_parameters,
     _resolve_scale_cm_per_px,
+    normalize_behavior_key,
     qualify_clip_duration,
     update_segment_bounds,
 )
@@ -97,7 +99,10 @@ def refine_group_locomotion_segments(
 
     refined: list[dict[str, Any]] = []
     for event in events:
-        if event.get("canonical_behavior") != "group_locomotion":
+        if (
+            normalize_behavior_key(str(event.get("canonical_behavior") or event.get("behavior") or ""))
+            != "group_locomotion"
+        ):
             refined.append(copy.deepcopy(dict(event)))
             continue
         start = int(event["start_frame"])
@@ -374,11 +379,14 @@ def refine_isolation_segments(
     )
     refined: list[dict[str, Any]] = []
 
-    req_dur = getattr(params, "isolation_min_duration_s", min_duration_s)
+    if isinstance(min_duration_s, bool) or not math.isfinite(float(min_duration_s)) or float(min_duration_s) <= 0:
+        raise ValueError("min_duration_s must be a finite positive number")
+    policy_req_dur = float(resolve_duration_policy("isolation", parameters=params).required_s)
+    req_dur = max(policy_req_dur, float(min_duration_s))
     req_dist_cm = getattr(params, "isolation_distance_cm", isolation_distance_cm)
 
     for event in events:
-        if event.get("canonical_behavior") != "isolation":
+        if normalize_behavior_key(str(event.get("canonical_behavior") or event.get("behavior") or "")) != "isolation":
             refined.append(copy.deepcopy(dict(event)))
             continue
         start = int(event["start_frame"])
@@ -399,10 +407,12 @@ def refine_isolation_segments(
 
         obs_isolated_frames: list[int] = []
         obs_all_frames: list[int] = []
+        seen_frames: set[int] = set()
         for idx, row in enumerate(rows):
             fn = int(row.get("frame", row.get("source_frame", start + idx)))
-            if not (start <= fn < end):
+            if not (start <= fn < end) or fn in seen_frames:
                 continue
+            seen_frames.add(fn)
             det_map = _detection_map(row)
             if target_id not in det_map:
                 continue
@@ -419,6 +429,9 @@ def refine_isolation_segments(
                     other_dists.append(float(np.linalg.norm(c_target - c_other)))
             if other_dists and min(other_dists) >= iso_dist_px * 0.75:
                 obs_isolated_frames.append(fn)
+
+        obs_all_frames.sort()
+        obs_isolated_frames.sort()
 
         if not obs_all_frames:
             continue

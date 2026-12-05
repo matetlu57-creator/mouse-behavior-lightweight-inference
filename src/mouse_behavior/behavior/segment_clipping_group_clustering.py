@@ -20,6 +20,7 @@ from mouse_behavior.behavior.segment_clipping_common import (
     _resolve_fps,
     _resolve_parameters,
     _resolve_scale_cm_per_px,
+    normalize_behavior_key,
     qualify_clip_duration,
     update_segment_bounds,
 )
@@ -288,7 +289,10 @@ def refine_social_clustering_segments(
     sc_groups: dict[tuple[int, ...], list[tuple[int, dict[str, Any]]]] = {}
     passthrough: list[tuple[int, dict[str, Any]]] = []
     for pos, event in enumerate(events):
-        if event.get("canonical_behavior") != "social_clustering":
+        if (
+            normalize_behavior_key(str(event.get("canonical_behavior") or event.get("behavior") or ""))
+            != "social_clustering"
+        ):
             passthrough.append((pos, copy.deepcopy(dict(event))))
         else:
             key = tuple(sorted(int(m) for m in set(event.get("mouse_ids", ()))))
@@ -364,7 +368,10 @@ def refine_social_clustering_segments(
     all_items = sorted(passthrough + coalesced, key=lambda item: item[0])
     refined: list[dict[str, Any]] = []
     for _, event in all_items:
-        if event.get("canonical_behavior") != "social_clustering":
+        if (
+            normalize_behavior_key(str(event.get("canonical_behavior") or event.get("behavior") or ""))
+            != "social_clustering"
+        ):
             refined.append(event)
             continue
         start = int(event["start_frame"])

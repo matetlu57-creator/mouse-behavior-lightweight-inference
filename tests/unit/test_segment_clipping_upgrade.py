@@ -1092,3 +1092,213 @@ def test_refine_group_locomotion_caps_at_9s_and_isolation_caps_at_20s() -> None:
         )
         == []
     )
+
+
+def test_refine_behavior_segments_enforces_duration_gate_when_fine_cropping_disabled() -> None:
+    """enable_fine_cropping=False must still enforce min and max clip duration gates for all 15 behaviors."""
+    from mouse_behavior.behavior.segment_clipping_common import (
+        MAX_DURATION_S_BY_BEHAVIOR,
+        MIN_CLIP_DURATION_S_BY_BEHAVIOR,
+    )
+
+    fps = 30.0
+    binding = {"source_video": {"fps": fps, "frame_count": 1000}}
+    bad_events = []
+    good_events = []
+
+    for idx, (beh, (req_s, comp)) in enumerate(MIN_CLIP_DURATION_S_BY_BEHAVIOR.items()):
+        mids = list(range(1, MIN_PARTICIPANTS_BY_BEHAVIOR[beh] + 1))
+        exact_frames = max(1, int(round(req_s * fps)))
+        bad_frames = exact_frames if comp == ">" else max(1, exact_frames - 1)
+        good_frames = exact_frames + 1 if comp == ">" else exact_frames
+        base_extra = {"target_mouse_id": 1} if beh == "isolation" else {}
+
+        bad_events.append(
+            {
+                "event_id": f"{beh}_short_{idx}",
+                "canonical_behavior": beh,
+                "behavior": beh,
+                "mouse_ids": mids,
+                "start_frame": 0,
+                "end_frame": bad_frames,
+                "canonical_support_frame_intervals": [[0, bad_frames]],
+                **base_extra,
+            }
+        )
+        good_events.append(
+            {
+                "event_id": f"{beh}_valid_{idx}",
+                "canonical_behavior": beh,
+                "behavior": beh,
+                "mouse_ids": mids,
+                "start_frame": 0,
+                "end_frame": good_frames,
+                "canonical_support_frame_intervals": [[0, good_frames]],
+                **base_extra,
+            }
+        )
+
+    # Include user-reported 45-frame (1.5s) Isolation and over-cap events for all capped behaviors
+    bad_events.append(
+        {
+            "event_id": "iso_45f_bug",
+            "canonical_behavior": "isolation",
+            "behavior": "Isolation",
+            "mouse_ids": [1],
+            "target_mouse_id": 1,
+            "start_frame": 0,
+            "end_frame": 45,
+            "canonical_support_frame_intervals": [[0, 45]],
+        }
+    )
+    for beh, max_s in MAX_DURATION_S_BY_BEHAVIOR.items():
+        mids = list(range(1, MIN_PARTICIPANTS_BY_BEHAVIOR[beh] + 1))
+        over_frames = int(round(max_s * fps)) + 30
+        extra = {"target_mouse_id": 1} if beh == "isolation" else {}
+        bad_events.append(
+            {
+                "event_id": f"{beh}_over_cap",
+                "canonical_behavior": beh,
+                "behavior": beh,
+                "mouse_ids": mids,
+                "start_frame": 0,
+                "end_frame": over_frames,
+                "canonical_support_frame_intervals": [[0, over_frames]],
+                **extra,
+            }
+        )
+
+    refined, audit = refine_behavior_segments(
+        bad_events + good_events,
+        InMemoryTrackStore([]),
+        binding,
+        enable_huddle_sliding=False,
+        enable_fine_cropping=False,
+    )
+    assert [e["event_id"] for e in refined] == [e["event_id"] for e in good_events]
+    assert audit["rejected_below_min_duration"] == len(bad_events)
+
+
+def test_isolation_duration_min_override_duplicate_frames_and_display_label_bypasses() -> None:
+    """Verify isolation min_duration_s floor/override, duplicate frame dedup, and display-label gating."""
+    import pytest
+
+    from mouse_behavior.behavior.duration_policy import qualify_event_duration
+    from mouse_behavior.behavior.segment_clipping import refine_rearing_segments
+    from mouse_behavior.behavior.segment_clipping_common import (
+        is_process_boundary_closed,
+        qualify_clip_duration,
+    )
+
+    fps = 30.0
+    binding = {"source_video": {"fps": fps, "frame_count": 400}, "scale_px_per_cm": 10.0}
+    rows_11s = [_row(f, fps, [_det(1, (500.0, 500.0)), _det(2, (100.0, 100.0))]) for f in range(330)]
+    iso_11s = {
+        "event_id": "iso_11s",
+        "canonical_behavior": "isolation",
+        "behavior": "Isolation",
+        "mouse_ids": [1],
+        "target_mouse_id": 1,
+        "start_frame": 0,
+        "end_frame": 330,
+    }
+
+    # Stricter min_duration_s=12.0 must NOT be silently ignored by default HeuristicParameters
+    assert refine_isolation_segments([iso_11s], InMemoryTrackStore(rows_11s), binding, min_duration_s=12.0) == []
+
+    # Invalid min_duration_s raises ValueError
+    with pytest.raises(ValueError, match="min_duration_s"):
+        refine_isolation_segments([iso_11s], InMemoryTrackStore(rows_11s), binding, min_duration_s=0.0)
+
+    # Lowering parameters.isolation_min_duration_s or min_duration_s below 10.0s must NEVER allow <=10.0s
+    iso_9s = {**iso_11s, "event_id": "iso_9s", "end_frame": 270}
+    assert (
+        refine_isolation_segments(
+            [iso_9s],
+            InMemoryTrackStore(rows_11s[:270]),
+            binding,
+            parameters=HeuristicParameters(isolation_min_duration_s=1.0),
+            min_duration_s=1.0,
+        )
+        == []
+    )
+
+    # Duplicate frame rows for a 200-frame (6.67s) isolation must NOT inflate support over 10s
+    dup_rows = rows_11s[:200] + rows_11s[:200]
+    iso_short_dup = {**iso_11s, "event_id": "iso_dup", "end_frame": 200}
+    assert refine_isolation_segments([iso_short_dup], InMemoryTrackStore(dup_rows), binding) == []
+
+    # Display-label-only or blank canonical_behavior events must NOT bypass refiner or duration gates
+    display_only_iso_short = {
+        "event_id": "iso_display_short",
+        "behavior": "Isolation",
+        "mouse_ids": [1],
+        "target_mouse_id": 1,
+        "start_frame": 0,
+        "end_frame": 45,
+    }
+    assert refine_isolation_segments([display_only_iso_short], InMemoryTrackStore(rows_11s[:45]), binding) == []
+
+    zh_iso_short = {"event_id": "iso_zh_short", "behavior": "孤立", "mouse_ids": [1], "start_frame": 0, "end_frame": 300}
+    zh_iso_ok = {"event_id": "iso_zh_ok", "behavior": "孤立", "mouse_ids": [1], "start_frame": 0, "end_frame": 301}
+    assert qualify_event_duration(zh_iso_short, fps)["ok"] is False
+    assert qualify_clip_duration(zh_iso_short, fps)["ok"] is False
+    assert qualify_event_duration(zh_iso_ok, fps)["ok"] is True
+    assert qualify_clip_duration(zh_iso_ok, fps)["ok"] is True
+
+    blank_canon_iso = {
+        "event_id": "iso_blank_canon",
+        "canonical_behavior": "",
+        "behavior": "Isolation",
+        "mouse_ids": [1],
+        "start_frame": 0,
+        "end_frame": 301,
+    }
+    assert qualify_event_duration(blank_canon_iso, fps)["ok"] is True
+    assert qualify_clip_duration(blank_canon_iso, fps)["ok"] is True
+    assert is_process_boundary_closed({**display_only_iso_short, "process_boundary_status": {"clipped_by_inference_window": True}}) is False
+
+    # Other refiners must also reject display-label-only short events instead of passing them through
+    assert (
+        refine_rearing_segments(
+            [{"event_id": "rear_disp_short", "behavior": "Rearing", "mouse_ids": [1], "start_frame": 0, "end_frame": 5}],
+            InMemoryTrackStore(rows_11s[:5]),
+            binding,
+        )
+        == []
+    )
+    assert (
+        refine_dispersal_segments(
+            [{"event_id": "disp_disp_short", "behavior": "Dispersal", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 60}],
+            InMemoryTrackStore(rows_11s[:60]),
+            binding,
+        )
+        == []
+    )
+    assert (
+        refine_social_clustering_segments(
+            [{"event_id": "sc_disp_short", "behavior": "Social clustering", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 60}],
+            InMemoryTrackStore(rows_11s[:60]),
+            binding,
+        )
+        == []
+    )
+    assert (
+        refine_group_locomotion_segments(
+            [{"event_id": "gl_disp_short", "behavior": "Group locomotion", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 60}],
+            InMemoryTrackStore(rows_11s[:60]),
+            binding,
+        )
+        == []
+    )
+    out_hud, _ = huddle_output_events(
+        [{"event_id": "hud_disp_short", "behavior": "Huddling", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 60}],
+        InMemoryTrackStore(rows_11s[:60]),
+        binding,
+        {"cm_per_pixel": 0.1},
+    )
+    assert out_hud == []
+
+    # Invalid max_duration_s in refine_dispersal_segments raises ValueError
+    with pytest.raises(ValueError, match="max_duration_s"):
+        refine_dispersal_segments([], InMemoryTrackStore([]), binding, max_duration_s=-1.0)

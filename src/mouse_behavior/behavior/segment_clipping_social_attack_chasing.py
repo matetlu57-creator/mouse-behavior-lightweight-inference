@@ -11,6 +11,7 @@ import numpy as np
 
 from mouse_behavior.behavior.duration_policy import qualify_event_duration, resolve_duration_policy
 from mouse_behavior.behavior.segment_clipping_common import (
+    MIN_CLIP_DURATION_S_BY_BEHAVIOR,
     _detection_map,
     _extract_box_px,
     _extract_center_px,
@@ -23,6 +24,7 @@ from mouse_behavior.behavior.segment_clipping_common import (
     _resolve_video_info,
     endpoints_fully_observed,
     normalize_behavior_key,
+    qualify_clip_duration,
     update_segment_bounds,
 )
 from mouse_behavior.behavior.segment_clipping_social_approach import _smoothed_track_kinematics
@@ -1544,8 +1546,8 @@ def discover_id_switch_chasing_candidates(
     fmap = idx["fmap"]
     vel = idx["vel"]
     all_frames = idx["all_frames"]
-    del parameters
-    eff_req_s = max(float(min_duration_s), 0.7)
+    params = _resolve_parameters(binding, parameters)
+    eff_req_s = max(float(min_duration_s), MIN_CLIP_DURATION_S_BY_BEHAVIOR["chasing"][0])
     frame_min_cv = min(0.78, float(min_vel_alignment_cos))
     frame_min_cp = min(0.65, float(min_pursuit_cos))
 
@@ -1800,6 +1802,8 @@ def discover_id_switch_chasing_candidates(
             ts,
         ) or [[ts, ts + 1]]
         attach_social_roles(ev, "chase", onset_chaser, onset_chased, onset_supp)
+        if not qualify_clip_duration(ev, fps, parameters=params)["ok"]:
+            continue
         if not endpoints_fully_observed(store, ev, info):
             continue
         out.append(ev)
@@ -1839,7 +1843,11 @@ def discover_fight_ball_attack_episodes(
     all_frames = idx["all_frames"]
     rows_by_frame = idx["rows_by_frame"]
     params = _resolve_parameters(binding, parameters)
-    eff_req_s = max(float(min_duration_s), float(resolve_duration_policy("attack", parameters=params).required_s))
+    eff_req_s = max(
+        float(min_duration_s),
+        MIN_CLIP_DURATION_S_BY_BEHAVIOR["attack"][0],
+        float(resolve_duration_policy("attack", parameters=params).required_s),
+    )
     max_span_frames = max(int(round(eff_req_s * fps)) + 4, int(round(max_duration_s * fps)))
 
     # 1. Seed frames where a merged detection expands to >= min_area_ratio * median single-mouse box area.
@@ -2127,6 +2135,8 @@ def discover_fight_ball_attack_episodes(
             "attack_active_frames": int(len(any_obs_frames)),
         }
         attach_social_roles(ev, "attack", attacker_id, victim_id, onset_supp)
+        if not qualify_clip_duration(ev, fps, parameters=params)["ok"]:
+            continue
         if not endpoints_fully_observed(store, ev, info):
             continue
         qual = max_ar * 12.0 + n_huge * 2.0 + max(h_pk, c_pk) * 0.25 + churn * 3.0

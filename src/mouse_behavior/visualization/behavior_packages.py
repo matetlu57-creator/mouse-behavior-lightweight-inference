@@ -10,6 +10,7 @@ import math
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from numbers import Real
 from pathlib import Path
@@ -22,7 +23,7 @@ from mouse_behavior.evaluation.segment_export import _sha256, _verify_video, _wr
 from mouse_behavior.behavior.individual_rules import INDIVIDUAL_RULE_REVISION
 from mouse_behavior.behavior.duration_policy import require_event_duration
 from mouse_behavior.behavior.event_boundaries import EventBoundary
-from mouse_behavior.behavior.segment_clipping_common import qualify_clip_duration
+from mouse_behavior.behavior.segment_clipping_common import normalize_behavior_key, qualify_clip_duration
 from mouse_behavior.evaluation.group_event_rules import GROUP_RULE_REVISION
 from mouse_behavior.evaluation.confirmed_rules import policy_receipt
 from mouse_behavior.evaluation.exported_dataset_models import HeuristicParameters
@@ -55,7 +56,7 @@ def _require_package_event_duration(
     binding: dict | None = None,
 ) -> dict:
     """Enforce standalone event duration, honoring trusted binding clip-duration policy."""
-    if isinstance(binding, dict) and binding.get("clipping_duration_policy") == "calibrated_clip_v1":
+    if isinstance(binding, Mapping) and binding.get("clipping_duration_policy") == "calibrated_clip_v1":
         diag = qualify_clip_duration(event, fps, parameters=parameters, enforce_max_duration=True)
         if not diag["ok"]:
             raise ValueError(
@@ -660,7 +661,7 @@ def huddle_output_events(
     confirmation = max(1, int(math.ceil(separation_s * fps - 1e-9)))
     result, audit, seen = [], [], set()
     for parent in events:
-        if parent["canonical_behavior"] != "huddle":
+        if normalize_behavior_key(str(parent.get("canonical_behavior") or parent.get("behavior") or "")) != "huddle":
             result.append(copy.deepcopy(parent))
             continue
         low, high = parent["start_frame"], parent["end_frame"]
@@ -780,7 +781,7 @@ def huddle_output_events(
                     cur = cs + 1 + int(next_ep[0])
             for start, end in sub_intervals:
                 support = spatial[start:end]
-                if (end-start)/fps + 1e-12 < minimum or support.sum()/fps + 1e-12 < minimum:
+                if (end-start)/fps < minimum or support.sum()/fps + 1e-12 < minimum:
                     rejected.append(dict(start_frame=low+start, end_frame=low+end,
                                          measured_compact_seconds=float(support.sum()/fps)))
                     continue
@@ -831,8 +832,11 @@ def huddle_output_events(
     # additional review clip for the same fully contained group process.
     retained = []
     for event in result:
-        larger = next((other for other in result if event["canonical_behavior"] == "huddle"
-                       and other["canonical_behavior"] == "huddle"
+        ev_is_huddle = (
+            normalize_behavior_key(str(event.get("canonical_behavior") or event.get("behavior") or "")) == "huddle"
+        )
+        larger = next((other for other in result if ev_is_huddle
+                       and normalize_behavior_key(str(other.get("canonical_behavior") or other.get("behavior") or "")) == "huddle"
                        and set(event["mouse_ids"]) < set(other["mouse_ids"])
                        and other["start_frame"] <= event["start_frame"]
                        and event["end_frame"] <= other["end_frame"]), None)

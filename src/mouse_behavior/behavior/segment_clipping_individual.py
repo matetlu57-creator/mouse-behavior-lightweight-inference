@@ -59,7 +59,7 @@ def refine_rearing_segments(
     )
     refined: list[dict[str, Any]] = []
     for event in events:
-        if event.get("canonical_behavior") != "rearing":
+        if normalize_behavior_key(str(event.get("canonical_behavior") or event.get("behavior") or "")) != "rearing":
             refined.append(copy.deepcopy(dict(event)))
             continue
         start = int(event["start_frame"])
@@ -239,8 +239,8 @@ def refine_static_segments(
     speed_gate = min(default_motion_thresh, float(max_mean_speed_cm_s)) if max_mean_speed_cm_s < default_motion_thresh else default_motion_thresh
 
     for event in events:
-        c_beh = str(event.get("canonical_behavior") or event.get("behavior") or "").lower()
-        if c_beh not in {"static", "stationary"}:
+        c_beh = normalize_behavior_key(str(event.get("canonical_behavior") or event.get("behavior") or ""))
+        if c_beh != "static":
             refined.append(copy.deepcopy(dict(event)))
             continue
         start = int(event["start_frame"])
@@ -394,7 +394,7 @@ def refine_locomotion_segments(
     snap_frames = max(0, int(round(snap_head_tail_s * fps)))
 
     for event in events:
-        c_beh = str(event.get("canonical_behavior") or event.get("behavior") or "").lower()
+        c_beh = normalize_behavior_key(str(event.get("canonical_behavior") or event.get("behavior") or ""))
         if c_beh != "locomotion":
             refined.append(copy.deepcopy(dict(event)))
             continue

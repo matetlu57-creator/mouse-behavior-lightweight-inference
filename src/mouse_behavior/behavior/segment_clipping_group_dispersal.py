@@ -9,13 +9,14 @@ from typing import Any
 
 import numpy as np
 
-from mouse_behavior.behavior.duration_policy import qualify_event_duration
 from mouse_behavior.behavior.segment_clipping_common import (
     _detection_map,
     _extract_center_px,
     _resolve_fps,
     _resolve_parameters,
     _resolve_scale_cm_per_px,
+    normalize_behavior_key,
+    qualify_clip_duration,
     update_segment_bounds,
 )
 from mouse_behavior.evaluation.exported_dataset_models import HeuristicParameters
@@ -106,6 +107,9 @@ def refine_dispersal_segments(
     eff_min_duration_s = (
         float(params.dispersal_min_duration_s) if min_duration_s == 5.0 else float(min_duration_s)
     )
+    if max_duration_s is not None:
+        if isinstance(max_duration_s, bool) or not math.isfinite(float(max_duration_s)) or float(max_duration_s) <= 0:
+            raise ValueError("max_duration_s must be None or a finite positive number")
     eff_max_duration_s = float(max_duration_s) if max_duration_s is not None else None
     max_frames = (
         max(1, int(math.floor(eff_max_duration_s * fps + 1e-9)))
@@ -136,7 +140,10 @@ def refine_dispersal_segments(
 
     refined: list[dict[str, Any]] = []
     for event in events:
-        if event.get("canonical_behavior") != "dispersal":
+        if (
+            normalize_behavior_key(str(event.get("canonical_behavior") or event.get("behavior") or ""))
+            != "dispersal"
+        ):
             refined.append(copy.deepcopy(dict(event)))
             continue
         start = int(event["start_frame"])
@@ -421,7 +428,7 @@ def refine_dispersal_segments(
                         continue
 
         dur_s = (new_e - new_s) / fps
-        if dur_s <= eff_min_duration_s:
+        if dur_s <= eff_min_duration_s + 1e-9:
             continue
         if eff_max_duration_s is not None and dur_s > eff_max_duration_s + 1e-9:
             continue
@@ -430,6 +437,11 @@ def refine_dispersal_segments(
         if departing_subset is not None:
             cropped["departing_mouse_ids"] = departing_subset
             cropped["mouse_ids"] = list(mids)
-        if qualify_event_duration(cropped, fps, parameters=params)["ok"]:
+        if qualify_clip_duration(
+            cropped,
+            fps,
+            parameters=params,
+            enforce_max_duration=(eff_max_duration_s is not None),
+        )["ok"]:
             refined.append(cropped)
     return refined

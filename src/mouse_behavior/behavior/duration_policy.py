@@ -55,6 +55,7 @@ def resolve_duration_policy(behavior: str, *, parameters: HeuristicParameters | 
         "attackreview": "attack_review",
         "dispersalreview": "dispersal_review",
         "爬墙": "rearing",
+        "孤立": "isolation",
     }.get(canonical, canonical)
     individual, social, group = DEFAULT_INDIVIDUAL_CONFIG, DEFAULT_SOCIAL_HEURISTIC_CONFIG, DEFAULT_GROUP_HEURISTIC_CONFIG
     defaults = HeuristicParameters()
@@ -142,7 +143,10 @@ def qualify_event_duration(event: Mapping, fps: float, *, parameters: HeuristicP
     if not isinstance(event, Mapping):
         return result
     try:
-        policy = resolve_duration_policy(event.get("canonical_behavior", event.get("behavior")), parameters=parameters)
+        raw_behavior = event.get("canonical_behavior")
+        if raw_behavior is None or (isinstance(raw_behavior, str) and not raw_behavior.strip()):
+            raw_behavior = event.get("behavior")
+        policy = resolve_duration_policy(raw_behavior, parameters=parameters)
         if policy.behavior in {"grooming", "rearing"} and "posture_engine" in event:
             if event["posture_engine"] != "v3_decoupled":
                 raise ValueError(f"unknown posture_engine: {event['posture_engine']!r}")

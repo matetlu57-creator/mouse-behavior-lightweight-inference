@@ -108,14 +108,24 @@ def refine_behavior_segments(
         "rejected_insufficient_participants": 0,
         "rejected_below_min_duration": 0,
     }
-    if enable_huddle_sliding and scale is not None and any(e.get("canonical_behavior") == "huddle" for e in current):
+    if (
+        enable_huddle_sliding
+        and scale is not None
+        and any(
+            normalize_behavior_key(str(e.get("canonical_behavior") or e.get("behavior") or "")) == "huddle"
+            for e in current
+        )
+    ):
         current, huddle_audit = refine_huddle_segments(current, store, binding, scale)
         audit["huddle_audit"] = huddle_audit
 
     if (
         enable_approach_requalification
         and scale is not None
-        and any(e.get("canonical_behavior") == "approach" for e in current)
+        and any(
+            normalize_behavior_key(str(e.get("canonical_behavior") or e.get("behavior") or "")) == "approach"
+            for e in current
+        )
     ):
         current, approach_audit = refine_approach_segments(
             current,
@@ -162,7 +172,7 @@ def refine_behavior_segments(
         if len(event_participant_ids(ev)) < min_participants_for_behavior(beh):
             audit["rejected_insufficient_participants"] += 1
             continue
-        if enable_fine_cropping and not qualify_clip_duration(ev, fps_val, parameters=eff_params)["ok"]:
+        if not qualify_clip_duration(ev, fps_val, parameters=eff_params)["ok"]:
             audit["rejected_below_min_duration"] += 1
             continue
         filtered.append(ev)

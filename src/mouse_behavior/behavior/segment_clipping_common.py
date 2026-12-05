@@ -108,8 +108,10 @@ _BEHAVIOR_ALIASES: dict[str, str] = {
     "locomotion": "locomotion",
     "grooming": "grooming",
     "rearing": "rearing",
+    "爬墙": "rearing",
     "posture_review": "rearing",
     "isolation": "isolation",
+    "孤立": "isolation",
 }
 
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])([A-Z])")
@@ -662,7 +664,7 @@ def endpoints_fully_observed(
 def is_process_boundary_closed(event: Mapping[str, Any]) -> bool:
     """Verify that a behavior segment has rule-closed boundaries without window truncation."""
     status = event.get("process_boundary_status") or {}
-    canonical = str(event.get("canonical_behavior", ""))
+    canonical = normalize_behavior_key(str(event.get("canonical_behavior") or event.get("behavior") or ""))
     if canonical == "approach":
         if status:
             return bool(
