@@ -89,8 +89,13 @@ from mouse_behavior.evaluation.exported_dataset_config import (
 
 EXPORTED_DATASET_SOURCE_FILES = (
     'src/mouse_behavior/behavior/collective_state.py',
+    'src/mouse_behavior/behavior/duration_policy.py',
+    'src/mouse_behavior/behavior/event_boundaries.py',
     'src/mouse_behavior/behavior/individual_rules.py',
+    'src/mouse_behavior/behavior/posture_measurements.py',
+    'src/mouse_behavior/behavior/posture_rules.py',
     'src/mouse_behavior/behavior/reviewed_comparisons.py',
+    'src/mouse_behavior/behavior/segment_clipping_common.py',
     'src/mouse_behavior/behavior/static_rule.py',
     'src/mouse_behavior/config.py',
     'src/mouse_behavior/evaluation/__init__.py',
