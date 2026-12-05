@@ -720,9 +720,15 @@ def detect_individual_motion(stats: MotionWindowStats, cfg: MotionThresholds) ->
         and not stats.grooming_evidence
     )
     if stats.grooming_evidence:
+        if stats.duration_s < 0.3:
+            return BehaviorDecision(Level.INDIVIDUAL, MotionLabel.UNKNOWN.value, (stats.mouse_id,),
+                                    evidence={"speed_cm_s": speed})
         return BehaviorDecision(Level.INDIVIDUAL, MotionLabel.GROOMING.value, (stats.mouse_id,), 1.0,
                                 evidence={"speed_cm_s": speed})
     if stats.rearing_evidence:
+        if stats.duration_s < 0.5:
+            return BehaviorDecision(Level.INDIVIDUAL, MotionLabel.UNKNOWN.value, (stats.mouse_id,),
+                                    evidence={"speed_cm_s": speed})
         return BehaviorDecision(Level.INDIVIDUAL, MotionLabel.REARING.value, (stats.mouse_id,), 1.0,
                                 evidence={"speed_cm_s": speed})
     if locomotion and static:
@@ -806,7 +812,7 @@ def social_candidates_from_pair(
     #     candidates.append(_social_decision(SocialLabel.FOLLOWING, *pair,
     #         {"distance_cm": stats.center_distance_cm,
     #          "heading_similarity": stats.heading_similarity}))
-    if (stats.duration_s >= cfg.approach_min_duration_s
+    if (stats.duration_s > cfg.approach_min_duration_s
             and stats.actor_motion == MotionLabel.LOCOMOTION.value
             and stats.center_distance_cm <= cfg.approach_final_distance_cm
             and stats.center_distance_cm >= cfg.approach_min_end_distance_cm
@@ -831,7 +837,7 @@ def detect_attack(
 ) -> Optional[BehaviorDecision]:
     stats.validate()
     cfg.validate()
-    if not stats.body_contact:
+    if not stats.body_contact or stats.duration_s < 0.15:
         return None
     evidence = (
         stats.rapid_closing, stats.pounce_or_bite, stats.entanglement,
@@ -894,7 +900,7 @@ def collective_candidates_from_group(
                       "inward_motion_fraction": stats.inward_motion_fraction}))
     prior_cluster = stats.previous_collective_label in {
         CollectiveLabel.HUDDLING.value, CollectiveLabel.SOCIAL_CLUSTERING.value}
-    dispersal = (stats.duration_s >= cfg.dispersal_min_duration_s and prior_cluster
+    dispersal = (stats.duration_s > cfg.dispersal_min_duration_s and prior_cluster
         and stats.moving_fraction >= cfg.dispersal_min_moving_fraction
         and stats.nnd_slope_cm_s >= cfg.dispersal_min_nnd_slope_cm_s
         and stats.group_radius_slope_cm_s >= cfg.dispersal_min_radius_slope_cm_s
@@ -908,7 +914,7 @@ def collective_candidates_from_group(
                       and stats.group_radius_slope_cm_s > cfg.clustering_max_radius_slope_cm_s
                       and stats.nnd_slope_cm_s < cfg.dispersal_min_nnd_slope_cm_s
                       and stats.group_radius_slope_cm_s < cfg.dispersal_min_radius_slope_cm_s)
-    group_move = (stats.duration_s >= cfg.group_locomotion_min_duration_s
+    group_move = (stats.duration_s > cfg.group_locomotion_min_duration_s
         and stats.median_neighbor_distance_cm <= cfg.group_locomotion_max_neighbor_distance_cm
         and stats.moving_fraction >= cfg.group_locomotion_min_moving_fraction
         and stats.direction_coherence >= cfg.group_locomotion_min_coherence
@@ -940,7 +946,7 @@ def detect_isolation(
     stats: IsolationWindowStats, cfg: CollectiveThresholds
 ) -> Optional[BehaviorDecision]:
     cfg.validate()
-    if (stats.duration_s >= max(cfg.isolation_min_duration_s, 10.0)
+    if (stats.duration_s > max(cfg.isolation_min_duration_s, 10.0)
             and np.isfinite(stats.min_distance_to_any_mouse_cm)
             and stats.min_distance_to_any_mouse_cm >= cfg.isolation_min_distance_cm):
         return BehaviorDecision(Level.COLLECTIVE, CollectiveLabel.ISOLATION.value,

@@ -382,6 +382,7 @@ def predict_features(
                  if parameters.confirmed_rules_v1 > 0
                  else parameters.pair_min_duration_s),
                 fps,
+                strict=(parameters.confirmed_rules_v1 > 0),
             ),
             "attack": attack_score,
             "nose_head_contact": _qualifying_score(
@@ -708,8 +709,9 @@ def predict_features(
         track_ids,
         fps=fps,
         minimum_seconds=parameters.group_locomotion_min_duration_s,
-            max_gap_seconds=parameters.locomotion_stop_gap_s,
-            min_member_support_fraction=parameters.group_locomotion_min_moving_fraction,
+        strict_duration=True,
+        max_gap_seconds=parameters.locomotion_stop_gap_s,
+        min_member_support_fraction=parameters.group_locomotion_min_moving_fraction,
     )
     dispersal_groups = _dispersal_scores(features, parameters, locomotion)
     if parameters.clustering_motion_max_distance_cm > 0.0:
@@ -945,10 +947,8 @@ def predict_features(
         values = identity_scores[str(track_id)]
         minimum_isolation_seconds = max(parameters.isolation_min_duration_s, 10.0)
         values["isolation"] = _qualifying_score(
-            isolation_durations[slot], minimum_isolation_seconds, fps
+            isolation_durations[slot], minimum_isolation_seconds, fps, strict=True
         )
-        if parameters.confirmed_rules_v1 > 0 and isolation_durations[slot] <= minimum_isolation_seconds:
-            values["isolation"] = 0.0
         if parameters.confirmed_rules_v1 <= 0 and track_id in legacy_collective_member_ids:
             values["isolation"] = 0.0
     group_scores: dict[str, dict[str, float]] = {}

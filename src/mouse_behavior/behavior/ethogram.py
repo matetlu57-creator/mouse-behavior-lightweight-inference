@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -18,6 +19,16 @@ from .social_fsm import build_semantic_pair_signals
 from .individual_rules import DEFAULT_INDIVIDUAL_CONFIG, individual_rule_masks
 
 LOGGER = logging.getLogger("mouse_behavior.lightweight_behavior_inference")
+
+
+def _min_duration_frames(
+    min_duration_seconds: float, fps: float, *, strict: bool = False
+) -> int:
+    """Convert a duration gate to the minimum required frame count without rounding down."""
+    scaled = max(float(min_duration_seconds), 0.0) * max(float(fps), 1e-9)
+    if strict:
+        return max(int(math.floor(scaled + 1e-9)) + 1, 1)
+    return max(int(math.ceil(scaled - 1e-9)), 1)
 
 
 def _frame_member_ids(
@@ -585,11 +596,12 @@ def _event_rows_from_mask(
     short_event_padding_seconds: float = 0.0,
     short_event_max_duration_seconds: float = 0.0,
     event_recovery: str | None = None,
+    strict_duration: bool = False,
 ) -> list[dict[str, Any]]:
     mask = np.asarray(mask, dtype=bool)
     if mask.size == 0:
         return []
-    min_frames = max(int(round(float(min_duration_seconds) * fps)), 1)
+    min_frames = _min_duration_frames(min_duration_seconds, fps, strict=strict_duration)
     gap_frames = max(int(round(float(fill_gap_seconds) * fps)), 0)
     score_values = np.asarray(score if score is not None else mask.astype(float), dtype=float)
     actor_values = np.asarray(
@@ -2648,9 +2660,9 @@ def _extended_individual_and_group_events(
         ),
         0.0,
     )
-    huddle_min_duration_frames = max(
-        int(round(huddle_min_duration_seconds * analysis_fps)),
-        1,
+    huddle_min_duration_frames = _min_duration_frames(
+        huddle_min_duration_seconds,
+        analysis_fps,
     )
     huddle_fill_gap_seconds = max(
         float(group_cfg.get("huddle_fill_gap_seconds", group_cfg.get("fill_gap_seconds", 5.0))),
@@ -2813,9 +2825,10 @@ def _extended_individual_and_group_events(
         raw_isolation_members_by_frame,
         frames=frames,
         mice=mice,
-        min_duration_frames=max(
-            int(round(isolation_min_duration_seconds * analysis_fps)),
-            1,
+        min_duration_frames=_min_duration_frames(
+            isolation_min_duration_seconds,
+            analysis_fps,
+            strict=True,
         ),
         max_gap_frames=max(
             int(round(float(group_cfg.get("isolation_fill_gap_seconds", 0.20)) * analysis_fps)),
@@ -2881,9 +2894,9 @@ def _extended_individual_and_group_events(
                 min_overlap_fraction=float(
                     group_cfg.get("huddle_event_min_overlap_fraction", 0.75)
                 ),
-                min_member_duration_frames=max(
-                    int(round(huddle_min_duration_seconds * analysis_fps)),
-                    1,
+                min_member_duration_frames=_min_duration_frames(
+                    huddle_min_duration_seconds,
+                    analysis_fps,
                 ),
             )
         else:
@@ -2907,13 +2920,9 @@ def _extended_individual_and_group_events(
                     min_duration_seconds=(
                         huddle_min_duration_seconds
                         if behavior == "huddle"
-                        else float(
-                            group_cfg.get(
-                                f"{behavior}_min_duration_seconds",
-                                group_cfg["confirm_seconds"],
-                            )
-                        )
+                        else isolation_min_duration_seconds
                     ),
+                    strict_duration=(behavior == "isolation"),
                     fill_gap_seconds=(
                         huddle_fill_gap_seconds
                         if behavior == "huddle"
@@ -2959,13 +2968,16 @@ def _extended_individual_and_group_events(
         mask = np.asarray(dynamic["masks"][behavior], dtype=bool)
         score = np.asarray(dynamic["scores"][behavior], dtype=float)
         members_by_frame = list(dynamic["members_by_frame"][behavior])
+        strict_group = behavior in {"group_locomotion", "dispersal"}
         segments = _identity_continuous_huddle_segments(
             mask,
             members_by_frame,
             max_gap_frames=max(int(round(fill_gap_seconds * analysis_fps)), 0),
             min_shared_members=2,
             min_overlap_fraction=0.50,
-            min_member_duration_frames=max(int(round(minimum_seconds * analysis_fps)), 1),
+            min_member_duration_frames=_min_duration_frames(
+                minimum_seconds, analysis_fps, strict=strict_group
+            ),
         )
         for segment_index, (segment_mask, segment_members) in enumerate(segments):
             events.extend(
@@ -2981,6 +2993,7 @@ def _extended_individual_and_group_events(
                     target_id=np.full(frames, -1),
                     pair_key="group",
                     min_duration_seconds=minimum_seconds,
+                    strict_duration=strict_group,
                     fill_gap_seconds=fill_gap_seconds,
                     event_scope="group",
                     member_ids_by_frame=segment_members,

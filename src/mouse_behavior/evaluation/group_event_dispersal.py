@@ -143,8 +143,9 @@ def _dispersal_process(distances: np.ndarray, visible: np.ndarray, compact: np.n
     # Historical explicit checkpoint mode is available for old receipts only.
     # The canonical path requires a measured checkpoint strictly AFTER5s and
     # a genuine motion process longer than5s, with no quiet-tail padding.
-    first_check = start + (int(np.floor(5.0 * fps + 1e-9)) + 1
-                           if extend_actual_motion else int(np.ceil(5.0 * fps - 1e-9)))
+    min_dispersal_s = max(float(p.dispersal_min_duration_s), 5.0)
+    first_check = start + (int(np.floor(min_dispersal_s * fps + 1e-9)) + 1
+                           if extend_actual_motion else int(np.ceil(min_dispersal_s * fps - 1e-9)))
     checkpoints = range(first_check, len(visible)) if extend_actual_motion else (first_check,)
     seen_confirmations = set()
     first_confirmation = None
@@ -170,14 +171,14 @@ def _dispersal_process(distances: np.ndarray, visible: np.ndarray, compact: np.n
                 centers, observed, start, endpoint, leaving, fps,
                 minimum_outward_speed_cm_s=minimum_outward_speed_cm_s,
                 pause_max_s=pause_max_s, velocity_cm_s=member_velocity_cm_s,
-                minimum_duration_s=p.dispersal_min_duration_s,
+                minimum_duration_s=min_dispersal_s,
                 member_starts=joins, origin_points=origins[joins <= endpoint],
             )
         if phase.any():
             boundaries = np.flatnonzero(phase)
             # Both the confirmation delay and actual process span are measured
             # from observed motion onset, not an earlier quiet origin frame.
-            if extend_actual_motion and (endpoint - int(boundaries[0])) / fps <= 5.0:
+            if extend_actual_motion and (endpoint - int(boundaries[0])) / fps <= min_dispersal_s:
                 continue
             if np.count_nonzero(joins <= boundaries[-1]) < 3:
                 continue

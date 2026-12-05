@@ -1100,7 +1100,7 @@ def individual_rule_masks(
     masks["rearing"] = _enforce_observation_bound(
         masks["rearing"], observed, posture_bridged, "rearing")
     masks["stationary"] = _enforce_observation_bound(
-        _qualify(stationary & ~posture, 0.0, fps),
+        _qualify(stationary & ~posture, config.static_min_duration_s, fps),
         observed, stationary_bridged, "stationary",
     )
     masks["locomotion"] = _enforce_observation_bound(

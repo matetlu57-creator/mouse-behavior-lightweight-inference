@@ -351,11 +351,16 @@ def _toward_cosine(vector: np.ndarray, offset: np.ndarray) -> np.ndarray:
     return np.clip(cosine, -1.0, 1.0)
 
 
-def _single_bout_mask(mask: np.ndarray, fps: float, minimum_seconds: float) -> np.ndarray:
+def _single_bout_mask(
+    mask: np.ndarray, fps: float, minimum_seconds: float, *, strict: bool = False
+) -> np.ndarray:
     """Keep only individual continuous bouts meeting the event minimum."""
     values = np.asarray(mask, bool)
     result = np.zeros_like(values)
-    minimum = max(1, int(np.ceil(float(minimum_seconds) * fps - 1e-9)))
+    if strict:
+        minimum = max(1, int(np.floor(float(minimum_seconds) * fps + 1e-9)) + 1)
+    else:
+        minimum = max(1, int(np.ceil(float(minimum_seconds) * fps - 1e-9)))
     for start, end in runs(values):
         if end - start >= minimum:
             result[start:end] = True
@@ -1185,7 +1190,7 @@ def _open_approach_mask(
         retained = retained & separated
     span_start = np.maximum.accumulate(np.where(~retained, np.arange(len(visible)) + 1, 0))
     distance = np.asarray(f.pair_distance_cm[:, edge], float)
-    minimum = max(1, int(np.ceil(social_config.approach_min_duration_s * f.fps - 1e-9)))
+    minimum = max(1, int(np.floor(social_config.approach_min_duration_s * f.fps + 1e-9)) + 1)
     lag = max(1, int(round(social_config.approach_min_duration_s * f.fps)))
     gap_frames = max(0, int(np.floor(social_config.approach_window_max_gap_s * f.fps + 1e-9)))
     filled_distance = _fill_short_nan_gaps(distance, gap_frames)[0]
@@ -1672,7 +1677,7 @@ def _base_pair_rule_masks(
         )
         attack_qualified = attack_s + 1e-12 >= social_config.attack_min_duration_s
         chase_qualified = bool(chase.any())
-        approach_qualified = approach_s + 1e-12 >= social_config.approach_min_duration_s
+        approach_qualified = approach_s > social_config.approach_min_duration_s + 1e-12
         together_qualified = together_s + 1e-12 >= social_config.together_min_duration_s
         candidates = {
             "approach": (approach, approach_qualified),
@@ -1709,7 +1714,9 @@ def _base_pair_rule_masks(
                 selected = _qualify_observed_chase(
                     mask & ~claimed, motion_known, f.centers_cm, left, right, f.fps, social_config)
             else:
-                selected = _single_bout_mask(mask & ~claimed, f.fps, minima[behavior])
+                selected = _single_bout_mask(
+                    mask & ~claimed, f.fps, minima[behavior], strict=(behavior == "approach")
+                )
                 if behavior in ("head_contact", "tail_contact"):
                     values = head_directed if behavior == "head_contact" else tail_directed
                     cap = (social_config.dist_nose_head_contact_max_cm if behavior == "head_contact"
@@ -1967,7 +1974,9 @@ def pair_rule_masks(
                 selected = _qualify_observed_chase(
                     candidate, known, f.centers_cm, left, right, f.fps, social_config)
             elif name in contacts or not np.array_equal(candidate, baseline):
-                selected = _single_bout_mask(candidate, f.fps, minima[name])
+                selected = _single_bout_mask(
+                    candidate, f.fps, minima[name], strict=(name == "approach")
+                )
             else:
                 selected = baseline
             if name in contacts:

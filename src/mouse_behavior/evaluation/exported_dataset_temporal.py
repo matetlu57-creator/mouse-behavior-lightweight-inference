@@ -107,8 +107,12 @@ def _qualified_bout_mask(mask: np.ndarray, minimum_frames: int) -> np.ndarray:
     return result
 
 
-def _qualifying_score(duration: float, minimum_seconds: float, fps: float) -> float:
+def _qualifying_score(
+    duration: float, minimum_seconds: float, fps: float, *, strict: bool = False
+) -> float:
     minimum = max(float(minimum_seconds), 1.0 / max(float(fps), 1e-6))
+    if strict:
+        return float(duration) if float(duration) > minimum + 1e-12 else 0.0
     return float(duration) if float(duration) + 1e-12 >= minimum else 0.0
 
 

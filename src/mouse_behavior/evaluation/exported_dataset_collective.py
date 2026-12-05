@@ -131,6 +131,7 @@ def _group_episode_scores(
     emit_core_candidates: bool = False,
     event_behavior: str | None = None,
     event_output: list[dict[str, Any]] | None = None,
+    strict_duration: bool = False,
 ) -> dict[str, float]:
     """Build temporal spatial groups without merging unrelated components.
 
@@ -141,7 +142,10 @@ def _group_episode_scores(
 
     active: list[dict[str, Any]] = []
     scores: dict[str, float] = {}
-    minimum_frames = max(1, int(np.ceil(max(minimum_seconds, 0.0) * fps)))
+    if strict_duration:
+        minimum_frames = max(1, int(np.floor(max(minimum_seconds, 0.0) * fps + 1e-9)) + 1)
+    else:
+        minimum_frames = max(1, int(np.ceil(max(minimum_seconds, 0.0) * fps - 1e-9)))
     max_gap_frames = max(0, int(np.floor(max(float(max_gap_seconds), 0.0) * fps)))
 
     def finish(episode: Mapping[str, Any]) -> None:
@@ -400,7 +404,7 @@ def _dispersal_scores(
 ) -> dict[str, float]:
     """Detect separation only after an observed close group was present."""
 
-    duration = max(1, int(np.ceil(parameters.dispersal_min_duration_s * features.fps)))
+    duration = max(1, int(np.floor(max(parameters.dispersal_min_duration_s, 0.0) * features.fps + 1e-9)) + 1)
     frames = len(features.valid)
     if frames < duration or len(features.track_ids) < 3:
         return {}

@@ -359,13 +359,14 @@ def test_dispersal_requires_previous_cluster_and_group_motion_requires_stable_sp
 
 def test_isolation_is_collective_single_mouse_state():
     cfg = h.CollectiveThresholds(isolation_min_distance_cm=20.0)
-    decision = h.detect_isolation(h.IsolationWindowStats(5, 10., 25.), cfg)
+    assert h.detect_isolation(h.IsolationWindowStats(5, 10., 25.), cfg) is None
+    decision = h.detect_isolation(h.IsolationWindowStats(5, 10.1, 25.), cfg)
     assert decision is not None
     assert decision.level == h.Level.COLLECTIVE
     assert decision.members == (5,)
     assert decision.evidence["min_distance_to_any_cm"] == 25.0
     assert h.detect_isolation(h.IsolationWindowStats(5, 9.9, 25.), cfg) is None
-    assert h.detect_isolation(h.IsolationWindowStats(5, 10., 19.), cfg) is None
+    assert h.detect_isolation(h.IsolationWindowStats(5, 10.1, 19.), cfg) is None
 
 
 def test_hierarchy_preserves_all_layers_and_primary_is_highest():
