@@ -21,7 +21,7 @@ import cv2
 import numpy as np
 
 from mouse_behavior.behavior import segment_clipping
-from mouse_behavior.behavior.segment_clipping_common import InMemoryTrackStore
+from mouse_behavior.behavior.segment_clipping_common import InMemoryTrackStore, qualify_clip_duration
 from mouse_behavior.config import load_config
 from mouse_behavior.evaluation.confirmed_rules import pair_rule_masks
 from mouse_behavior.evaluation.exported_dataset_config import config_seed_parameters
@@ -95,6 +95,15 @@ def compute_temporal_iou(
     if union <= 0:
         return 0.0
     return float(inter / union)
+
+
+def _filter_duration_qualified(
+    events: list[dict[str, Any]],
+    fps: float,
+    params: HeuristicParameters | None,
+) -> list[dict[str, Any]]:
+    """Retain only segments that satisfy canonical min/max clip duration gates."""
+    return [ev for ev in events if qualify_clip_duration(ev, fps, parameters=params)["ok"]]
 
 
 def _default_parameters() -> HeuristicParameters:
@@ -313,14 +322,16 @@ def evaluate_attack_chasing_clip(
                     [event], store, binding, min_duration_s=social_config.chasing_min_duration_s
                 )
 
+            refined_events = _filter_duration_qualified(refined_events, fps, params)
             if refined_events:
                 pred_start = int(refined_events[0]["start_frame"])
                 pred_end = int(refined_events[0]["end_frame"])
-            else:
+                pred_range_half_open = {"start": pred_start, "end": pred_end}
+                record["predicted_range_half_open"] = pred_range_half_open
+            elif qualify_clip_duration(event, fps, parameters=params)["ok"]:
                 pred_start, pred_end = cand_start, cand_end
-
-            pred_range_half_open = {"start": pred_start, "end": pred_end}
-            record["predicted_range_half_open"] = pred_range_half_open
+                pred_range_half_open = {"start": pred_start, "end": pred_end}
+                record["predicted_range_half_open"] = pred_range_half_open
 
         if is_correct and pred_range_half_open is not None:
             iou = compute_temporal_iou(
@@ -438,7 +449,11 @@ def evaluate_isolation_gloco_clip(
                 "end_frame": total_frames,
                 "mouse_ids": target_ids,
             }
-            res_disp = segment_clipping.refine_dispersal_segments([cand_event], store, binding)
+            res_disp = _filter_duration_qualified(
+                segment_clipping.refine_dispersal_segments([cand_event], store, binding, parameters=params),
+                fps,
+                params,
+            )
             if res_disp:
                 pred_behavior = "Dispersal"
                 refined_events = res_disp
@@ -453,7 +468,11 @@ def evaluate_isolation_gloco_clip(
                 "end_frame": total_frames,
                 "mouse_ids": target_ids,
             }
-            res_sc = segment_clipping.refine_social_clustering_segments([cand_event], store, binding)
+            res_sc = _filter_duration_qualified(
+                segment_clipping.refine_social_clustering_segments([cand_event], store, binding, parameters=params),
+                fps,
+                params,
+            )
             if res_sc:
                 pred_behavior = "Social clustering"
                 refined_events = res_sc
@@ -466,7 +485,11 @@ def evaluate_isolation_gloco_clip(
                 "end_frame": total_frames,
                 "mouse_ids": target_ids,
             }
-            res_gloco = segment_clipping.refine_group_locomotion_segments([cand_event], store, binding)
+            res_gloco = _filter_duration_qualified(
+                segment_clipping.refine_group_locomotion_segments([cand_event], store, binding, parameters=params),
+                fps,
+                params,
+            )
             if res_gloco:
                 pred_behavior = "Group locomotion"
                 refined_events = res_gloco
@@ -480,7 +503,11 @@ def evaluate_isolation_gloco_clip(
                 "mouse_ids": target_ids,
                 "target_mouse_id": target_ids[0],
             }
-            res_iso = segment_clipping.refine_isolation_segments([cand_event], store, binding)
+            res_iso = _filter_duration_qualified(
+                segment_clipping.refine_isolation_segments([cand_event], store, binding, parameters=params),
+                fps,
+                params,
+            )
             if res_iso:
                 pred_behavior = "Isolation"
                 refined_events = res_iso
@@ -520,8 +547,9 @@ def evaluate_isolation_gloco_clip(
                     "target_mouse_id": target_ids[0],
                 })
             res_all, _ = segment_clipping.refine_behavior_segments(
-                cand_events, store, binding, enable_fine_cropping=True
+                cand_events, store, binding, parameters=params, enable_fine_cropping=True
             )
+            res_all = _filter_duration_qualified(res_all, fps, params)
             if res_all:
                 refined_events = [res_all[0]]
                 can_b = res_all[0].get("canonical_behavior", "")
@@ -699,7 +727,11 @@ def evaluate_static_loco_clip(
             "mouse_ids": [target_id],
             "target_mouse_id": target_id,
         }
-        res_static = segment_clipping.refine_static_segments([cand_static], store, binding)
+        res_static = _filter_duration_qualified(
+            segment_clipping.refine_static_segments([cand_static], store, binding, parameters=params),
+            fps,
+            params,
+        )
 
         cand_loco = {
             "canonical_behavior": "locomotion",
@@ -709,7 +741,11 @@ def evaluate_static_loco_clip(
             "mouse_ids": [target_id],
             "target_mouse_id": target_id,
         }
-        res_loco = segment_clipping.refine_locomotion_segments([cand_loco], store, binding)
+        res_loco = _filter_duration_qualified(
+            segment_clipping.refine_locomotion_segments([cand_loco], store, binding, parameters=params),
+            fps,
+            params,
+        )
 
         if res_static and not res_loco:
             pred_behavior = "Static"

@@ -379,4 +379,65 @@ def test_pair_rule_masks_monkeypatch_without_cache_kwargs(monkeypatch: pytest.Mo
     assert not res2["head_contact"].any()
 
 
+def test_select_group_review_clips_enforces_min_and_max_duration_gates() -> None:
+    from dataclasses import replace
+
+    from mouse_behavior.evaluation.group_cropping_validation import select_group_review_clips
+
+    fps = 10.0
+    rows = [
+        _make_track_row(f, fps, {1: (100.0, 100.0), 2: (120.0, 100.0), 3: (110.0, 115.0)})
+        for f in range(300)
+    ]
+    store = InMemoryTrackStore(rows)
+    binding = {"source_video": {"fps": fps, "frame_count": 300}}
+    scale = {"cm_per_pixel": 0.1, "reference_body_cm": 7.918}
+    params = HeuristicParameters()
+
+    candidates = [
+        # Isolation: requires > 10.0s and <= 20.0s
+        {"event_id": "iso_short_1_5s", "behavior": "Isolation", "canonical_behavior": "isolation", "mouse_ids": [1], "target_mouse_id": 1, "start_frame": 0, "end_frame": 15},
+        {"event_id": "iso_exact_10s", "behavior": "Isolation", "canonical_behavior": "isolation", "mouse_ids": [1], "target_mouse_id": 1, "start_frame": 0, "end_frame": 100},
+        {"event_id": "iso_over_20s", "behavior": "Isolation", "canonical_behavior": "isolation", "mouse_ids": [1], "target_mouse_id": 1, "start_frame": 0, "end_frame": 205},
+        {"event_id": "iso_valid_12s", "behavior": "Isolation", "canonical_behavior": "isolation", "mouse_ids": [1], "target_mouse_id": 1, "start_frame": 10, "end_frame": 130},
+        # Huddling: requires >= 5.0s and <= 15.0s
+        {"event_id": "hud_short", "behavior": "Huddling", "canonical_behavior": "huddle", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 49},
+        {"event_id": "hud_over", "behavior": "Huddling", "canonical_behavior": "huddle", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 160},
+        {"event_id": "hud_valid", "behavior": "Huddling", "canonical_behavior": "huddle", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 60},
+        # Social clustering: requires > 3.0s
+        {"event_id": "sc_exact_3s", "behavior": "Social clustering", "canonical_behavior": "social_clustering", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 30},
+        {"event_id": "sc_valid", "behavior": "Social clustering", "canonical_behavior": "social_clustering", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 35},
+        # Dispersal: requires > 5.0s and <= 15.0s
+        {"event_id": "disp_exact_5s", "behavior": "Dispersal", "canonical_behavior": "dispersal", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 50},
+        {"event_id": "disp_over", "behavior": "Dispersal", "canonical_behavior": "dispersal", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 155},
+        {"event_id": "disp_valid", "behavior": "Dispersal", "canonical_behavior": "dispersal", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 60},
+        # Group locomotion: requires > 3.0s and <= 9.0s with measured support
+        {"event_id": "gl_exact_3s", "behavior": "Group locomotion", "canonical_behavior": "group_locomotion", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 30, "canonical_support_frame_intervals": [[0, 30]]},
+        {"event_id": "gl_over", "behavior": "Group locomotion", "canonical_behavior": "group_locomotion", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 95, "canonical_support_frame_intervals": [[0, 95]]},
+        {"event_id": "gl_valid", "behavior": "Group locomotion", "canonical_behavior": "group_locomotion", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 40, "canonical_support_frame_intervals": [[0, 40]]},
+    ]
+
+    selected = select_group_review_clips(candidates, store, binding, parameters=params)
+    assert [ev["event_id"] for ev in selected] == [
+        "hud_valid",
+        "sc_valid",
+        "disp_valid",
+        "gl_valid",
+        "iso_valid_12s",
+    ]
+
+    # Stricter explicit parameters must also be honored by select_group_review_clips
+    strict_params = replace(params, isolation_min_duration_s=15.0)
+    selected_strict = select_group_review_clips(candidates, store, binding, parameters=strict_params)
+    assert all(ev["canonical_behavior"] != "isolation" for ev in selected_strict)
+
+    # Over-max isolation audit distinguishes min_duration_ok vs duration_bounds_ok
+    over_kin = audit_group_segment_kinematics(candidates[2], store, scale, fps, params)
+    assert over_kin["duration_bounds_ok"] is False
+    assert over_kin["duration_ok"] is False
+    assert any("超过最长时长上限" in note for note in over_kin["audit_notes"])
+    assert not any("未通过最短时长门控" in note for note in over_kin["audit_notes"])
+
+
+
 

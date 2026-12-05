@@ -32,6 +32,7 @@ from mouse_behavior.behavior.segment_clipping_social import (
 )
 from mouse_behavior.behavior.segment_clipping_common import (
     _observed_support_intervals,
+    _resolve_parameters,
     endpoints_fully_observed,
     event_participant_ids,
     min_clip_duration_policy_for_behavior,
@@ -130,6 +131,8 @@ def refine_all_social_events(
     ]
     added_attacks = 0
     for d_ev in discovered_attacks:
+        if not qualify_clip_duration(d_ev, fps, parameters=parameters)["ok"]:
+            continue
         ds, de = int(d_ev["start_frame"]), int(d_ev["end_frame"])
         if any(not (de <= s0 or ds >= e0) for s0, e0 in existing_attack_spans):
             continue
@@ -157,6 +160,8 @@ def refine_all_social_events(
     ]
     added_discovered = 0
     for d_ev in discovered_chases:
+        if not qualify_clip_duration(d_ev, fps, parameters=parameters)["ok"]:
+            continue
         mids_pair = frozenset(int(m) for m in d_ev.get("mouse_ids", ())[:2])
         ds, de = int(d_ev["start_frame"]), int(d_ev["end_frame"])
         if any(p == mids_pair and not (de <= s0 or ds >= e0) for p, s0, e0 in existing_chase_spans):
@@ -176,6 +181,8 @@ def refine_all_social_events(
     )
     added_idsw_chases = 0
     for d_ev in discovered_idsw_chases:
+        if not qualify_clip_duration(d_ev, fps, parameters=parameters)["ok"]:
+            continue
         ds, de = int(d_ev["start_frame"]), int(d_ev["end_frame"])
         if any(not (de <= s0 or ds >= e0) for s0, e0 in existing_attack_spans):
             continue
@@ -226,6 +233,9 @@ def refine_all_social_events(
         require_endpoint_visibility=True,
         strict_non_overlapping_shared_mouse=True,
     )
+    selected = [
+        ev for ev in selected if qualify_clip_duration(ev, fps, parameters=parameters)["ok"]
+    ]
     return selected, {"refinement_audit": refinement_audit, "selection_audit": selection_audit}
 
 
@@ -740,9 +750,11 @@ def select_social_review_clips(
     *,
     per_event_audit: Mapping[str, Mapping[str, Any]] | None = None,
     max_per_behavior: int | None = None,
+    parameters: HeuristicParameters | None = None,
 ) -> list[dict[str, Any]]:
-    """Select diverse endpoint-observed, non-overlapping social segments across timestamps."""
+    """Select diverse endpoint-observed, duration-qualified, non-overlapping social segments across timestamps."""
     fps = float(binding["source_video"]["fps"])
+    eff_params = _resolve_parameters(binding, parameters)
     selected: list[dict[str, Any]] = []
     for beh in SOCIAL_BEHAVIOR_KEYS:
         min_req = min_participants_for_behavior(beh)
@@ -751,6 +763,7 @@ def select_social_review_clips(
             for e in post_events
             if _normalize_social_canonical(str(e.get("canonical_behavior") or e.get("behavior") or "")) == beh
             and len(event_participant_ids(e)) >= min_req
+            and qualify_clip_duration(e, fps, parameters=eff_params)["ok"]
         ]
         eligible = [e for e in candidates if endpoints_fully_observed(store, e, binding.get("source_video"))]
         pool = eligible if eligible else candidates

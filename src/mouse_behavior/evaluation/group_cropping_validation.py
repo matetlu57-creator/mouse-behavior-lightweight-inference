@@ -32,6 +32,7 @@ from mouse_behavior.behavior.segment_clipping_common import (
     _extract_center_px,
     _observed_run_velocity_cm_s,
     _observed_support_intervals,
+    _resolve_parameters,
     _resolve_scale_cm_per_px,
     endpoints_fully_observed,
     event_participant_ids,
@@ -267,6 +268,9 @@ def refine_all_canonical_and_group_events(
         require_endpoint_visibility=False,
         strict_non_overlapping_shared_mouse=True,
     )
+    selected = [
+        ev for ev in selected if qualify_clip_duration(ev, fps, parameters=parameters)["ok"]
+    ]
     return selected, {
         "refinement_audit": refinement_audit,
         "selection_audit": selection_audit,
@@ -324,10 +328,15 @@ def audit_group_segment_kinematics(
     span = max(1, end - start)
     duration_s = span / fps
 
-    dur_check = qualify_clip_duration(dict(event), fps, parameters=parameters)
-    min_duration_ok = bool(dur_check.get("ok", False))
+    min_dur_check = qualify_clip_duration(
+        dict(event), fps, parameters=parameters, enforce_max_duration=False
+    )
+    dur_check = qualify_clip_duration(
+        dict(event), fps, parameters=parameters, enforce_max_duration=True
+    )
+    min_duration_ok = bool(min_dur_check.get("ok", False))
     max_dur_s = max_duration_s_for_behavior(beh)
-    duration_bounds_ok = bool(min_duration_ok and (max_dur_s is None or duration_s <= max_dur_s + 1e-6))
+    duration_bounds_ok = bool(dur_check.get("ok", False))
     duration_ok = duration_bounds_ok
     endpoint_obs = endpoints_fully_observed(store, event)
     obs_count = int(event.get("observed_all_participants_frame_count", 0))
@@ -845,16 +854,20 @@ def select_group_review_clips(
     *,
     per_event_audit: Mapping[str, Mapping[str, Any]] | None = None,
     max_per_behavior: int | None = None,
+    parameters: HeuristicParameters | None = None,
 ) -> list[dict[str, Any]]:
-    """Select diverse endpoint-observed, non-overlapping group segments for MP4 clip export."""
+    """Select diverse endpoint-observed, duration-qualified, non-overlapping group segments for MP4 clip export."""
     fps = float(binding["source_video"]["fps"])
+    eff_params = _resolve_parameters(binding, parameters)
     selected: list[dict[str, Any]] = []
     for beh in GROUP_BEHAVIOR_KEYS:
         min_req = min_participants_for_behavior(beh)
         candidates = [
             copy.deepcopy(dict(e))
             for e in post_events
-            if e.get("canonical_behavior") == beh and len(event_participant_ids(e)) >= min_req
+            if e.get("canonical_behavior") == beh
+            and len(event_participant_ids(e)) >= min_req
+            and qualify_clip_duration(e, fps, parameters=eff_params)["ok"]
         ]
         eligible = [e for e in candidates if endpoints_fully_observed(store, e, binding.get("source_video"))]
         pool = eligible if eligible else candidates

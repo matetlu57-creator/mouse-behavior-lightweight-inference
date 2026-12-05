@@ -21,7 +21,9 @@ from typing import Any
 import cv2
 import imageio_ffmpeg
 
+from mouse_behavior.behavior.segment_clipping_common import qualify_clip_duration
 from mouse_behavior.evaluation.exported_dataset import SampleRecord
+from mouse_behavior.evaluation.exported_dataset_models import HeuristicParameters
 
 
 def _sha256(path: Path) -> str:
@@ -142,6 +144,8 @@ def export_segment(
     behavior: str,
     mouse_ids: tuple[int, ...],
     provenance: dict,
+    enforce_duration: bool = False,
+    parameters: HeuristicParameters | None = None,
 ) -> dict:
     """Export ``[start_frame, end_frame)`` into a new sample directory.
 
@@ -234,6 +238,23 @@ def export_segment(
             cropped_tracks.append(cropped)
     cropped_tracks.sort(key=lambda entry: entry["frame"])
     annotation = _cropped_annotation(original_annotation, start_frame, end_frame, behavior, mouse_ids)
+    if enforce_duration:
+        dur_probe: dict[str, Any] = {
+            "behavior": behavior,
+            "start_frame": 0,
+            "end_frame": count,
+            "mouse_ids": list(mouse_ids),
+        }
+        if "canonical_behavior" in annotation:
+            dur_probe["canonical_behavior"] = annotation["canonical_behavior"]
+        if "canonical_support_frame_intervals" in annotation:
+            dur_probe["canonical_support_frame_intervals"] = annotation["canonical_support_frame_intervals"]
+        dur_diag = qualify_clip_duration(dur_probe, fps, parameters=parameters)
+        if not dur_diag["ok"]:
+            raise ValueError(
+                f"segment duration rejected for {behavior!r} "
+                f"({dur_diag.get('actual_s')}s, reason={dur_diag.get('reason')})"
+            )
     annotation.update(
         behavior=behavior,
         mouse_ids=list(mouse_ids),

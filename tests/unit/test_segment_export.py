@@ -362,3 +362,34 @@ def test_crop_cannot_invent_visual_track_ids(sample, tmp_path):
         export_segment(sample, tmp_path / "invented", start_frame=0, end_frame=4,
                        behavior="Static", mouse_ids=(12345,), provenance={})
     assert not (tmp_path / "invented").exists()
+
+
+def test_export_segment_optional_duration_gate_rejects_short_without_creating_dir(sample, tmp_path):
+    bad_iso = tmp_path / "short_isolation"
+    with pytest.raises(ValueError, match="segment duration rejected"):
+        export_segment(
+            sample,
+            bad_iso,
+            start_frame=0,
+            end_frame=8,
+            behavior="Isolation",
+            mouse_ids=(1,),
+            provenance={},
+            enforce_duration=True,
+        )
+    assert not bad_iso.exists()
+
+    ok_groom = tmp_path / "valid_grooming"
+    manifest = export_segment(
+        sample,
+        ok_groom,
+        start_frame=0,
+        end_frame=4,
+        behavior="Grooming",
+        mouse_ids=(1,),
+        provenance={},
+        enforce_duration=True,
+    )
+    assert manifest["frame_count"] == 4
+    assert ok_groom.is_dir()
+

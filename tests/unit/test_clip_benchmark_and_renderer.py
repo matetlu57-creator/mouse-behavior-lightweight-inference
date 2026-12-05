@@ -191,3 +191,135 @@ def test_clip_overlay_renderer_outputs_valid_h264(tmp_path: Path) -> None:
         show_banner=True,
     )
     assert orig_out.is_file() and video_frame_count(orig_out) == 20
+
+
+def test_clip_benchmark_never_emits_sub_minimum_or_unrefined_ranges(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from mouse_behavior.evaluation import clip_benchmark
+
+    # 1. Isolation clip of 45 frames @ 30fps (1.5s <= 10.0s) must never predict or emit a crop range,
+    #    even if a refiner mistakenly returns a sub-minimum segment.
+    iso_dir = tmp_path / "Isolation_clip-25256_000000-000044"
+    iso_dir.mkdir()
+    fps = 30.0
+    n_frames = 45
+    tracks = [
+        {
+            "frame": f,
+            "detections": [
+                {"track_id": 3, "box": [10.0, 10.0, 40.0, 40.0]},
+                {"track_id": 4, "box": [800.0, 800.0, 830.0, 830.0]},
+            ],
+        }
+        for f in range(n_frames)
+    ]
+    (iso_dir / "tracks.json").write_text(json.dumps(tracks), encoding="utf-8")
+    (iso_dir / "metadata.json").write_text(
+        json.dumps({"clip": {"fps": fps, "frame_count": n_frames}}),
+        encoding="utf-8",
+    )
+    (iso_dir / "annotation.json").write_text(
+        json.dumps({"behavior": "Isolation", "mouse_ids": [3], "frame_range": {"start": 0, "end": n_frames - 1}}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        clip_benchmark.segment_clipping,
+        "refine_isolation_segments",
+        lambda events, *args, **kwargs: list(events),
+    )
+    monkeypatch.setattr(
+        clip_benchmark.segment_clipping,
+        "refine_behavior_segments",
+        lambda events, *args, **kwargs: (list(events), {}),
+    )
+    res_iso = clip_benchmark.evaluate_isolation_gloco_clip(iso_dir, render_videos=False)
+    assert res_iso["predicted_behavior"] is None
+    assert res_iso["is_correct"] is False
+    assert res_iso["predicted_range_half_open"] is None
+
+    # 2. Attack/Chasing benchmark must NOT emit a sub-minimum (<=0.5s) fallback range when refiner rejects,
+    #    while still allowing a duration-qualified (>0.5s) heuristic mask range when refiner returns [].
+    att_dir = tmp_path / "Attack_short"
+    att_dir.mkdir()
+    (att_dir / "tracks.json").write_text(json.dumps(tracks[:12]), encoding="utf-8")
+    (att_dir / "metadata.json").write_text(
+        json.dumps({"clip": {"fps": fps, "frame_count": 12}}),
+        encoding="utf-8",
+    )
+    (att_dir / "annotation.json").write_text(
+        json.dumps({"behavior": "Attack", "mouse_ids": [3, 4], "frame_range": {"start": 0, "end": 11}}),
+        encoding="utf-8",
+    )
+    fake_features = SimpleNamespace(
+        track_ids=np.array([3, 4]),
+        pair_i=np.array([0]),
+        pair_j=np.array([1]),
+    )
+    monkeypatch.setattr(clip_benchmark, "load_exported_features", lambda *args, **kwargs: fake_features)
+    monkeypatch.setattr(
+        clip_benchmark,
+        "pair_rule_masks",
+        lambda *args, **kwargs: {
+            "attack": np.ones((12, 1), dtype=bool),
+            "chasing": np.zeros((12, 1), dtype=bool),
+        },
+    )
+    monkeypatch.setattr(clip_benchmark.segment_clipping, "refine_attack_segments", lambda *args, **kwargs: [])
+    res_att = clip_benchmark.evaluate_attack_chasing_clip(att_dir, visualize=False)
+    assert res_att["predicted_range_half_open"] is None
+    assert res_att["temporal_iou"] == 0.0
+
+    att_ok_dir = tmp_path / "Attack_qualified"
+    att_ok_dir.mkdir()
+    (att_ok_dir / "tracks.json").write_text(json.dumps(tracks[:20]), encoding="utf-8")
+    (att_ok_dir / "metadata.json").write_text(
+        json.dumps({"clip": {"fps": fps, "frame_count": 20}}),
+        encoding="utf-8",
+    )
+    (att_ok_dir / "annotation.json").write_text(
+        json.dumps({"behavior": "Attack", "mouse_ids": [3, 4], "frame_range": {"start": 0, "end": 19}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        clip_benchmark,
+        "pair_rule_masks",
+        lambda *args, **kwargs: {
+            "attack": np.ones((20, 1), dtype=bool),
+            "chasing": np.zeros((20, 1), dtype=bool),
+        },
+    )
+    res_att_ok = clip_benchmark.evaluate_attack_chasing_clip(att_ok_dir, visualize=False)
+    assert res_att_ok["predicted_range_half_open"] == {"start": 0, "end": 20}
+    assert res_att_ok["temporal_iou"] == pytest.approx(1.0)
+
+    # 3. Static/Locomotion benchmark must filter sub-minimum segments even if refiner returns them.
+    short_static_dir = tmp_path / "Static_short"
+    short_static_dir.mkdir()
+    (short_static_dir / "tracks.json").write_text(json.dumps(tracks[:10]), encoding="utf-8")
+    (short_static_dir / "metadata.json").write_text(
+        json.dumps({"clip": {"fps": fps, "frame_count": 10}}),
+        encoding="utf-8",
+    )
+    (short_static_dir / "annotation.json").write_text(
+        json.dumps({"behavior": "Static", "mouse_ids": [3], "frame_range": {"start": 0, "end": 9}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        clip_benchmark.segment_clipping,
+        "refine_static_segments",
+        lambda events, *args, **kwargs: list(events),
+    )
+    monkeypatch.setattr(
+        clip_benchmark.segment_clipping,
+        "refine_locomotion_segments",
+        lambda events, *args, **kwargs: [],
+    )
+    res_static = clip_benchmark.evaluate_static_loco_clip(short_static_dir, render_videos=False)
+    assert res_static["predicted_behavior"] is None
+    assert res_static["predicted_range_half_open"] is None
+

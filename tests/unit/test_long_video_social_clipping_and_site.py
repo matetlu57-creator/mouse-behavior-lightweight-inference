@@ -367,3 +367,67 @@ def test_social_review_site_build_resilience_and_http_routes(tmp_path: Path) -> 
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_select_social_review_clips_and_discovered_candidates_enforce_duration_gates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mouse_behavior.evaluation import social_cropping_validation as scv
+
+    fps = 10.0
+    rows = [
+        _row(f, fps, [_det(1, 200.0, 200.0, 15.0), _det(2, 235.0, 200.0, -15.0)])
+        for f in range(80)
+    ]
+    store = InMemoryTrackStore(rows)
+    binding = {"source_video": {"fps": fps, "frame_count": 80}}
+    scale = {"cm_per_pixel": 0.1, "reference_body_cm": 7.918}
+    params = HeuristicParameters()
+
+    candidates = [
+        # Approach >= 1.0s
+        {"event_id": "app_short", "behavior": "Approach", "canonical_behavior": "approach", "mouse_ids": [1, 2], "start_frame": 0, "end_frame": 9},
+        {"event_id": "app_ok", "behavior": "Approach", "canonical_behavior": "approach", "mouse_ids": [1, 2], "start_frame": 0, "end_frame": 10},
+        # Attack > 0.5s
+        {"event_id": "att_exact_05", "behavior": "Attack", "canonical_behavior": "attack", "mouse_ids": [1, 2], "start_frame": 0, "end_frame": 5},
+        {"event_id": "att_ok", "behavior": "Attack", "canonical_behavior": "attack", "mouse_ids": [1, 2], "start_frame": 0, "end_frame": 6},
+        # Chasing > 0.7s
+        {"event_id": "ch_exact_07", "behavior": "Chasing", "canonical_behavior": "chase", "mouse_ids": [1, 2], "start_frame": 0, "end_frame": 7},
+        {"event_id": "ch_ok", "behavior": "Chasing", "canonical_behavior": "chase", "mouse_ids": [1, 2], "start_frame": 0, "end_frame": 8},
+        # Snout-head_contact > 0.4s
+        {"event_id": "hc_exact_04", "behavior": "Snout-head_contact", "canonical_behavior": "nose_head_contact", "mouse_ids": [1, 2], "start_frame": 0, "end_frame": 4},
+        {"event_id": "hc_ok", "behavior": "Snout-head_contact", "canonical_behavior": "nose_head_contact", "mouse_ids": [1, 2], "start_frame": 0, "end_frame": 5},
+        # Snout-rear_contact > 0.4s
+        {"event_id": "tc_exact_04", "behavior": "Snout-rear_contact", "canonical_behavior": "nose_tail_contact", "mouse_ids": [1, 2], "start_frame": 0, "end_frame": 4},
+        {"event_id": "tc_ok", "behavior": "Snout-rear_contact", "canonical_behavior": "nose_tail_contact", "mouse_ids": [1, 2], "start_frame": 0, "end_frame": 5},
+        # Together >= 1.0s
+        {"event_id": "tog_short", "behavior": "Together", "canonical_behavior": "together", "mouse_ids": [1, 2], "start_frame": 0, "end_frame": 9},
+        {"event_id": "tog_ok", "behavior": "Together", "canonical_behavior": "together", "mouse_ids": [1, 2], "start_frame": 0, "end_frame": 10},
+    ]
+
+    selected = select_social_review_clips(candidates, store, binding, parameters=params)
+    assert [ev["event_id"] for ev in selected] == [
+        "app_ok",
+        "att_ok",
+        "ch_ok",
+        "hc_ok",
+        "tc_ok",
+        "tog_ok",
+    ]
+
+    # Sub-minimum discovered attack must be dropped before blocking a valid overlapping attack
+    monkeypatch.setattr(
+        scv,
+        "discover_fight_ball_attack_episodes",
+        lambda *args, **kwargs: [
+            {"event_id": "disc_att_short", "behavior": "Attack", "canonical_behavior": "attack", "mouse_ids": [1, 2], "start_frame": 10, "end_frame": 14},
+            {"event_id": "disc_att_ok", "behavior": "Attack", "canonical_behavior": "attack", "mouse_ids": [1, 2], "start_frame": 10, "end_frame": 20},
+        ],
+    )
+    monkeypatch.setattr(scv, "discover_fast_chasing_candidates", lambda *args, **kwargs: [])
+    monkeypatch.setattr(scv, "discover_id_switch_chasing_candidates", lambda *args, **kwargs: [])
+
+    post_events, meta = refine_all_social_events([], store, binding, scale, params)
+    assert [ev["event_id"] for ev in post_events] == ["disc_att_ok"]
+    assert meta["refinement_audit"]["discovered_attack_count"] == 1
+

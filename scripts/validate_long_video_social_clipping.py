@@ -163,6 +163,7 @@ def run_long_video_social_validation(
                 if (max_clips_per_behavior is None or max_clips_per_behavior <= 0)
                 else max_clips_per_behavior
             ),
+            parameters=params,
         )
     finally:
         cached_store.close()
