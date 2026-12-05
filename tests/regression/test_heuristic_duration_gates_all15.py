@@ -404,3 +404,43 @@ def test_hierarchical_core_strict_duration_gates() -> None:
             hc.PairWindowStats(duration_s=0.31, **pair_base), social_cfg
         )
     }
+
+
+def test_social_clustering_respects_explicit_min_duration_and_legacy_stability_floor() -> None:
+    # Build a 90-frame (3.0 s @ 30 fps) converging formation that qualifies at 0.5 s
+    # heuristic stability, and verify an explicit 3.0 s clip-duration gate rejects <= 3.0 s
+    # while a > 3.0 s formation passes.
+    def _formation(frames: int):
+        f = audit.features(frames, 3, fps=30.0, reference_body_cm=7.918)
+        f.centers_cm[:, 0] = [3.0, 0.0]
+        f.centers_cm[:5, 0] = [22.0, 0.0]
+        arrival = min(45, frames - 20)
+        f.centers_cm[4 : arrival + 1, 0, 0] = np.linspace(22.0, 3.0, arrival - 3)
+        f.centers_cm[:, 1] = [0.0, 0.0]
+        f.centers_cm[:, 2] = [0.0, 2.0]
+        audit.sync(f)
+        audit.resync_kinematics(f)
+        return f
+
+    short_f = _formation(90)  # 3.0 s total, ~2.87 s formation evidence
+    long_f = _formation(150)  # 5.0 s total, ~4.87 s formation evidence
+    base_params = config_seed_parameters({})
+    assert ger.group_rule_candidates(short_f, base_params, (), behaviors=("social_clustering",))
+
+    clip_gated = replace(base_params, clustering_min_duration_s=3.0)
+    assert not ger.group_rule_candidates(short_f, clip_gated, (), behaviors=("social_clustering",))
+    assert predict_features(short_f, clip_gated)["scores"]["social_clustering"] == 0.0
+    assert ger.group_rule_candidates(long_f, clip_gated, (), behaviors=("social_clustering",))
+    assert predict_features(long_f, clip_gated)["scores"]["social_clustering"] > 0.0
+
+    # Legacy mode (confirmed_rules_v1=0, clustering_min_duration_s=0.0) must still
+    # reject sub-0.5 s (<15 frames @ 30 fps) social_clustering episodes.
+    tiny = audit.features(10, 3, fps=30.0, reference_body_cm=7.918)
+    tiny.centers_cm[:, 0, 0] = np.linspace(20.0, 5.0, 10)
+    tiny.centers_cm[:, 1] = [0.0, 0.0]
+    tiny.centers_cm[:, 2] = [0.0, 2.0]
+    audit.sync(tiny)
+    audit.resync_kinematics(tiny)
+    legacy = replace(HeuristicParameters(), confirmed_rules_v1=0.0, clustering_min_duration_s=0.0)
+    assert predict_features(tiny, legacy)["scores"]["social_clustering"] == 0.0
+

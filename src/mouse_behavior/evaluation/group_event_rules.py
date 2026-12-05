@@ -111,7 +111,14 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
             process = _clustering_process(
                 f, members, near, velocity, speed, config,
                 neighbor_cm=neighbor, max_gap_s=p.huddle_max_gap_s)
-            if process.evidence > 0 and not _members_in_preexisting_scene_cluster(
+            min_cluster_ok = (
+                process.evidence + 1e-12 >= config.clustering_final_stability_s
+                and (
+                    p.clustering_min_duration_s <= 0.0
+                    or process.evidence > p.clustering_min_duration_s + 1e-12
+                )
+            )
+            if min_cluster_ok and not _members_in_preexisting_scene_cluster(
                 f, members, process, near, velocity, speed, config,
                 neighbor_cm=neighbor, max_gap_s=p.huddle_max_gap_s,
                 scene_cache=scene_cache,
@@ -265,7 +272,14 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                                 f, union_members, near, velocity, speed, config,
                                 neighbor_cm=neighbor, max_gap_s=p.huddle_max_gap_s,
                             )
-                            if union_proc.evidence > 0 and not _members_in_preexisting_scene_cluster(
+                            union_min_ok = (
+                                union_proc.evidence + 1e-12 >= config.clustering_final_stability_s
+                                and (
+                                    p.clustering_min_duration_s <= 0.0
+                                    or union_proc.evidence > p.clustering_min_duration_s + 1e-12
+                                )
+                            )
+                            if union_min_ok and not _members_in_preexisting_scene_cluster(
                                 f, union_members, union_proc, near, velocity, speed, config,
                                 neighbor_cm=neighbor, max_gap_s=p.huddle_max_gap_s,
                                 scene_cache=scene_cache,

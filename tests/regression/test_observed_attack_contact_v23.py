@@ -163,17 +163,17 @@ def test_footprint_and_box_cycles_cannot_create_a_new_unanchored_heavy_process()
 
 def test_priority_cannot_make_previously_unqualified_unknown_attack_rows_positive(monkeypatch):
     f = contact_fixture(90)
-    f.valid[10:12] = f.valid[21:23] = False
+    f.valid[10:12] = f.valid[22:24] = False
     def attack(features, edge, *args, channels=None, **kwargs):
         base = np.zeros(90, bool)
-        base[10:23] = True
+        base[10:24] = True
         mask = base.copy()
-        mask[7:10] = mask[23:26] = True
+        mask[7:10] = mask[24:27] = True
         if channels is not None:
             channels['center_only_raw'] = base
         return mask
     approach = np.zeros(90, bool)
-    approach[12:21] = True
+    approach[12:22] = True  # 10 frames = 0.333 s > 0.3 s strict Approach minimum
     monkeypatch.setattr(rules, '_attack_action_mask', attack)
     monkeypatch.setattr(rules, '_open_approach_mask', lambda *a, **k: approach)
     monkeypatch.setattr(rules, '_chase_mask', lambda *a, **k: np.zeros(90, bool))

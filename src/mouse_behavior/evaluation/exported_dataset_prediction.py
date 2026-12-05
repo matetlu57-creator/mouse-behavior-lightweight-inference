@@ -30,6 +30,9 @@ from mouse_behavior.evaluation.exported_dataset_models import (
     HeuristicParameters,
     INDIVIDUAL_BEHAVIORS,
 )
+from mouse_behavior.evaluation.group_heuristic_config import (
+    DEFAULT_GROUP_HEURISTIC_CONFIG,
+)
 from mouse_behavior.evaluation.social_heuristic_config import (
     DEFAULT_SOCIAL_HEURISTIC_CONFIG,
     SocialHeuristicConfig,
@@ -672,13 +675,19 @@ def predict_features(
         & np.isfinite(group_speed)
         & (group_speed >= parameters.clustering_min_mean_speed_cm_s)
     )
+    min_clustering_seconds = max(
+        parameters.clustering_min_duration_s,
+        DEFAULT_GROUP_HEURISTIC_CONFIG.clustering_final_stability_s,
+    )
+    strict_clustering = parameters.clustering_min_duration_s > 0.0
     cluster_groups = _group_episode_scores(
         cluster_pairs,
         features.pair_i,
         features.pair_j,
         track_ids,
         fps=fps,
-        minimum_seconds=parameters.clustering_min_duration_s,
+        minimum_seconds=min_clustering_seconds,
+        strict_duration=strict_clustering,
         nearest_drop_cm=cluster_drop,
         min_nearest_drop_cm=parameters.clustering_min_nearest_neighbor_drop_cm,
         max_gap_seconds=parameters.clustering_max_gap_s,
@@ -726,7 +735,8 @@ def predict_features(
             features.pair_j,
             track_ids,
             fps=fps,
-            minimum_seconds=parameters.clustering_min_duration_s,
+            minimum_seconds=min_clustering_seconds,
+            strict_duration=strict_clustering,
             max_gap_seconds=parameters.clustering_max_gap_s,
             min_member_support_fraction=0.5,
             emit_core_candidates=core_mode,
@@ -865,6 +875,12 @@ def predict_features(
                     continue
                 original_span = max(end_frame - start_frame + 1, 1)
                 truncated_span = max(onset - start_frame + 1, 1)
+                truncated_s = truncated_span / max(fps, 1e-6)
+                if (
+                    (strict_clustering and truncated_s <= min_clustering_seconds + 1e-12)
+                    or (not strict_clustering and truncated_s + 1e-12 < min_clustering_seconds)
+                ):
+                    continue
                 event = {
                     **event,
                     "end_frame": onset,

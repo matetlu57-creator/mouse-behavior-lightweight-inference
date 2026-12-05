@@ -1561,7 +1561,7 @@ def test_huddling_gap_default_and_profile_override_are_five_seconds() -> None:
 
 
 def test_isolation_uses_nearest_neighbor_distance_for_ten_seconds() -> None:
-    frames = 10
+    frames = 11
     pair_distances = np.tile(np.asarray([[10.0, 100.0, 100.0]], dtype=np.float32), (frames, 1))
     features = ExportedFeatures(
         fps=1.0,
@@ -1621,7 +1621,7 @@ def test_isolation_does_not_count_missing_frames_toward_ten_seconds() -> None:
 
 
 def test_isolation_prediction_recovers_same_id_after_short_dropout() -> None:
-    frames = 102
+    frames = 103
     valid = np.ones((frames, 2), dtype=bool)
     valid[24:26, 0] = False
     pair_distance = np.full((frames, 1), 30.0, dtype=np.float32)
@@ -1647,7 +1647,7 @@ def test_isolation_prediction_recovers_same_id_after_short_dropout() -> None:
     )
 
     prediction = predict_features(features, HeuristicParameters(isolation_distance_cm=20.0))
-    assert prediction["identity_scores"]["1"]["isolation"] == 10.0
+    assert prediction["identity_scores"]["1"]["isolation"] == pytest.approx(10.1)
 
     observed_near = valid.copy()
     observed_near[25, 0] = True
