@@ -16,12 +16,16 @@ from scripts.generate_offline_failure_report import (
 )
 
 
-def test_build_report_data_structure():
+def _require_local_offline_report_artifacts() -> tuple[Path, Path]:
     eval_json = Path("outputs/reconciled_behavior_evaluation.json")
     comp_json = Path("outputs/dataset_comparison_table.json")
+    if not eval_json.is_file() or not comp_json.is_file():
+        pytest.skip("local gitignored offline failure report artifacts under outputs/ are not present")
+    return eval_json, comp_json
 
-    assert eval_json.is_file(), "Evaluation JSON must exist"
-    assert comp_json.is_file(), "Comparison JSON must exist"
+
+def test_build_report_data_structure():
+    eval_json, comp_json = _require_local_offline_report_artifacts()
 
     data = build_report_data(eval_json, comp_json)
 
@@ -66,8 +70,7 @@ def test_build_report_data_structure():
 
 
 def test_generate_offline_report_html(tmp_path: Path):
-    eval_json = Path("outputs/reconciled_behavior_evaluation.json")
-    comp_json = Path("outputs/dataset_comparison_table.json")
+    eval_json, comp_json = _require_local_offline_report_artifacts()
     out_html = tmp_path / "test_report.html"
 
     result_path = generate_offline_report(eval_json, comp_json, out_html)
@@ -102,10 +105,11 @@ def test_generate_offline_report_html(tmp_path: Path):
 
 
 def test_rendered_videos_exist_for_all_failures():
+    eval_json, _ = _require_local_offline_report_artifacts()
     videos_dir = Path("outputs/failure_report_offline/videos")
-    assert videos_dir.is_dir(), "Videos directory must exist"
+    if not videos_dir.is_dir():
+        pytest.skip("local gitignored rendered failure videos under outputs/failure_report_offline/videos are not present")
 
-    eval_json = Path("outputs/reconciled_behavior_evaluation.json")
     data = json.loads(eval_json.read_text(encoding="utf-8"))
     failures = [c for c in data["clips"] if not c.get("primary_correct")]
 
