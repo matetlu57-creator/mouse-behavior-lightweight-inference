@@ -1035,10 +1035,12 @@ class SiteSupervisor:
                     if state is None:
                         continue
                     if state.process is not None and state.process.poll() is not None:
+                        # Leave state.process intact for watchdog tick() so unexpected
+                        # exits are always counted in restart_count and rate-limited.
                         state.last_exit_code = state.process.returncode
-                        state.process = None
-                        state.pid = None
-                    if state.process is not None:
+                        state.healthy = False
+                        state.last_health = None
+                    elif state.process is not None:
                         state.healthy = ok
                         state.last_health = payload
                         if ok:

@@ -399,3 +399,54 @@ def test_live_hub_lifecycle_security_reload_and_autorestart(tmp_path: Path) -> N
         server.shutdown()
         server.server_close()
         thread.join(timeout=4)
+
+
+def test_snapshot_after_child_crash_preserves_restart_accounting_for_watchdog(tmp_path: Path) -> None:
+    """Calling snapshot(probe_live=True) right after a crash must not swallow restart_count from tick()."""
+    from mouse_behavior.visualization.site_hub import SiteSupervisor
+
+    state_dir = tmp_path / "hub_race"
+    dummy_script = _write_dummy_site_script(tmp_path)
+    port = _free_loopback_port()
+    store = SiteRegistryStore(state_dir, hub_port=DEFAULT_HUB_PORT)
+    store.upsert_site(
+        {
+            "site_id": "dummy_race",
+            "title": "Dummy Race",
+            "category": "review",
+            "host": "127.0.0.1",
+            "port": port,
+            "health_path": "/api/health",
+            "command": [sys.executable, str(dummy_script), str(port)],
+            "cwd": str(tmp_path),
+            "enabled": True,
+            "auto_restart": True,
+        }
+    )
+    supervisor = SiteSupervisor(store, poll_interval_s=60.0)
+    try:
+        row0 = supervisor.start_site("dummy_race", manual=True)
+        assert row0["healthy"] is True
+        old_pid = row0["pid"]
+        assert old_pid is not None
+
+        with supervisor._lock:
+            proc = supervisor._states["dummy_race"].process
+            assert proc is not None
+            proc.kill()
+            proc.wait(timeout=3)
+
+        # Simulate fast Linux ECONNREFUSED: snapshot() runs before watchdog tick().
+        snap_before_tick = supervisor.snapshot(probe_live=True)
+        assert snap_before_tick["sites"][0]["healthy"] is False
+
+        # Watchdog tick() must still detect the dead process, increment restart_count, and respawn it.
+        supervisor.tick()
+        snap_after_tick = supervisor.snapshot(probe_live=True)
+        row1 = snap_after_tick["sites"][0]
+        assert row1["restart_count"] == 1
+        assert row1["healthy"] is True
+        assert row1["pid"] is not None and row1["pid"] != old_pid
+    finally:
+        supervisor.stop_all()
+
