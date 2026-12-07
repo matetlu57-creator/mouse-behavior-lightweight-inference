@@ -8,7 +8,6 @@ verified frame-accurate H.264 clip collection APIs writing exclusively under
 from __future__ import annotations
 
 import json
-import mimetypes
 import re
 import secrets
 import socket
@@ -42,6 +41,20 @@ _STATIC_MIME_TYPES = {
     "app.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
 }
+_STATIC_MIME_BY_SUFFIX = {
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".json": "application/json; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+}
+_ALLOWED_STREAM_MIME_TYPES = frozenset(_STATIC_MIME_TYPES.values()) | frozenset(
+    _STATIC_MIME_BY_SUFFIX.values()
+) | {"application/octet-stream"}
 
 
 class ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
@@ -249,9 +262,13 @@ def create_mouse_clip_review_server(
                     status = 206
 
                 length = (end - start + 1) if size > 0 else 0
-                mime = content_type or mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
+                raw_mime = (
+                    content_type
+                    if content_type in _ALLOWED_STREAM_MIME_TYPES
+                    else _STATIC_MIME_BY_SUFFIX.get(file_path.suffix.lower(), "application/octet-stream")
+                )
                 self.send_response(status)
-                self.send_header("Content-Type", mime)
+                self.send_header("Content-Type", raw_mime)
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Length", str(length))
                 if no_store:

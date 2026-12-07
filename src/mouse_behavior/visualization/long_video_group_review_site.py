@@ -9,7 +9,6 @@ Supports:
 from __future__ import annotations
 
 import json
-import mimetypes
 import re
 import shutil
 import threading
@@ -30,6 +29,63 @@ DEFAULT_REVIEW_SITE_DIR = _REPO_ROOT / "outputs" / "long_video_group_review_site
 DEFAULT_REVIEW_SITE_PORT = 8790
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]+$")
 _REVIEWS_LOCK = threading.Lock()
+_STATIC_MIME_BY_SUFFIX: dict[str, str] = {
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".json": "application/json; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+}
+_ALLOWED_MIME_VALUES = frozenset(_STATIC_MIME_BY_SUFFIX.values()) | {"application/octet-stream"}
+
+
+def _is_safe_videos_req_path(req_path: str) -> bool:
+    """Validate relative URL path syntax for ``videos/...`` without raw path joins."""
+    if not req_path or "\\" in req_path or "\x00" in req_path:
+        return False
+    parts = req_path.split("/")
+    if len(parts) < 2 or parts[0] != "videos":
+        return False
+    return all(
+        bool(seg) and seg not in {".", ".."} and bool(_SAFE_SEGMENT_RE.fullmatch(seg))
+        for seg in parts[1:]
+    )
+
+
+def _lookup_safe_video_file(site_dir: Path, req_path: str) -> tuple[Path, str] | None:
+    """Resolve an existing file under ``site_dir/videos`` via directory entry matching."""
+    if not _is_safe_videos_req_path(req_path):
+        return None
+    parts = req_path.split("/")[1:]
+    current = (site_dir / "videos").resolve()
+    if not current.is_dir():
+        return None
+    for idx, seg in enumerate(parts):
+        try:
+            entries = list(current.iterdir())
+        except OSError:
+            return None
+        matched = next((entry for entry in entries if entry.name == seg), None)
+        if matched is None or matched.is_symlink():
+            return None
+        if idx < len(parts) - 1:
+            if not matched.is_dir():
+                return None
+            current = matched
+        else:
+            if not matched.is_file():
+                return None
+            resolved_root = (site_dir / "videos").resolve()
+            resolved_file = matched.resolve()
+            if not resolved_file.is_relative_to(resolved_root):
+                return None
+            mime = _STATIC_MIME_BY_SUFFIX.get(matched.suffix.lower(), "application/octet-stream")
+            return resolved_file, mime
+    return None
 
 DEMO_FALLBACK_LONG_VIDEO_BUNDLE: dict[str, Any] = {
     "schema_version": 1,
@@ -1058,9 +1114,10 @@ class LongVideoGroupReviewHandler(BaseHTTPRequestHandler):
                 except ValueError:
                     start, end, status = 0, size - 1, 200
 
+        safe_mime = mime_type if mime_type in _ALLOWED_MIME_VALUES else "application/octet-stream"
         length = (end - start + 1) if size > 0 else 0
         self.send_response(status)
-        self.send_header("Content-Type", mime_type)
+        self.send_header("Content-Type", safe_mime)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
         if status == 206:
@@ -1144,14 +1201,15 @@ class LongVideoGroupReviewHandler(BaseHTTPRequestHandler):
             return
 
         if req_path.startswith("videos/"):
-            rel = Path(req_path)
-            target = (self.site_dir / rel).resolve()
-            videos_root = (self.site_dir / "videos").resolve()
-            if not target.is_relative_to(videos_root):
+            if not _is_safe_videos_req_path(req_path):
                 self._send_json(400, {"error": "Invalid path"})
                 return
-            mime, _ = mimetypes.guess_type(str(target))
-            self._stream_file(target, mime or "application/octet-stream", head_only)
+            looked_up = _lookup_safe_video_file(self.site_dir, req_path)
+            if looked_up is None:
+                self._send_json(404, {"error": "File not found"})
+                return
+            target, mime = looked_up
+            self._stream_file(target, mime, head_only)
             return
 
         self._send_json(404, {"error": "Not found", "route": req_path})
