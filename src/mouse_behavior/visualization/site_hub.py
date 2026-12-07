@@ -859,6 +859,39 @@ class SiteSupervisor:
             except Exception as exc:
                 LOGGER.warning("site hub watchdog tick failed: %s", exc)
 
+    def _record_unexpected_exit_locked(
+        self,
+        state: _ManagedSiteState,
+        rc: int,
+        now: float,
+        to_restart: list[str],
+    ) -> None:
+        """Record an unexpected child exit and queue a rate-limited auto-restart if enabled."""
+        spec = state.spec
+        state.process = None
+        state.pid = None
+        state.healthy = False
+        state.last_health = None
+        state.last_exit_code = rc
+        if spec["enabled"] and spec["auto_restart"] and not state.manual_stopped:
+            cutoff = now - self.restart_window_s
+            while state.restart_timestamps and state.restart_timestamps[0] < cutoff:
+                state.restart_timestamps.popleft()
+            if len(state.restart_timestamps) >= self.max_rapid_restarts:
+                state.status = "error"
+                state.last_error = (
+                    f"{int(self.restart_window_s)}s 内连续退出 {len(state.restart_timestamps)} 次"
+                    f"（退出码 {rc}），已暂停自动拉起"
+                )
+            else:
+                state.restart_timestamps.append(now)
+                state.restart_count += 1
+                state.status = "restarting"
+                state.last_error = f"进程异常退出（退出码 {rc}），正在自动拉起"
+                to_restart.append(spec["site_id"])
+        else:
+            state.status = "stopped" if spec["enabled"] else "disabled"
+
     def tick(self) -> None:
         """Run one monitoring and auto-restart pass across registered sites."""
         probe_targets: list[tuple[str, str, int, str]] = []
@@ -883,29 +916,7 @@ class SiteSupervisor:
                 if proc is not None:
                     rc = proc.poll()
                     if rc is not None:
-                        state.process = None
-                        state.pid = None
-                        state.healthy = False
-                        state.last_health = None
-                        state.last_exit_code = rc
-                        if spec["enabled"] and spec["auto_restart"] and not state.manual_stopped:
-                            cutoff = now - self.restart_window_s
-                            while state.restart_timestamps and state.restart_timestamps[0] < cutoff:
-                                state.restart_timestamps.popleft()
-                            if len(state.restart_timestamps) >= self.max_rapid_restarts:
-                                state.status = "error"
-                                state.last_error = (
-                                    f"{int(self.restart_window_s)}s 内连续退出 {len(state.restart_timestamps)} 次"
-                                    f"（退出码 {rc}），已暂停自动拉起"
-                                )
-                            else:
-                                state.restart_timestamps.append(now)
-                                state.restart_count += 1
-                                state.status = "restarting"
-                                state.last_error = f"进程异常退出（退出码 {rc}），正在自动拉起"
-                                to_restart.append(sid)
-                        else:
-                            state.status = "stopped" if spec["enabled"] else "disabled"
+                        self._record_unexpected_exit_locked(state, rc, now, to_restart)
                     else:
                         probe_targets.append((sid, spec["host"], spec["port"], spec["health_path"]))
                 elif state.status == "external_running" or (
@@ -934,19 +945,23 @@ class SiteSupervisor:
                 state = self._states.get(sid)
                 if state is None:
                     continue
-                if state.process is not None and state.process.poll() is None:
-                    state.healthy = ok
-                    state.last_health = payload
-                    if ok:
-                        state.status = "running"
-                        state.last_error = None
+                if state.process is not None:
+                    rc = state.process.poll()
+                    if rc is not None:
+                        self._record_unexpected_exit_locked(state, rc, now, to_restart)
                     else:
-                        elapsed = now - (state.started_monotonic or now)
-                        if elapsed < 12.0 and state.status == "starting":
-                            state.status = "starting"
+                        state.healthy = ok
+                        state.last_health = payload
+                        if ok:
+                            state.status = "running"
+                            state.last_error = None
                         else:
-                            state.status = "unhealthy"
-                            state.last_error = err or "health check failed"
+                            elapsed = now - (state.started_monotonic or now)
+                            if elapsed < 12.0 and state.status == "starting":
+                                state.status = "starting"
+                            else:
+                                state.status = "unhealthy"
+                                state.last_error = err or "health check failed"
                 elif state.status == "external_running":
                     if ok:
                         state.healthy = True
