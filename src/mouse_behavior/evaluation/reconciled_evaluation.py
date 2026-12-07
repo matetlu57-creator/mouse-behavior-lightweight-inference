@@ -32,6 +32,13 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from mouse_behavior.behavior.hierarchy_schema import (
+    INTRA_LAYER_PRIORITY_RANK,
+    LAYER_GROUP,
+    LAYER_INDIVIDUAL,
+    LAYER_SOCIAL,
+    POSTURE_INDIVIDUAL_BEHAVIORS,
+)
 from mouse_behavior.behavior.individual_rules import (
     DEFAULT_INDIVIDUAL_CONFIG,
     individual_rule_masks,
@@ -61,8 +68,8 @@ from mouse_behavior.evaluation.social_event_geometry import (
     endpoint_distances,
 )
 from mouse_behavior.evaluation.social_heuristic_config import (
-    OPTIMIZED_SOCIAL_HEURISTIC_CONFIG,
     SocialHeuristicConfig,
+    UNIFIED_SOCIAL_HEURISTIC_CONFIG,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -297,7 +304,7 @@ def _load_worker_context(config_path: Path) -> tuple[HeuristicParameters, Heuris
     if cached is not None:
         return cached
     params = config_seed_parameters(load_config(config_path))
-    opt_params = social_profiles(params, OPTIMIZED_SOCIAL_HEURISTIC_CONFIG)[0]
+    opt_params = social_profiles(params, UNIFIED_SOCIAL_HEURISTIC_CONFIG)[0]
     _WORKER_CACHE[key] = (params, opt_params)
     return params, opt_params
 
@@ -1120,7 +1127,7 @@ def _evaluate_clip_worker(task: tuple[ClipIndexEntry, str, bool, Mapping[str, An
     entry, config_path_str, all_behaviors, scale_receipt = task
     config_path = Path(config_path_str)
     params, opt_params = _load_worker_context(config_path)
-    social_cfg = OPTIMIZED_SOCIAL_HEURISTIC_CONFIG
+    social_cfg = UNIFIED_SOCIAL_HEURISTIC_CONFIG
 
     clip_dir = Path(entry.clip_dir)
     gt_behavior = entry.behavior
@@ -1187,6 +1194,88 @@ def _evaluate_clip_worker(task: tuple[ClipIndexEntry, str, bool, Mapping[str, An
         CANONICAL_TO_DISPLAY.get(k, k): _clean_float(v, digits=4)
         for k, v in dict(cti.get("candidate_scores", {})).items()
         if float(v) > 0.0
+    }
+
+    # 4D Blind Hierarchical Evaluation (strictly derived from locked blind full-ID pred["hierarchical_output"])
+    hier_dict = pred.get("hierarchical_output") if isinstance(pred.get("hierarchical_output"), Mapping) else {}
+    hier_layers = hier_dict.get("layers", {}) if isinstance(hier_dict, Mapping) else {}
+    hier_top1_map = hier_dict.get("layer_blind_top1", {}) if isinstance(hier_dict, Mapping) else {}
+    hier_cons = hier_dict.get("containment_consistency", {}) if isinstance(hier_dict, Mapping) else {}
+    gt_ids_tuple = tuple(sorted(int(x) for x in target_ids))
+
+    # Dim 1: Layer-scoped blind strict joint Top-1 (Group & Social)
+    hier_layer_top1_entry = hier_top1_map.get(layer) if layer in (LAYER_GROUP, LAYER_SOCIAL) else None
+    hier_layer_blind_top1_can = (
+        hier_layer_top1_entry.get("canonical_behavior")
+        if isinstance(hier_layer_top1_entry, Mapping)
+        else None
+    )
+    hier_layer_blind_top1_disp = (
+        CANONICAL_TO_DISPLAY.get(hier_layer_blind_top1_can, hier_layer_blind_top1_can)
+        if hier_layer_blind_top1_can
+        else None
+    )
+    hier_layer_blind_top1_ids = (
+        sorted(int(x) for x in hier_layer_top1_entry.get("mouse_ids", ()))
+        if isinstance(hier_layer_top1_entry, Mapping)
+        else []
+    )
+    hier_layer_blind_top1_score = (
+        float(hier_layer_top1_entry.get("score", 0.0))
+        if isinstance(hier_layer_top1_entry, Mapping)
+        else 0.0
+    )
+    hier_layer_blind_top1_correct: bool | None = (
+        bool(
+            hier_layer_blind_top1_can == gt_canonical
+            and tuple(hier_layer_blind_top1_ids) == gt_ids_tuple
+        )
+        if layer in (LAYER_GROUP, LAYER_SOCIAL)
+        else None
+    )
+
+    # Dim 2: Locked blind entity exact lookup + non-target background emission budget
+    layer_events_list = list(hier_layers.get(layer, ())) if isinstance(hier_layers, Mapping) else []
+    entity_totals: dict[str, float] = {}
+    for hev in layer_events_list:
+        if tuple(sorted(int(x) for x in hev.get("mouse_ids", ()))) == gt_ids_tuple:
+            cb = str(hev.get("canonical_behavior", ""))
+            entity_totals[cb] = entity_totals.get(cb, 0.0) + float(hev.get("score", 0.0))
+    if entity_totals:
+        hier_entity_exact_can = min(
+            entity_totals.items(),
+            key=lambda kv: (-round(float(kv[1]), 9), INTRA_LAYER_PRIORITY_RANK.get(kv[0], 99)),
+        )[0]
+    else:
+        hier_entity_exact_can = None
+    hier_entity_exact_disp = (
+        CANONICAL_TO_DISPLAY.get(hier_entity_exact_can, hier_entity_exact_can)
+        if hier_entity_exact_can
+        else None
+    )
+    hier_entity_exact_correct = bool(hier_entity_exact_can == gt_canonical)
+
+    bg_group_entities = {
+        (str(e.get("canonical_behavior", "")), tuple(sorted(int(x) for x in e.get("mouse_ids", ()))))
+        for e in hier_layers.get(LAYER_GROUP, ())
+        if not (layer == LAYER_GROUP and tuple(sorted(int(x) for x in e.get("mouse_ids", ()))) == gt_ids_tuple)
+    }
+    bg_social_pairs = {
+        tuple(sorted(int(x) for x in e.get("mouse_ids", ())))
+        for e in hier_layers.get(LAYER_SOCIAL, ())
+        if not (layer == LAYER_SOCIAL and tuple(sorted(int(x) for x in e.get("mouse_ids", ()))) == gt_ids_tuple)
+    }
+    bg_posture_mice = {
+        int(e["mouse_ids"][0])
+        for e in hier_layers.get(LAYER_INDIVIDUAL, ())
+        if e.get("mouse_ids")
+        and str(e.get("canonical_behavior", "")) in POSTURE_INDIVIDUAL_BEHAVIORS
+        and not (layer == LAYER_INDIVIDUAL and tuple(sorted(int(x) for x in e.get("mouse_ids", ()))) == gt_ids_tuple)
+    }
+    hier_background_emission = {
+        "non_target_group_entity_count": len(bg_group_entities),
+        "non_target_social_active_pair_count": len(bg_social_pairs),
+        "non_target_posture_mouse_count": len(bg_posture_mice),
     }
 
     # Individual masks on target animals (fast ~5ms; gives Static/Locomotion context for all layers)
@@ -1639,12 +1728,23 @@ def _evaluate_clip_worker(task: tuple[ClipIndexEntry, str, bool, Mapping[str, An
             "attack_historical_coverage_ge_0.3": (
                 true_target_coverage >= 0.3 if gt_behavior == "Attack" else None
             ),
-            # Strict target-ID joint (blind predict_features + select_top1)
+            # Strict target-ID joint (legacy flat-15 blind predict_features + select_top1)
             "pf_joint_predicted_behavior": pf_joint_behavior_display,
             "pf_joint_predicted_canonical": pf_joint_behavior,
             "pf_joint_predicted_target_ids": pf_joint_target_ids,
             "pf_joint_score": _clean_float(pf_joint_score, digits=4),
             "pf_joint_correct": pf_joint_correct,
+            # Top-down 3-layer blind hierarchical metrics
+            "hier_layer_blind_top1_behavior": hier_layer_blind_top1_disp,
+            "hier_layer_blind_top1_canonical": hier_layer_blind_top1_can,
+            "hier_layer_blind_top1_target_ids": hier_layer_blind_top1_ids,
+            "hier_layer_blind_top1_score": _clean_float(hier_layer_blind_top1_score, digits=4),
+            "hier_layer_blind_top1_correct": hier_layer_blind_top1_correct,
+            "hier_entity_exact_behavior": hier_entity_exact_disp,
+            "hier_entity_exact_canonical": hier_entity_exact_can,
+            "hier_entity_exact_correct": hier_entity_exact_correct,
+            "hier_background_emission": hier_background_emission,
+            "hier_containment_consistency": dict(hier_cons),
             # Target-conditioned predict_features (pf_pair for social)
             "pf_target_predicted_behavior": pf_target_behavior_display,
             "pf_target_predicted_canonical": pf_target_behavior,
@@ -1906,6 +2006,81 @@ def aggregate_cohort_metrics(records: Sequence[Mapping[str, Any]], name: str) ->
     primary_fails = [r for r in records if not r["primary_correct"]]
     joint_fails = [r for r in records if not r["pf_joint_correct"]]
 
+    # Aggregate 4D blind hierarchical metrics
+    group_recs = [r for r in records if r.get("layer") == LAYER_GROUP]
+    social_recs = [r for r in records if r.get("layer") == LAYER_SOCIAL]
+    ind_recs = [r for r in records if r.get("layer") == LAYER_INDIVIDUAL]
+    grp_top1_ok = sum(1 for r in group_recs if r.get("hier_layer_blind_top1_correct") is True)
+    soc_top1_ok = sum(1 for r in social_recs if r.get("hier_layer_blind_top1_correct") is True)
+    ent_ok_all = sum(1 for r in records if r.get("hier_entity_exact_correct"))
+    ent_ok_grp = sum(1 for r in group_recs if r.get("hier_entity_exact_correct"))
+    ent_ok_soc = sum(1 for r in social_recs if r.get("hier_entity_exact_correct"))
+    ent_ok_ind = sum(1 for r in ind_recs if r.get("hier_entity_exact_correct"))
+    cons_clean = sum(
+        1
+        for r in records
+        if isinstance(r.get("hier_containment_consistency"), Mapping)
+        and r["hier_containment_consistency"].get("all_invariants_clean") is True
+    )
+    bg_grp_avg = (
+        round(
+            sum(
+                int((r.get("hier_background_emission") or {}).get("non_target_group_entity_count", 0))
+                for r in records
+            )
+            / total,
+            4,
+        )
+        if total
+        else 0.0
+    )
+    bg_soc_avg = (
+        round(
+            sum(
+                int((r.get("hier_background_emission") or {}).get("non_target_social_active_pair_count", 0))
+                for r in records
+            )
+            / total,
+            4,
+        )
+        if total
+        else 0.0
+    )
+    bg_pos_avg = (
+        round(
+            sum(
+                int((r.get("hier_background_emission") or {}).get("non_target_posture_mouse_count", 0))
+                for r in records
+            )
+            / total,
+            4,
+        )
+        if total
+        else 0.0
+    )
+    hierarchical_blind_metrics = {
+        "group_strict_joint_top1_correct": grp_top1_ok,
+        "group_strict_joint_top1_total": len(group_recs),
+        "group_strict_joint_top1_accuracy": _rate(grp_top1_ok, len(group_recs)),
+        "social_strict_joint_top1_correct": soc_top1_ok,
+        "social_strict_joint_top1_total": len(social_recs),
+        "social_strict_joint_top1_accuracy": _rate(soc_top1_ok, len(social_recs)),
+        "blind_entity_exact_correct": ent_ok_all,
+        "blind_entity_exact_accuracy": _rate(ent_ok_all, total),
+        "blind_entity_exact_by_layer": {
+            LAYER_GROUP: {"correct": ent_ok_grp, "total": len(group_recs), "accuracy": _rate(ent_ok_grp, len(group_recs))},
+            LAYER_SOCIAL: {"correct": ent_ok_soc, "total": len(social_recs), "accuracy": _rate(ent_ok_soc, len(social_recs))},
+            LAYER_INDIVIDUAL: {"correct": ent_ok_ind, "total": len(ind_recs), "accuracy": _rate(ent_ok_ind, len(ind_recs))},
+        },
+        "background_emission_budget_mean_per_clip": {
+            "non_target_group_entities": bg_grp_avg,
+            "non_target_social_active_pairs": bg_soc_avg,
+            "non_target_posture_mice": bg_pos_avg,
+        },
+        "containment_consistency_clean_clips": cons_clean,
+        "containment_consistency_pass_rate": _rate(cons_clean, total),
+    }
+
     return {
         "cohort": name,
         "total_clips": total,
@@ -1941,6 +2116,7 @@ def aggregate_cohort_metrics(records: Sequence[Mapping[str, Any]], name: str) ->
             )
         ),
         "per_behavior": per_behavior,
+        "hierarchical_blind_metrics": hierarchical_blind_metrics,
         "confusion_primary": {truth: dict(sorted(cnts.items())) for truth, cnts in sorted(confusion_primary.items())},
         "confusion_pf_joint": {truth: dict(sorted(cnts.items())) for truth, cnts in sorted(confusion_pf_joint.items())},
     }
@@ -2187,8 +2363,8 @@ def evaluate_single_dataset(
             "use_metadata_distance_scale": use_metadata_distance_scale,
             "metadata_distance_scale_clip_count": meta_scale_count,
             "benchmark_scale_policy": "legacy_clip_benchmarks_keep_their_original_internal_scale",
-            "social_config_name": "OPTIMIZED_SOCIAL_HEURISTIC_CONFIG",
-            "social_config": OPTIMIZED_SOCIAL_HEURISTIC_CONFIG.as_dict(),
+            "social_config_name": "UNIFIED_SOCIAL_HEURISTIC_CONFIG",
+            "social_config": UNIFIED_SOCIAL_HEURISTIC_CONFIG.as_dict(),
             "all_behaviors": all_behaviors,
             "enable_posture_screen": all_behaviors,
             "suspended_posture_behaviors": [] if all_behaviors else sorted(SUSPENDED_DISPLAY_BEHAVIORS),
@@ -2311,8 +2487,8 @@ def evaluate_and_reconcile_datasets(
             "scale_policy": "dataset_b_frozen_source_scales_a_default" if dataset_b_scales is not None else "body_length_7.918cm_default",
             "dataset_b_source_scales": str(dataset_b_source_scales) if dataset_b_source_scales is not None else None,
             "benchmark_scale_policy": "legacy_clip_benchmarks_keep_their_original_internal_scale",
-            "social_config_name": "OPTIMIZED_SOCIAL_HEURISTIC_CONFIG",
-            "social_config": OPTIMIZED_SOCIAL_HEURISTIC_CONFIG.as_dict(),
+            "social_config_name": "UNIFIED_SOCIAL_HEURISTIC_CONFIG",
+            "social_config": UNIFIED_SOCIAL_HEURISTIC_CONFIG.as_dict(),
             "all_behaviors": all_behaviors,
             "enable_posture_screen": all_behaviors,
             "suspended_posture_behaviors": [] if all_behaviors else sorted(SUSPENDED_DISPLAY_BEHAVIORS),

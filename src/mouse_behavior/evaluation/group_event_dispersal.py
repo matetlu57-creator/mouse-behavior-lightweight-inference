@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import sys
-from typing import Any
+from typing import Any, Sequence
 
 import cv2
 import numpy as np
@@ -377,6 +377,44 @@ def _departure_process_mask(centers: np.ndarray, observed: np.ndarray,
     return _select_departure_for_checkpoint(prepared, checkpoint)
 
 
+def _prune_chain_outliers(
+    positions: np.ndarray,
+    seed: Sequence[int],
+    neighbor_cm: float,
+    *,
+    max_core_radius_factor: float = 1.5,
+) -> tuple[tuple[int, ...], np.ndarray]:
+    """Keep only members spatially compact around the densest origin core.
+
+    Prevents single-linkage chains (e.g. a distant mouse in another corner bridged
+    by intermediate mice) from polluting a compact dispersal origin cluster.
+    """
+    valid_slots = [int(s) for s in seed if np.isfinite(positions[int(s)]).all()]
+    if len(valid_slots) <= 2:
+        pts = positions[valid_slots] if valid_slots else np.empty((0, 2), dtype=float)
+        anchor = np.median(pts, axis=0) if len(pts) else np.full(2, np.nan, dtype=float)
+        return tuple(sorted(valid_slots)), anchor
+    pts = np.asarray(positions[valid_slots], dtype=float)
+    dists = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)
+    # Pick the densest core member (most neighbors within neighbor_cm, smallest mean dist).
+    deg = (dists <= neighbor_cm + 1e-9).sum(axis=1)
+    best_i = max(
+        range(len(valid_slots)),
+        key=lambda i: (int(deg[i]), -float(dists[i, dists[i] <= neighbor_cm + 1e-9].mean()), -valid_slots[i]),
+    )
+    core_indices = np.flatnonzero(dists[best_i] <= neighbor_cm + 1e-9)
+    anchor = np.median(pts[core_indices], axis=0)
+    max_radius = max(float(neighbor_cm), float(max_core_radius_factor) * float(neighbor_cm))
+    kept = [
+        valid_slots[i]
+        for i in range(len(valid_slots))
+        if float(np.linalg.norm(pts[i] - anchor)) <= max_radius + 1e-9
+    ]
+    if len(kept) >= 2:
+        anchor = np.median(positions[kept], axis=0)
+    return tuple(sorted(kept)), anchor
+
+
 def _initial_compact_components(
     f: ExportedFeatures, near: np.ndarray, neighbor_cm: float,
 ) -> list[tuple[int, ...]]:
@@ -397,11 +435,13 @@ def _initial_compact_components(
         if len(seen):
             first_observed[slot] = int(seen[0])
     result = []
-    for seed in _components(adjacency, visible[first]):
-        if len(seed) < 2:
+    for raw_seed in _components(adjacency, visible[first]):
+        if len(raw_seed) < 2:
+            continue
+        seed, anchor = _prune_chain_outliers(f.centers_cm[first], raw_seed, neighbor_cm)
+        if len(seed) < 2 or not np.isfinite(anchor).all():
             continue
         members = set(seed)
-        anchor = np.median(f.centers_cm[first, list(seed)], axis=0)
         for slot in range(tracks):
             if slot in members or first_observed[slot] >= len(visible):
                 continue
@@ -561,12 +601,16 @@ def _compact_origin_episodes(
             for index in retired:
                 stops[index] = frame
             active.difference_update(retired)
-            anchor = np.median(f.centers_cm[frame, list(seed)], axis=0)
+            compact_seed, anchor = _prune_chain_outliers(f.centers_cm[frame], seed, neighbor_cm)
+            if len(compact_seed) < 2 or not np.isfinite(anchor).all():
+                continue
             first = next_observed[frame]
-            members = set(seed)
+            members = set(compact_seed)
             for slot in np.flatnonzero(first < count):
+                if int(slot) in members:
+                    continue
                 position = f.centers_cm[first[slot], slot]
-                if np.linalg.norm(position - anchor) <= neighbor_cm:
+                if np.isfinite(position).all() and np.linalg.norm(position - anchor) <= neighbor_cm:
                     members.add(int(slot))
             members = tuple(sorted(members))
             centers, observed = f.centers_cm[:, members], visible[:, members]
@@ -574,7 +618,7 @@ def _compact_origin_episodes(
             index = len(origins)
             active.add(index)
             departures[index] = centers, observed, joins, points
-            origins.append((frame, seed, members))
+            origins.append((frame, compact_seed, members))
         previous = near[frame]
 
     result = []

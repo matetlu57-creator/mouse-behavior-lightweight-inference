@@ -251,7 +251,14 @@ def test_core_keeps_dispersal_endpoint_confirmation_from_context(tmp_path):
     parent, _ = infer_window_events(store.window(0, count), fps, scale, params)
     dispersal = [event for event in parent if event["canonical_behavior"] == "dispersal"]
     assert dispersal and any(event["end_frame"] == count for event in dispersal)
-    result, _ = infer_video_events(store, {"source_video": {"fps": fps, "frame_count": count}}, scale, params)
+    result, _ = infer_video_events(
+        store,
+        {"source_video": {"fps": fps, "frame_count": count}},
+        scale,
+        params,
+        enable_fine_cropping=False,
+        enforce_hierarchical_arbitration=False,
+    )
     children = [event for event in result if event["canonical_behavior"] == "dispersal"]
     assert children and all(event["end_frame"] == count for event in children)
     assert any(event.get("retained_complete_parent_for_semantics") for event in children)
@@ -491,7 +498,8 @@ def test_accurate_seek_keeps_numbered_source_first_and_last_frames(tmp_path, fps
     events = [merge_events([dict(event(start, end), behavior="Locomotion", canonical_behavior="locomotion")])[0]
               for start, end in ((0, 16), (17, 33), (32, 48))]
     full = render_full_package(video, tmp_path / "full", store, events, binding, {})
-    manifest = export_packages(tmp_path / "clips", Path(full["video_path"]), store, events, binding, {})
+    manifest = export_packages(tmp_path / "clips", Path(full["video_path"]), store, events, binding, {},
+                               reject_same_behavior_target_overlaps=False)
     source_capture = cv2.VideoCapture(full["video_path"])
     reference = []
     while True:
@@ -642,9 +650,11 @@ def test_parallel_context_cores_are_bitexact_with_real_positive_chase_roles_and_
     scale = dict(reference_body_cm=7.918, cm_per_pixel=.1)
     params = config_seed_parameters({})
     serial, audit = infer_video_events(TrackStore(database), binding, scale, params,
-                                      core_seconds=1.5, context_seconds=10, workers=1)
+                                      core_seconds=1.5, context_seconds=10, workers=1,
+                                      enable_fine_cropping=False)
     parallel, parallel_audit = infer_video_events(TrackStore(database), binding, scale, params,
-                                                core_seconds=1.5, context_seconds=10, workers=2)
+                                                core_seconds=1.5, context_seconds=10, workers=2,
+                                                enable_fine_cropping=False)
     chasing = [event for event in serial if event["canonical_behavior"] == "chase"]
     assert chasing and any(event["actor_id"] == 100 and event["target_id"] == 101 for event in chasing)
     assert any(event["role_unknown_frame_intervals"] for event in chasing)
@@ -668,10 +678,12 @@ def test_clip_parallel_all_four_payload_hashes_equal_serial_for_multiple_positiv
         row["role_support_frame_intervals"] = [[row["start_frame"], row["end_frame"]]]
     full = render_full_package(video, tmp_path / "full", store, events, binding, scale)
     started = perf_counter()
-    serial = export_packages(tmp_path / "serial", Path(full["video_path"]), store, events, binding, scale, workers=1, clip_preset=clip_preset)
+    serial = export_packages(tmp_path / "serial", Path(full["video_path"]), store, events, binding, scale,
+                             workers=1, clip_preset=clip_preset, reject_same_behavior_target_overlaps=False)
     serial_seconds = perf_counter() - started
     started = perf_counter()
-    parallel = export_packages(tmp_path / "parallel", Path(full["video_path"]), store, events, binding, scale, workers=3, clip_preset=clip_preset)
+    parallel = export_packages(tmp_path / "parallel", Path(full["video_path"]), store, events, binding, scale,
+                               workers=3, clip_preset=clip_preset, reject_same_behavior_target_overlaps=False)
     print(f"synthetic export {clip_preset}: {len(events)} events, serial={serial_seconds:.4f}s, parallel3={perf_counter() - started:.4f}s")
     assert [r["event_id"] for r in parallel] == [e["event_id"] for e in events]
     for left, right in zip(serial, parallel):

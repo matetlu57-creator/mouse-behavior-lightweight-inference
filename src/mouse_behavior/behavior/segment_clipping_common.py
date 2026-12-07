@@ -53,7 +53,7 @@ MIN_PARTICIPANTS_BY_BEHAVIOR: dict[str, int] = {
 
 MAX_DURATION_S_BY_BEHAVIOR: dict[str, float] = {
     "huddle": 15.0,
-    "dispersal": 15.0,
+    "dispersal": 9.0,
     "group_locomotion": 9.0,
     "isolation": 20.0,
 }

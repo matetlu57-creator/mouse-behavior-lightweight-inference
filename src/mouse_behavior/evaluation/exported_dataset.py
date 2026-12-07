@@ -91,6 +91,8 @@ EXPORTED_DATASET_SOURCE_FILES = (
     'src/mouse_behavior/behavior/collective_state.py',
     'src/mouse_behavior/behavior/duration_policy.py',
     'src/mouse_behavior/behavior/event_boundaries.py',
+    'src/mouse_behavior/behavior/hierarchy_assembler.py',
+    'src/mouse_behavior/behavior/hierarchy_schema.py',
     'src/mouse_behavior/behavior/individual_rules.py',
     'src/mouse_behavior/behavior/posture_measurements.py',
     'src/mouse_behavior/behavior/posture_rules.py',

@@ -20,6 +20,15 @@ import imageio_ffmpeg
 import numpy as np
 
 from mouse_behavior.evaluation.segment_export import _sha256, _verify_video, _write_json
+from mouse_behavior.behavior.hierarchy_schema import (
+    ALL_HIERARCHY_CANONICAL_BEHAVIORS,
+    LAYER_GROUP,
+    LAYER_INDIVIDUAL,
+    LAYER_SOCIAL,
+    behavior_layer,
+    canonicalize_hierarchy_behavior,
+    layer_display_sort_key,
+)
 from mouse_behavior.behavior.individual_rules import INDIVIDUAL_RULE_REVISION
 from mouse_behavior.behavior.duration_policy import require_event_duration
 from mouse_behavior.behavior.event_boundaries import EventBoundary
@@ -32,10 +41,11 @@ LOGGER = logging.getLogger(__name__)
 KEYPOINT_NAMES = ["nose", "right_ear", "left_ear", "base_of_neck", "left_hip", "right_hip", "base_of_tail"]
 SKELETON = [[0, 1], [0, 2], [1, 3], [2, 3], [3, 4], [3, 5], [4, 6], [5, 6]]
 PAYLOADS = ("clip.mp4", "annotation.json", "metadata.json", "tracks.json")
-DISPLAY_PRIORITY = {"attack": 0, "chase": 1, "approach": 2, "nose_head_contact": 3,
-                    "nose_tail_contact": 3, "social_clustering": 4, "dispersal": 4,
-                    "group_locomotion": 4, "huddle": 4, "isolation": 5, "together": 6,
-                    "locomotion": 10, "stationary": 11}
+# Top-down 3-layer display priority: Group (0..4) -> Social (10..15) -> Individual (20..23).
+DISPLAY_PRIORITY = {
+    beh: layer_display_sort_key(beh)[0] * 10 + layer_display_sort_key(beh)[1]
+    for beh in ALL_HIERARCHY_CANONICAL_BEHAVIORS
+}
 
 
 def _duration_parameters(binding: dict):
@@ -85,6 +95,8 @@ def _new_directory(path: Path) -> None:
 
 
 def _point(points: np.ndarray, index: int) -> tuple[int, int] | None:
+    if points.ndim != 2 or index < 0 or index >= points.shape[0] or points.shape[1] < 3:
+        return None
     row = points[index]
     if np.isfinite(row).all() and row[2] >= .25:
         return tuple(np.rint(row[:2]).astype(int))
@@ -95,23 +107,36 @@ def draw_overlay(frame: np.ndarray, row: dict, events: list[dict], source_frame:
     """Head/body arrows use measured neck→nose and tail→neck, with no velocity fallback."""
     measured_positions = {}
     measured_boxes = set()
-    active_labels = {}
+    active_labels: dict[int, dict[str, str]] = {}
+    track_labels: dict[int, str] = {}
+    has_rfid = any(bool(det.get("animal_id")) for det in row["detections"])
     active_events = [event for event in events
                      if event["start_frame"] <= source_frame < event["end_frame"]]
     for event in active_events:
+        can_beh = canonicalize_hierarchy_behavior(
+            str(event.get("canonical_behavior") or event.get("behavior") or "")
+        )
+        disp_beh = str(event.get("behavior") or can_beh)
         for track in event["mouse_ids"]:
-            active_labels.setdefault(track, set()).add(event["behavior"])
+            active_labels.setdefault(track, {})[can_beh] = disp_beh
     for detection in row["detections"]:
         track = detection["track_id"]
+        animal_id = detection.get("animal_id")
+        track_label = f"M{track}({str(animal_id)[-4:]})" if animal_id else f"V{track}"
+        track_labels[track] = track_label
         color = (int(50 + (track * 37) % 200), int(50 + (track * 67) % 200), int(50 + (track * 97) % 200))
-        box = np.asarray(detection["box"], float)
-        points = np.asarray(detection["keypoints"], float)
-        measured_positions[track] = _point(points, 3)
-        if np.isfinite(box).all():
+        box = np.asarray(detection.get("box") or [], float)
+        box_valid = box.shape == (4,) and bool(np.isfinite(box).all())
+        points = np.asarray(detection.get("keypoints") or [], float)
+        pos = _point(points, 3)
+        if pos is None and box_valid:
+            pos = (int(round((box[0] + box[2]) / 2.0)), int(round((box[1] + box[3]) / 2.0)))
+        measured_positions[track] = pos
+        if box_valid:
             measured_boxes.add(track)
             left, top, right, bottom = np.rint(box).astype(int)
             cv2.rectangle(frame, (left, top), (right, bottom), color, 1)
-            cv2.putText(frame, f"V{track}", (max(left, 0), max(top - 4, 14)),
+            cv2.putText(frame, track_label, (max(left, 0), max(top - 4, 14)),
                         cv2.FONT_HERSHEY_SIMPLEX, .45, color, 1, cv2.LINE_AA)
         for left, right in SKELETON:
             a, b = _point(points, left), _point(points, right)
@@ -121,18 +146,31 @@ def draw_overlay(frame: np.ndarray, row: dict, events: list[dict], source_frame:
             a, b = _point(points, start), _point(points, end)
             if a is not None and b is not None and a != b:
                 cv2.arrowedLine(frame, a, b, arrow_color, 2, cv2.LINE_AA, tipLength=.3)
-        if track in active_labels and np.isfinite(box).all():
+        if track in active_labels and box_valid:
             # Mark only measured boxes: an inferred event never fabricates a
             # missing target's position or silently switches to another ID.
             left, top, right, bottom = np.rint(box).astype(int)
             cv2.rectangle(frame, (left, top), (right, bottom), (0, 0, 0), 6)
             cv2.rectangle(frame, (left, top), (right, bottom), (0, 255, 0), 3)
-            label = f"V{track} " + "/".join(sorted(active_labels[track]))
+            ordered_beh_labels = [
+                disp
+                for _, disp in sorted(
+                    active_labels[track].items(),
+                    key=lambda kv: (layer_display_sort_key(kv[0]), kv[1]),
+                )
+            ]
+            label = f"{track_label} " + ">".join(ordered_beh_labels)
             position = (max(left, 0), max(top-7, 16))
             cv2.putText(frame, label, position, cv2.FONT_HERSHEY_SIMPLEX, .55, (0, 0, 0), 4, cv2.LINE_AA)
             cv2.putText(frame, label, position, cv2.FONT_HERSHEY_SIMPLEX, .55, (0, 255, 0), 2, cv2.LINE_AA)
-    displayed = sorted(active_events, key=lambda event: (DISPLAY_PRIORITY.get(event["canonical_behavior"], 7),
-                                                 event["start_frame"], event["event_id"]))
+    displayed = sorted(
+        active_events,
+        key=lambda event: (
+            layer_display_sort_key(str(event.get("canonical_behavior") or event.get("behavior") or "")),
+            event["start_frame"],
+            event["event_id"],
+        ),
+    )
     _role_names = {
         "approach": ("Approaching", "Approached"),
         "attack": ("Attacker", "Attacked"),
@@ -157,14 +195,26 @@ def draw_overlay(frame: np.ndarray, row: dict, events: list[dict], source_frame:
         relation_color = (0, 165, 255)
         cv2.arrowedLine(frame, a, b, relation_color, 2, cv2.LINE_AA, tipLength=.15)
         for position, name, track in zip((a, b), names, (actor, target)):
-            cv2.putText(frame, f"{name} V{track}", (max(0, position[0] + 5), max(14, position[1] - 5)),
+            cv2.putText(frame, f"{name} {track_labels.get(track, f'V{track}')}",
+                        (max(0, position[0] + 5), max(14, position[1] - 5)),
                         cv2.FONT_HERSHEY_SIMPLEX, .45, relation_color, 1, cv2.LINE_AA)
     # Keep original coordinates/dimensions. The panel is explicitly inside the image.
+    header_id_mode = ("RFID-repaired IDs | yellow: neck->nose | magenta: tail->neck"
+                      if has_rfid else "Visual IDs only | yellow: neck->nose | magenta: tail->neck")
     lines = [f"HEURISTIC CANDIDATES - REVIEW REQUIRED | source frame {source_frame}",
-             "Visual IDs only | yellow: neck->nose | magenta: tail->neck",
+             header_id_mode,
              "Bright green boxes: measured active behavior participants"]
+    _layer_tag = {
+        LAYER_GROUP: "Group",
+        LAYER_SOCIAL: "Social",
+        LAYER_INDIVIDUAL: "Individual",
+    }
     for event in displayed[:8]:
         ids = ",".join(map(str, event["mouse_ids"]))
+        ev_layer = event.get("layer") or behavior_layer(
+            str(event.get("canonical_behavior") or event.get("behavior") or "")
+        )
+        tag = _layer_tag.get(str(ev_layer), "Review")
         relation = ""
         if event.get("actor_id", -1) >= 0:
             relation = f" {event['actor_id']}->{event['target_id']}"
@@ -178,7 +228,7 @@ def draw_overlay(frame: np.ndarray, row: dict, events: list[dict], source_frame:
             relation += " (ID-switch bout; raw visual IDs)"
         elif missing:
             relation += f" ({','.join(missing)} not detected)"
-        lines.append(f"{event['behavior']} [{ids}]{relation}")
+        lines.append(f"{event['behavior']} [{ids}]{relation} | {tag}")
     if len(active_events) > 8:
         lines.append(f"+ {len(active_events) - 8} further active events in annotation/events.json")
     height, width = frame.shape[:2]
@@ -308,7 +358,8 @@ def _annotation(event: dict | None, events: list[dict], count: int, fps: float, 
                        "observed_onset_pair", "id_switch_note", "discovery_source",
                        "parent_candidate_event_id", "review_queue_only", "biological_label_confirmed",
                        "review_reason", "source_static", "source_grooming", "source_rearing",
-                       "source_event_ids", "source_canonical_behaviors", "process_boundary_status"}:
+                       "source_event_ids", "source_canonical_behaviors", "process_boundary_status",
+                       "animal_ids", "actor_animal_id", "target_animal_id", "identity_semantics"}:
             annotation[field] = copy.deepcopy(value)
     if event.get("posture_engine") == "v3_decoupled":
         annotation["screening_status"] = "posture_review_candidate"
@@ -327,7 +378,8 @@ def _metadata(binding: dict, scale: dict, start: int, end: int, video_variant: s
     metadata = dict(schema_version="1.0", clip=dict(filename="clip.mp4", fps=info["fps"],
                 width=info["width"], height=info["height"], frame_count=end - start),
                 tracks=dict(frame_origin=0, time_origin=0., coordinate_system="clip_pixels",
-                            source_frame_origin=0, identity_semantics="provisional_visual_track_id"),
+                            source_frame_origin=0,
+                            identity_semantics=binding.get("identity_semantics", "provisional_visual_track_id")),
                 pose=dict(keypoint_names=KEYPOINT_NAMES, skeleton_edges=SKELETON),
                 source=dict(video_filename=Path(info["path"]).name, video_path=info["path"],
                             sha256=info["sha256"], start_frame=start, end_frame=end - 1,
@@ -352,6 +404,13 @@ def _metadata(binding: dict, scale: dict, start: int, end: int, video_variant: s
                     confidence="heuristic_candidate", requires_review=True))
     if "screening_stage" in binding:
         metadata["provenance"]["screening_stage"] = binding["screening_stage"]
+    if binding.get("trajectory_source") == "ntrack_sam_identity_tracks":
+        metadata["provenance"].update(
+            trajectory_source=binding["trajectory_source"],
+            identity_tracks_sha256=binding.get("identity_tracks_sha256"),
+            session_manifest_sha256=binding.get("session_manifest_sha256"),
+            track_id_to_animal_id=copy.deepcopy(binding.get("track_id_to_animal_id")),
+        )
     if event is not None:
         if "process_boundary_status" in event:
             metadata["provenance"]["process_boundary_status"] = copy.deepcopy(event["process_boundary_status"])
@@ -449,6 +508,10 @@ def _package_result(path: Path, event: dict | None, verification: dict, info: di
                 biological_label_confirmed=False,
                 review_reason=event.get("review_reason") if event else None,
                 confidence="heuristic_candidate", requires_review=True)
+    if event is not None:
+        for field in ("animal_ids", "actor_animal_id", "target_animal_id"):
+            if field in event:
+                result[field] = copy.deepcopy(event[field])
     if boundary is not None:
         result.update(boundary.as_dict())
     return result
@@ -852,7 +915,8 @@ def export_packages(root: Path, rendered: Path, store, events: list[dict], bindi
                     scale: dict, *, workers: int = 1, qualification_context: dict | None = None,
                     clip_preset: str = "veryfast", clip_context_seconds: float = 0.,
                     original_video: bool = False, clip_codec: str = "libx264",
-                    target_overlay: bool = False) -> list[dict]:
+                    target_overlay: bool = False,
+                    reject_same_behavior_target_overlaps: bool = True) -> list[dict]:
     """Export every event, with bounded FFmpeg concurrency and stable order."""
     _verify_rule_binding(binding, events)
     if type(workers) is not int or workers < 1:
@@ -894,6 +958,15 @@ def export_packages(root: Path, rendered: Path, store, events: list[dict], bindi
         _require_package_event_duration(
             event, info["fps"], parameters=_duration_parameters(binding), binding=binding
         )
+    if reject_same_behavior_target_overlaps:
+        from mouse_behavior.behavior.segment_clipping import find_same_behavior_target_overlaps
+        overlap_conflicts = find_same_behavior_target_overlaps(events, shared_mouse=False)
+        if overlap_conflicts:
+            beh, id_a, id_b, mids = overlap_conflicts[0]
+            raise ValueError(
+                f"overlapping events for same behavior and target mouse IDs: "
+                f"{beh} mouse_ids={mids} ({id_a} vs {id_b})"
+            )
     capture = cv2.VideoCapture(str(rendered))
     try:
         seek_fps = float(capture.get(cv2.CAP_PROP_FPS))
@@ -927,7 +1000,8 @@ def write_manifests(output: Path, rows: list[dict]) -> None:
     _write_json(output / "manifest.json", dict(schema_version="2.0", clip_count=len(rows),
                 counts_by_behavior=counts, confidence="heuristic_candidate", requires_review=True, clips=rows))
     fields = ["event_id", "behavior", "canonical_behavior", "path", "start_frame", "end_frame", "frame_count",
-              "fps", "mouse_ids", "actor_id", "target_id", "participants", "sha256", "requires_review", "interaction_status", "interaction_semantics",
+              "fps", "mouse_ids", "actor_id", "target_id", "animal_ids", "actor_animal_id", "target_animal_id",
+              "participants", "sha256", "requires_review", "interaction_status", "interaction_semantics",
               "review_queue_only", "biological_label_confirmed", "review_reason",
               "boundary_schema_version", "coordinate_system", "source_event_half_open", "playback_crop_half_open",
               "event_offset_in_playback_half_open", "event_frame_count", "playback_frame_count",

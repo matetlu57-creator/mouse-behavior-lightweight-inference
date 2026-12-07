@@ -916,6 +916,32 @@ def refine_chasing_segments(
         if not candidate_runs:
             continue
 
+        scan_len = max(0, scan_e - scan_s)
+        co_ps = [0] * (scan_len + 1)
+        jump_bad_ps = [0] * (scan_len + 1)
+        sm_a_ps = [0.0] * (scan_len + 1)
+        sm_b_ps = [0.0] * (scan_len + 1)
+        both_fast_ps = [0] * (scan_len + 1)
+        for i in range(scan_len):
+            f = scan_s + i
+            co = bool(co_obs.get(f, False))
+            sa = float(sm_a.get(f, 0.0))
+            sb = float(sm_b.get(f, 0.0))
+            jump_bad = (
+                r1a.get(f, 0.0) > max_jump_speed_cm_s
+                or r1b.get(f, 0.0) > max_jump_speed_cm_s
+                or sa > 165.0
+                or sb > 165.0
+            )
+            co_ps[i + 1] = co_ps[i] + (1 if co else 0)
+            jump_bad_ps[i + 1] = jump_bad_ps[i] + (1 if jump_bad else 0)
+            sm_a_ps[i + 1] = sm_a_ps[i] + (sa if co else 0.0)
+            sm_b_ps[i + 1] = sm_b_ps[i] + (sb if co else 0.0)
+            both_fast_ps[i + 1] = both_fast_ps[i] + (
+                1 if (co and min(sa, sb) >= both_fast_frame_speed_cm_s) else 0
+            )
+        min_floor = min(eff_follower_floor, eff_leader_floor)
+
         def _span_metrics(ts: int, te: int, *, compute_trail: bool = True) -> dict[str, Any] | None:
             fs = [f for f in range(ts, te) if co_obs.get(f, False)]
             if len(fs) < 2:
@@ -955,6 +981,22 @@ def refine_chasing_segments(
             vel_aligned_frac = sum(1 for v in cvs if v >= vel_aligned_frame_cos) / max(1, len(cvs))
             mean_cp = float(np.mean(cps))
             p25_cp = float(np.percentile(cps, 25))
+            if not (
+                max_d <= max_separation_cm
+                and med_d <= max_median_separation_cm
+                and gap_widening <= max_gap_widening_cm + 1e-9
+                and mean_spf >= eff_follower_floor
+                and mean_spl >= eff_leader_floor
+                and p25_both_sp >= min_both_p25_speed_cm_s
+                and both_fast_frac >= min_both_fast_fraction - 1e-9
+                and min_pk >= min_both_peak_speed_cm_s
+                and mean_cv >= min_vel_alignment_cos
+                and p25_cv >= min_vel_alignment_p25_cos
+                and vel_aligned_frac >= min_vel_aligned_fraction - 1e-9
+                and mean_cp >= min_pursuit_cos
+                and p25_cp >= min_pursuit_p25_cos
+            ):
+                return None
             body_cos_vals: list[float] = []
             for fn in fs:
                 kpf = kp_a.get(fn) if fol_a else kp_b.get(fn)
@@ -1136,8 +1178,21 @@ def refine_chasing_segments(
                 cand_starts = [ws for ws in cand_starts if any(abs(ws - fn) <= 5 for fn in fast_aligned_near)]
 
             for ws in cand_starts:
+                ws_i = ws - scan_s
                 for we in range(r_e, ws + req_frames - 1, -1):
                     if not co_obs.get(we - 1, False):
+                        continue
+                    we_i = we - scan_s
+                    if jump_bad_ps[we_i] - jump_bad_ps[ws_i + 1] != 0:
+                        continue
+                    n_co = co_ps[we_i] - co_ps[ws_i]
+                    if n_co < 2 or (1.0 - n_co / (we - ws)) > float(max_dropout_fraction) + 1e-9:
+                        continue
+                    if (sm_a_ps[we_i] - sm_a_ps[ws_i]) / n_co < min_floor - 1e-9:
+                        continue
+                    if (sm_b_ps[we_i] - sm_b_ps[ws_i]) / n_co < min_floor - 1e-9:
+                        continue
+                    if (both_fast_ps[we_i] - both_fast_ps[ws_i]) / n_co < float(min_both_fast_fraction) - 1e-9:
                         continue
                     m_sub = _span_metrics(ws, we, compute_trail=True)
                     if _passes_chase(m_sub) and m_sub is not None:
@@ -1236,19 +1291,19 @@ def discover_fast_chasing_candidates(
     frame_count = info.get("frame_count")
     scan_end = int(frame_count) if frame_count is not None else int(getattr(store, "frame_count", 0) or 0)
 
-    if scan_end <= 0:
-        rows = list(store.rows(0, 10**9))
-    else:
-        rows = list(store.rows(0, scan_end))
-    if len(rows) < 4:
-        return []
+    row_stream = store.rows(0, 10**9) if scan_end <= 0 else store.rows(0, scan_end)
 
     track_frames: dict[int, list[int]] = defaultdict(list)
     track_coords: dict[int, list[tuple[float, float]]] = defaultdict(list)
     frame_centers: dict[int, dict[int, tuple[float, float]]] = {}
     sample_mids: list[int] = []
+    sample_rows: list[Mapping[str, Any]] = []
+    processed_rows = 0
 
-    for row in rows:
+    for row in row_stream:
+        processed_rows += 1
+        if scale is None and len(sample_rows) < 200:
+            sample_rows.append(row)
         f = int(row.get("frame", row.get("source_frame", 0)))
         dmap = _detection_map(row)
         fc: dict[int, tuple[float, float]] = {}
@@ -1267,10 +1322,10 @@ def discover_fast_chasing_candidates(
         if fc:
             frame_centers[f] = fc
 
-    if len(track_frames) < 2:
+    if processed_rows < 4 or len(track_frames) < 2:
         return []
 
-    cm_per_px = _resolve_scale_cm_per_px(rows[: min(len(rows), 200)], sample_mids[:2], binding, scale=scale)
+    cm_per_px = _resolve_scale_cm_per_px(sample_rows, sample_mids[:2], binding, scale=scale)
     half_w = max(2, int(round(0.10 * fps)))
 
     fast_frames_by_track: dict[int, set[int]] = {}

@@ -1713,6 +1713,15 @@ def _base_pair_rule_masks(
                                 & np.isfinite(f.centers_cm[:, [left, right]]).all(axis=(1, 2)))
                 selected = _qualify_observed_chase(
                     mask & ~claimed, motion_known, f.centers_cm, left, right, f.fps, social_config)
+            elif behavior == "approach" and (mask & claimed).any():
+                selected = _open_approach_mask(
+                    f, edge, p, social_config,
+                    retained_mask=mask & ~claimed,
+                    **filter_optional_kwargs(
+                        _open_approach_mask,
+                        {"orientation": orientation, "geom_cache": geom_cache},
+                    ),
+                )
             else:
                 selected = _single_bout_mask(
                     mask & ~claimed, f.fps, minima[behavior], strict=(behavior == "approach")
@@ -1973,6 +1982,15 @@ def pair_rule_masks(
                          & np.isfinite(f.centers_cm[:, [left, right]]).all(axis=(1, 2)))
                 selected = _qualify_observed_chase(
                     candidate, known, f.centers_cm, left, right, f.fps, social_config)
+            elif name == "approach" and not np.array_equal(candidate, baseline):
+                selected = _open_approach_mask(
+                    f, edge, p, social_config,
+                    retained_mask=candidate,
+                    **filter_optional_kwargs(
+                        _open_approach_mask,
+                        {"geom_cache": geom_cache},
+                    ),
+                )
             elif name in contacts or not np.array_equal(candidate, baseline):
                 selected = _single_bout_mask(
                     candidate, f.fps, minima[name], strict=(name == "approach")

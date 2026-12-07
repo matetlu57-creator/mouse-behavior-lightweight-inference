@@ -7,11 +7,13 @@ from typing import Any
 
 import numpy as np
 
+from mouse_behavior.behavior.hierarchy_assembler import assemble_hierarchical_output
 from mouse_behavior.behavior.individual_rules import (
     DEFAULT_INDIVIDUAL_CONFIG,
     SUSPENDED_POSTURE_BEHAVIORS,
     individual_rule_masks,
 )
+from mouse_behavior.evaluation.event_frames import mask_intervals
 from mouse_behavior.evaluation.exported_dataset_collective import (
     _directional_walker_in_group,
     _dispersal_scores,
@@ -972,6 +974,19 @@ def predict_features(
         isolation_score = identity_scores[str(track_id)]["isolation"]
         if isolation_score > 0.0:
             group_scores[str(track_id)] = {"isolation": isolation_score}
+            iso_ivs = mask_intervals(isolated[:, slot])
+            if not iso_ivs:
+                iso_ivs = ((0, len(valid)),)
+            group_events.append(
+                {
+                    "behavior": "isolation",
+                    "member_ids": [int(track_id)],
+                    "score": float(isolation_score),
+                    "evidence_seconds": float(isolation_score),
+                    "temporal_support": "clip_local_half_open_event_frame_intervals",
+                    "frame_intervals": iso_ivs,
+                }
+            )
     for behavior, episodes in (
         ("huddle", huddle_groups),
         ("social_clustering", cluster_groups),
@@ -983,6 +998,135 @@ def predict_features(
             for track_id in key.split(","):
                 values = identity_scores[track_id]
                 values[behavior] = max(values[behavior], score)
+
+    # Assemble top-down 3-layer hierarchical output from blind full-ID evidence
+    # (Group -> Social -> Individual, strict single-group per frame, Attack>Chase>Contact>Approach>Together).
+    hier_raw_events: list[dict[str, Any]] = []
+    n_frames_total = int(len(valid))
+    for g_idx, gev in enumerate(group_events):
+        g_beh = str(gev.get("behavior", ""))
+        g_mids = [int(m) for m in gev.get("member_ids", ())]
+        g_score = float(gev.get("score", 0.0))
+        if not g_mids or g_score <= 0.0:
+            continue
+        ivs = gev.get("frame_intervals")
+        if ivs:
+            total_span = max(1, sum(max(0, int(e) - int(s)) for s, e in ivs))
+            for iv_i, (iv_s, iv_e) in enumerate(ivs):
+                iv_s_i, iv_e_i = int(iv_s), int(iv_e)
+                if iv_e_i <= iv_s_i:
+                    continue
+                hier_raw_events.append(
+                    {
+                        "event_id": f"grp_{g_beh}_{'_'.join(map(str, g_mids))}_{iv_s_i}_{iv_e_i}_{g_idx}_{iv_i}",
+                        "canonical_behavior": g_beh,
+                        "mouse_ids": g_mids,
+                        "start_frame": iv_s_i,
+                        "end_frame": iv_e_i,
+                        "score": g_score * ((iv_e_i - iv_s_i) / total_span),
+                    }
+                )
+        elif n_frames_total > 0:
+            hier_raw_events.append(
+                {
+                    "event_id": f"grp_{g_beh}_{'_'.join(map(str, g_mids))}_0_{n_frames_total}_{g_idx}",
+                    "canonical_behavior": g_beh,
+                    "mouse_ids": g_mids,
+                    "start_frame": 0,
+                    "end_frame": n_frames_total,
+                    "score": g_score,
+                }
+            )
+
+    social_mask_by_beh = {
+        "attack": attack,
+        "chase": chasing if parameters.confirmed_rules_v1 > 0 else (chasing & ~contact & pair_valid),
+        "nose_head_contact": head_contact,
+        "nose_tail_contact": tail_contact,
+        "approach": qualifying_approach,
+        "together": together,
+    }
+    for pair_index, (left_slot, right_slot) in enumerate(zip(features.pair_i, features.pair_j)):
+        p_ids = sorted((int(track_ids[int(left_slot)]), int(track_ids[int(right_slot)])))
+        pkey = _pair_key(p_ids[0], p_ids[1])
+        p_vals = pair_scores.get(pkey, {})
+        for s_beh, s_mat in social_mask_by_beh.items():
+            s_score = float(p_vals.get(s_beh, 0.0))
+            if s_score <= 0.0:
+                continue
+            ivs = mask_intervals(s_mat[:, pair_index]) if s_mat is not None else ()
+            if ivs:
+                total_span = max(1, sum(max(0, int(e) - int(s)) for s, e in ivs))
+                for iv_i, (iv_s, iv_e) in enumerate(ivs):
+                    hier_raw_events.append(
+                        {
+                            "event_id": f"soc_{s_beh}_{p_ids[0]}_{p_ids[1]}_{iv_s}_{iv_e}_{iv_i}",
+                            "canonical_behavior": s_beh,
+                            "mouse_ids": p_ids,
+                            "start_frame": int(iv_s),
+                            "end_frame": int(iv_e),
+                            "score": s_score * ((int(iv_e) - int(iv_s)) / total_span),
+                        }
+                    )
+            elif n_frames_total > 0:
+                hier_raw_events.append(
+                    {
+                        "event_id": f"soc_{s_beh}_{p_ids[0]}_{p_ids[1]}_0_{n_frames_total}",
+                        "canonical_behavior": s_beh,
+                        "mouse_ids": p_ids,
+                        "start_frame": 0,
+                        "end_frame": n_frames_total,
+                        "score": s_score,
+                    }
+                )
+
+    ind_behaviors = (
+        ("grooming", "rearing", "locomotion", "stationary")
+        if enable_posture_screen
+        else ("locomotion", "stationary")
+    )
+    for slot, track_id in enumerate(track_ids):
+        tid_int = int(track_id)
+        id_vals = identity_scores.get(str(tid_int), {})
+        for i_beh in ind_behaviors:
+            i_score = float(id_vals.get(i_beh, 0.0))
+            if i_score <= 0.0:
+                continue
+            imask = individual.masks.get(i_beh)
+            ivs = mask_intervals(imask[:, slot]) if imask is not None else ()
+            if ivs:
+                total_span = max(1, sum(max(0, int(e) - int(s)) for s, e in ivs))
+                for iv_i, (iv_s, iv_e) in enumerate(ivs):
+                    hier_raw_events.append(
+                        {
+                            "event_id": f"ind_{i_beh}_{tid_int}_{iv_s}_{iv_e}_{iv_i}",
+                            "canonical_behavior": i_beh,
+                            "mouse_ids": [tid_int],
+                            "start_frame": int(iv_s),
+                            "end_frame": int(iv_e),
+                            "score": i_score * ((int(iv_e) - int(iv_s)) / total_span),
+                        }
+                    )
+            elif n_frames_total > 0:
+                hier_raw_events.append(
+                    {
+                        "event_id": f"ind_{i_beh}_{tid_int}_0_{n_frames_total}",
+                        "canonical_behavior": i_beh,
+                        "mouse_ids": [tid_int],
+                        "start_frame": 0,
+                        "end_frame": n_frames_total,
+                        "score": i_score,
+                    }
+                )
+
+    hierarchical_output = assemble_hierarchical_output(
+        hier_raw_events,
+        fps=fps,
+        total_frames=n_frames_total,
+        enforce_single_group_per_frame=True,
+        enforce_social_exclusivity=True,
+        enforce_isolation_consistency=True,
+    )
 
     # Retain taxonomy slots when posture is disabled; explicit calibrated runs
     # carry their posture evidence through the same blind candidate selection.
@@ -1008,6 +1152,7 @@ def predict_features(
         # "pair_compatible_labels": pair_compatible_labels,
         "group_scores": group_scores,
         "group_events": group_events,
+        "hierarchical_output": hierarchical_output.to_dict(),
         "collective_feature_debug": collective_debug,
         "collective_track_quality": collective_track_quality,
         "track_selection_truncated": features.track_selection_truncated,

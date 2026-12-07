@@ -30,9 +30,11 @@ def main() -> int:
     parser.add_argument("--posture-mode", choices=("disabled", "v3_review", "calibrated"), default="disabled",
                         help="Posture mode: disabled, v3_review (V3.1 review candidates), or calibrated (all 4 individual rules)")
     parser.add_argument("--all-behaviors", action="store_true",
-                        help="Enable all 15 retained heuristic behaviors (posture-mode=calibrated), modular fine-cropping, and unlimited segment export")
-    parser.add_argument("--enable-fine-cropping", action="store_true",
-                        help="Apply modular segment_clipping fine-cropping across inferred behavior segments")
+                        help="Enable all 15 retained heuristic behaviors (posture-mode=calibrated), modular fine-cropping (on by default), and unlimited segment export")
+    parser.add_argument("--enable-fine-cropping", dest="enable_fine_cropping", action="store_true", default=True,
+                        help="Apply modular segment_clipping fine-cropping across inferred behavior segments (enabled by default; mandatory for clip export)")
+    parser.add_argument("--no-fine-cropping", dest="enable_fine_cropping", action="store_false",
+                        help="Disable fine-cropping for raw infer/full diagnostics only (disallowed for --mode all/clips)")
     parser.add_argument("--max-events-per-behavior", type=int, default=None,
                         help="Optional per-behavior segment cap (default: None / unlimited)")
     parser.add_argument("--workers", type=int, default=1, help="Independent context/core processes; default serial")
@@ -51,7 +53,7 @@ def main() -> int:
     if args.render_full or args.export_clips:
         mode = "all" if args.export_clips else "full"
     posture_mode = "calibrated" if args.all_behaviors else args.posture_mode
-    enable_fine_cropping = bool(args.all_behaviors or args.enable_fine_cropping)
+    enable_fine_cropping = True if (args.all_behaviors or mode in {"all", "clips"}) else bool(args.enable_fine_cropping)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     receipt = run_pipeline(args.video, args.pose_cache, args.output, args.config, mode=mode,
                            source_receipt=args.source_receipt, expected_source_sha256=args.source_sha256,

@@ -16,6 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from mouse_behavior.behavior.hierarchy_schema import (
+    BEHAVIOR_TO_LAYER as HIERARCHY_BEHAVIOR_TO_LAYER,
+    INTRA_LAYER_PRIORITY_RANK,
+)
 from .event_frames import FrameIntervals, validate_intervals
 
 from .exported_dataset import (
@@ -296,6 +300,42 @@ def select_top1(
         key=lambda item: (
             -item.evidence * float(weights.get(item.behavior, 1.0)),
             item.behavior,
+            item.target_ids,
+        ),
+    )
+    return Top1Prediction(
+        best.behavior,
+        best.target_ids,
+        best.evidence * float(weights.get(best.behavior, 1.0)),
+    )
+
+
+def select_layer_top1(
+    candidates: Sequence[Candidate],
+    layer: str,
+    weights: Mapping[str, float] | None = None,
+) -> Top1Prediction:
+    """Select the single blind Top-1 prediction scoped strictly to ``layer``.
+
+    Uses deterministic intra-layer priority (never ASCII behavior spelling) on ties.
+    """
+    scoped = [
+        item for item in candidates if HIERARCHY_BEHAVIOR_TO_LAYER.get(item.behavior) == layer
+    ]
+    if not scoped:
+        return Top1Prediction(None, (), 0.0)
+    weights = weights or {}
+    if set(weights) - set(CANONICAL_BEHAVIORS):
+        raise ValueError("ranking weights contain unknown behaviors")
+    for behavior, weight in weights.items():
+        if not math.isfinite(float(weight)) or float(weight) <= 0:
+            raise ValueError(f"ranking weight for {behavior} must be positive and finite")
+    best = min(
+        scoped,
+        key=lambda item: (
+            -round(item.evidence * float(weights.get(item.behavior, 1.0)), 9),
+            INTRA_LAYER_PRIORITY_RANK.get(item.behavior, 99),
+            -len(item.target_ids),
             item.target_ids,
         ),
     )

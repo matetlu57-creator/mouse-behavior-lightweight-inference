@@ -430,4 +430,24 @@ OPTIMIZED_SOCIAL_HEURISTIC_CONFIG = SocialHeuristicConfig(
     together_wide_min_body_gap_cm=1.8,
     together_wide_min_endpoint_gap_cm=1.2,
 )
+# Canonical top-down social priority: Attack > Chasing > Contact > Approach > Together.
+UNIFIED_SOCIAL_HEURISTIC_CONFIG = SocialHeuristicConfig(
+    attack_priority=1,
+    chasing_priority=2,
+    nose_contact_priority=3,
+    nose_tail_priority=4,
+    approach_priority=5,
+    together_priority=6,
+    approach_min_duration_s=0.12,
+    dist_approach_end_max_cm=22.5,
+    attack_min_duration_s=0.10,
+    chasing_min_duration_s=0.50,
+    dist_together_max_cm=5.40,
+    vel_together_max_cm_s=3.5,
+    together_bridge_max_gap_s=0.25,
+    together_wide_max_distance_cm=13.0,
+    together_wide_max_speed_cm_s=5.5,
+    together_wide_min_body_gap_cm=1.8,
+    together_wide_min_endpoint_gap_cm=1.2,
+)
 

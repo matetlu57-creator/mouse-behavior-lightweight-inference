@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 
 from mouse_behavior.behavior.segment_clipping_common import (
+    MAX_DURATION_S_BY_BEHAVIOR,
     _detection_map,
     _extract_center_px,
     _resolve_fps,
@@ -64,6 +65,7 @@ def _recover_dispersal_origin_members(
         return raw_mids
 
     recovered = set(raw_set)
+    seen_outside_at_origin: set[int] = set()
     first_seen_after: dict[int, tuple[int, np.ndarray]] = {}
     for row in search_rows:
         fn = int(row.get("frame", row.get("source_frame", 0)))
@@ -73,11 +75,21 @@ def _recover_dispersal_origin_members(
                 if tid in raw_set or in_counts[tid] < 2:
                     continue
                 c = _extract_center_px(det)
-                if c is not None and float(np.linalg.norm(c - best_anchor)) <= cluster_radius_px:
+                if c is None:
+                    continue
+                if float(np.linalg.norm(c - best_anchor)) <= cluster_radius_px:
                     recovered.add(int(tid))
+                else:
+                    seen_outside_at_origin.add(int(tid))
         elif fn > best_origin_frame:
             for tid, det in dmap.items():
-                if tid in raw_set or tid in first_seen_after or in_counts[tid] < 2:
+                if (
+                    tid in raw_set
+                    or tid in recovered
+                    or tid in seen_outside_at_origin
+                    or tid in first_seen_after
+                    or in_counts[tid] < 2
+                ):
                     continue
                 c = _extract_center_px(det)
                 if c is not None:
@@ -88,6 +100,111 @@ def _recover_dispersal_origin_members(
     return sorted(recovered)
 
 
+def _filter_dispersal_origin_members(
+    origin_rows: Sequence[Mapping[str, Any]],
+    fallback_rows: Sequence[Mapping[str, Any]],
+    mids: list[int],
+    cluster_radius_px: float,
+    join_window_frames: int,
+) -> tuple[list[int], list[int]]:
+    """Prune distant non-cluster outlier mice from a dispersal candidate's target IDs.
+
+    Finds the densest compact spatial cluster core among ``mids`` near dispersal onset
+    and removes any mouse whose observed positions in the onset window lie outside
+    ``cluster_radius_px`` of that cluster core (e.g. a bottom-left mouse when the
+    dispersing pile is in the top-right corner).
+    """
+    if len(mids) < 3:
+        return list(mids), []
+
+    def _find_core(
+        scan_rows: Sequence[Mapping[str, Any]],
+    ) -> tuple[int | None, np.ndarray | None, list[int]]:
+        best_frame: int | None = None
+        best_anchor: np.ndarray | None = None
+        best_core: list[int] = []
+        best_key: tuple[int, float, int] | None = None
+        for row in scan_rows:
+            fn = int(row.get("frame", row.get("source_frame", 0)))
+            dmap = _detection_map(row)
+            obs_ids: list[int] = []
+            obs_pts: list[np.ndarray] = []
+            for m in mids:
+                if m in dmap:
+                    c = _extract_center_px(dmap[m])
+                    if c is not None:
+                        obs_ids.append(int(m))
+                        obs_pts.append(c)
+            if len(obs_ids) < 2:
+                continue
+            pts = np.asarray(obs_pts, dtype=float)
+            # Evaluate each observed mouse as a candidate cluster core center.
+            dists = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)
+            for idx in range(len(obs_ids)):
+                in_ball = np.flatnonzero(dists[idx] <= cluster_radius_px * 1.25 + 1e-9)
+                if len(in_ball) < 2:
+                    continue
+                anchor = np.median(pts[in_ball], axis=0)
+                rad_vec = np.linalg.norm(pts[in_ball] - anchor, axis=1)
+                core_idx = in_ball[rad_vec <= cluster_radius_px + 1e-9]
+                if len(core_idx) < 2:
+                    continue
+                anchor = np.median(pts[core_idx], axis=0)
+                mean_rad = float(np.linalg.norm(pts[core_idx] - anchor, axis=1).mean())
+                key = (int(len(core_idx)), -mean_rad, -fn)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_frame = fn
+                    best_anchor = anchor
+                    best_core = [obs_ids[int(k)] for k in core_idx]
+        return best_frame, best_anchor, best_core
+
+    core_frame, core_anchor, core_ids = _find_core(origin_rows)
+    active_rows = origin_rows
+    if core_frame is None or core_anchor is None:
+        core_frame, core_anchor, core_ids = _find_core(fallback_rows)
+        active_rows = fallback_rows
+    if core_frame is None or core_anchor is None:
+        return list(mids), []
+
+    kept: set[int] = set(core_ids)
+    # Check remaining mids within ±join_window_frames of core_frame:
+    # if visible at core_frame outside cluster_radius_px, reject; if occluded at core_frame,
+    # admit only if its nearest observation within the join window lies within cluster_radius_px.
+    visible_at_core: dict[int, float] = {}
+    nearest_in_window: dict[int, tuple[int, float]] = {}
+    for row in active_rows:
+        fn = int(row.get("frame", row.get("source_frame", 0)))
+        dt = abs(fn - core_frame)
+        if dt > join_window_frames:
+            continue
+        dmap = _detection_map(row)
+        for m in mids:
+            if m in kept or m not in dmap:
+                continue
+            c = _extract_center_px(dmap[m])
+            if c is None:
+                continue
+            dist = float(np.linalg.norm(c - core_anchor))
+            if fn == core_frame:
+                visible_at_core[m] = dist
+            elif m not in nearest_in_window or dt < nearest_in_window[m][0]:
+                nearest_in_window[m] = (dt, dist)
+
+    for m in mids:
+        if m in kept:
+            continue
+        if m in visible_at_core:
+            if visible_at_core[m] <= cluster_radius_px + 1e-9:
+                kept.add(m)
+        elif m in nearest_in_window and nearest_in_window[m][1] <= cluster_radius_px + 1e-9:
+            kept.add(m)
+
+    retained = [m for m in mids if m in kept]
+    pruned = [m for m in mids if m not in kept]
+    return retained, pruned
+
+
 def refine_dispersal_segments(
     events: Sequence[Mapping[str, Any]],
     store: Any,
@@ -96,7 +213,7 @@ def refine_dispersal_segments(
     scale: Mapping[str, Any] | None = None,
     parameters: HeuristicParameters | None = None,
     min_duration_s: float = 5.0,
-    max_duration_s: float | None = 15.0,
+    max_duration_s: float | None = MAX_DURATION_S_BY_BEHAVIOR["dispersal"],
     cluster_radius_px: float | None = None,
     min_radius_gain_px: float | None = None,
     min_net_gain_px: float | None = None,
@@ -175,20 +292,21 @@ def refine_dispersal_segments(
         pre_rows = list(store.rows(lb_start, start)) if lb_start < start else []
 
         departing_subset: list[int] | None = None
+        pruned_outliers: list[int] = []
         mids = list(raw_mids)
+        origin_search_rows = pre_rows + [
+            r for r in rows if int(r.get("frame", r.get("source_frame", 0))) <= start + early_cutoff_frames
+        ]
+        if not origin_search_rows:
+            origin_search_rows = pre_rows + rows
         if len(mids) < 3:
-            search_rows = pre_rows + [
-                r for r in rows if int(r.get("frame", r.get("source_frame", 0))) <= start + early_cutoff_frames
-            ]
-            if not search_rows:
-                search_rows = pre_rows + rows
             recovered_mids = _recover_dispersal_origin_members(
-                search_rows,
+                origin_search_rows,
                 rows,
                 raw_mids,
                 eff_cluster_radius_px,
             )
-            if len(recovered_mids) < 3 and len(search_rows) < len(pre_rows) + len(rows):
+            if len(recovered_mids) < 3 and len(origin_search_rows) < len(pre_rows) + len(rows):
                 recovered_mids = _recover_dispersal_origin_members(
                     pre_rows + rows,
                     rows,
@@ -199,6 +317,17 @@ def refine_dispersal_segments(
                 continue
             departing_subset = list(raw_mids)
             mids = recovered_mids
+        else:
+            filtered_mids, pruned_outliers = _filter_dispersal_origin_members(
+                origin_search_rows,
+                pre_rows + rows,
+                mids,
+                eff_cluster_radius_px,
+                join_window_frames=early_cutoff_frames,
+            )
+            if len(filtered_mids) < 3:
+                continue
+            mids = filtered_mids
 
         obs_counts: dict[int, int] = {m: 0 for m in mids}
         in_counts: dict[int, int] = {m: 0 for m in mids}
@@ -437,6 +566,9 @@ def refine_dispersal_segments(
         if departing_subset is not None:
             cropped["departing_mouse_ids"] = departing_subset
             cropped["mouse_ids"] = list(mids)
+        elif pruned_outliers:
+            cropped["mouse_ids"] = list(mids)
+            cropped["pruned_distant_mouse_ids"] = pruned_outliers
         if qualify_clip_duration(
             cropped,
             fps,

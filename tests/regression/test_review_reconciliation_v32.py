@@ -21,7 +21,8 @@ def test_pipeline_applies_conflicts_after_global_v3_resolution(monkeypatch, tmp_
     monkeypatch.setattr(posture_adapter, "resolve_posture_window_audits", lambda audits, fps: ([grooming], {}))
     monkeypatch.setattr(pipeline, "whole_range_isolation_audit", lambda *args: {"tracks": {}})
     events, audit = pipeline.infer_video_events(pipeline.TrackStore(tmp_path / "unused.sqlite"),
-        {"source_video": {"fps": 30., "frame_count": 60}}, {}, HeuristicParameters(), posture_mode="v3_review")
+        {"source_video": {"fps": 30., "frame_count": 60}}, {}, HeuristicParameters(), posture_mode="v3_review",
+        enable_fine_cropping=False)
     assert [(e["canonical_behavior"], e["start_frame"], e["end_frame"]) for e in events] == [
         ("posture_review", 15, 30), ("stationary", 30, 60)]
     assert audit["static_posture_conflicts"]["conflict_frame_count"] == 15

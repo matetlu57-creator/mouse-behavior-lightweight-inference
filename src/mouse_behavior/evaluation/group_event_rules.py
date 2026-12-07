@@ -218,11 +218,25 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                 leaving_subset = tuple(sorted(int(f.track_ids[members[slot]]) for slot in leaving))
                 if not any(c.target_ids == leaving_subset and c.frame_intervals == intervals for c in result):
                     result.append(Candidate("dispersal", leaving_subset, duration, intervals))
-                full_group = tuple(sorted(int(f.track_ids[m]) for m in members))
-                if full_group != leaving_subset:
+                # Only admit members whose first observation actually lay inside the compact
+                # origin radius; never include distant non-cluster mice in full_group.
+                origin_joins, origin_pts = _departure_origins(
+                    f.centers_cm[start:stop, members],
+                    observed[start:stop],
+                    0,
+                    neighbor,
+                )
+                last_rel = int(endpoints[-1])
+                admitted_members = tuple(
+                    m
+                    for idx, m in enumerate(members)
+                    if int(origin_joins[idx]) <= last_rel and np.isfinite(origin_pts[idx]).all()
+                )
+                full_group = tuple(sorted(int(f.track_ids[m]) for m in admitted_members))
+                if len(full_group) >= 3 and full_group != leaving_subset:
                     displacements = [
                         float(np.nanmax(np.linalg.norm(f.centers_cm[start:stop, m] - f.centers_cm[start, m], axis=1)))
-                        for m in members if f.valid[start, m]
+                        for m in admitted_members if f.valid[start, m]
                     ]
                     ref_body = (
                         float(f.reference_body_cm)
@@ -230,7 +244,7 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                         else 7.918
                     )
                     min_disp = 0.18 * ref_body
-                    if len(displacements) == len(members) and all(d >= min_disp for d in displacements):
+                    if len(displacements) == len(admitted_members) and all(d >= min_disp for d in displacements):
                         if not any(c.target_ids == full_group and c.frame_intervals == intervals for c in result):
                             result.append(Candidate("dispersal", full_group, duration, intervals))
     if behavior == "social_clustering" and len(result) > 1:

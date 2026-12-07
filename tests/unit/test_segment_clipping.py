@@ -1833,7 +1833,7 @@ def test_all_15_behaviors_have_explicit_clip_min_duration_and_strict_enforcement
     assert MIN_CLIP_DURATION_S_BY_BEHAVIOR["social_clustering"] == (3.0, ">")
     assert MAX_DURATION_S_BY_BEHAVIOR == {
         "huddle": 15.0,
-        "dispersal": 15.0,
+        "dispersal": 9.0,
         "group_locomotion": 9.0,
         "isolation": 20.0,
     }

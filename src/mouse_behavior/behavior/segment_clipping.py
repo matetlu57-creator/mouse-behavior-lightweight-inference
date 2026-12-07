@@ -63,6 +63,7 @@ __all__ = [
     "MIN_PARTICIPANTS_BY_BEHAVIOR",
     "endpoint_observations",
     "endpoints_fully_observed",
+    "find_same_behavior_target_overlaps",
     "is_process_boundary_closed",
     "min_clip_duration_policy_for_behavior",
     "min_clip_duration_s_for_behavior",
@@ -87,6 +88,103 @@ __all__ = [
 ]
 
 
+def _deduplicate_same_behavior_overlaps(
+    events: Sequence[Mapping[str, Any]],
+    fps: float,
+    *,
+    params: HeuristicParameters | None = None,
+    strict_shared_mouse: bool = True,
+) -> tuple[list[dict[str, Any]], int]:
+    """Keep highest-priority non-overlapping segments per behavior and target/shared mouse ID(s)."""
+    grouped: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    for idx, raw in enumerate(events):
+        ev = copy.deepcopy(dict(raw))
+        beh_raw = str(ev.get("canonical_behavior") or ev.get("behavior") or "")
+        norm_beh = normalize_behavior_key(beh_raw) or beh_raw
+        grouped.setdefault(norm_beh, []).append((idx, ev))
+
+    retained_indexed: list[tuple[int, dict[str, Any]]] = []
+    dropped = 0
+    for candidates in grouped.values():
+        ranked = sorted(
+            candidates,
+            key=lambda item: _segment_priority_key(item[1], fps, params=params),
+            reverse=True,
+        )
+        chosen: list[tuple[int, dict[str, Any]]] = []
+        for idx, cand in ranked:
+            s = int(cand["start_frame"])
+            e = int(cand["end_frame"])
+            cand_ids = tuple(event_participant_ids(cand))
+            cand_set = set(cand_ids)
+            if strict_shared_mouse:
+                overlaps = any(
+                    bool(cand_set & set(event_participant_ids(existing)))
+                    and not (e <= int(existing["start_frame"]) or s >= int(existing["end_frame"]))
+                    for _, existing in chosen
+                )
+            else:
+                overlaps = any(
+                    tuple(event_participant_ids(existing)) == cand_ids
+                    and not (e <= int(existing["start_frame"]) or s >= int(existing["end_frame"]))
+                    for _, existing in chosen
+                )
+            if overlaps:
+                dropped += 1
+                continue
+            chosen.append((idx, cand))
+        retained_indexed.extend(chosen)
+
+    retained_indexed.sort(key=lambda item: item[0])
+    return [ev for _, ev in retained_indexed], dropped
+
+
+def find_same_behavior_target_overlaps(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    shared_mouse: bool = False,
+) -> list[tuple[str, str, str, list[int]]]:
+    """Return overlapping `(behavior, event_id_a, event_id_b, shared_ids)` pairs."""
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    for ev in events:
+        beh_raw = str(ev.get("canonical_behavior") or ev.get("behavior") or "")
+        norm_beh = normalize_behavior_key(beh_raw) or beh_raw
+        grouped.setdefault(norm_beh, []).append(ev)
+
+    conflicts: list[tuple[str, str, str, list[int]]] = []
+    for norm_beh, rows in grouped.items():
+        ordered = sorted(
+            rows,
+            key=lambda ev: (int(ev["start_frame"]), int(ev["end_frame"]), str(ev.get("event_id", ""))),
+        )
+        for idx, left in enumerate(ordered):
+            l_end = int(left["end_frame"])
+            l_ids = tuple(event_participant_ids(left))
+            l_set = set(l_ids)
+            for right in ordered[idx + 1 :]:
+                r_start = int(right["start_frame"])
+                if r_start >= l_end:
+                    break
+                r_ids = tuple(event_participant_ids(right))
+                r_set = set(r_ids)
+                if shared_mouse:
+                    overlap_ids = sorted(l_set & r_set)
+                    is_conflict = bool(overlap_ids)
+                else:
+                    is_conflict = bool(l_ids) and (l_ids == r_ids)
+                    overlap_ids = list(l_ids) if is_conflict else []
+                if is_conflict:
+                    conflicts.append(
+                        (
+                            norm_beh,
+                            str(left.get("event_id", "")),
+                            str(right.get("event_id", "")),
+                            overlap_ids,
+                        )
+                    )
+    return conflicts
+
+
 def refine_behavior_segments(
     events: Sequence[Mapping[str, Any]],
     store: Any,
@@ -96,7 +194,8 @@ def refine_behavior_segments(
     *,
     enable_huddle_sliding: bool = True,
     enable_approach_requalification: bool = False,
-    enable_fine_cropping: bool = False,
+    enable_fine_cropping: bool = True,
+    deduplicate_overlapping: bool = True,
     scene_guard: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Unified segment refinement pipeline combining Codex and calibrated fine-cropping."""
@@ -107,6 +206,7 @@ def refine_behavior_segments(
         "approach_audit": [],
         "rejected_insufficient_participants": 0,
         "rejected_below_min_duration": 0,
+        "rejected_duplicate_or_overlapping": 0,
     }
     if (
         enable_huddle_sliding
@@ -176,6 +276,15 @@ def refine_behavior_segments(
             audit["rejected_below_min_duration"] += 1
             continue
         filtered.append(ev)
+
+    if deduplicate_overlapping and filtered:
+        filtered, dropped_overlaps = _deduplicate_same_behavior_overlaps(
+            filtered,
+            fps_val,
+            params=eff_params,
+            strict_shared_mouse=True,
+        )
+        audit["rejected_duplicate_or_overlapping"] = dropped_overlaps
 
     audit["output_count"] = len(filtered)
     return filtered, audit
@@ -347,11 +456,11 @@ def select_behavior_segments(
 
         for cand in ranked:
             mids = tuple(int(m) for m in cand.get("mouse_ids", ()))
-            cand_mouse_set = set(event_participant_ids(cand))
+            cand_ids_sorted = tuple(event_participant_ids(cand))
+            cand_mouse_set = set(cand_ids_sorted)
             s = int(cand["start_frame"])
             e = int(cand["end_frame"])
-            is_directed = norm_beh in {"approach", "chasing"}
-            cand_ids = tuple(mids) if is_directed else tuple(sorted(mids))
+            cand_ids = cand_ids_sorted or tuple(sorted(mids))
             if strict_non_overlapping_shared_mouse:
                 overlaps = any(
                     bool(cand_mouse_set & set(event_participant_ids(existing)))
@@ -363,11 +472,8 @@ def select_behavior_segments(
                     continue
             elif strict_non_overlapping_same_ids:
                 overlaps = any(
-                    (
-                        tuple(int(m) for m in existing.get("mouse_ids", ()))
-                        if is_directed
-                        else tuple(sorted(int(m) for m in existing.get("mouse_ids", ())))
-                    ) == cand_ids
+                    (tuple(event_participant_ids(existing)) or tuple(sorted(int(m) for m in existing.get("mouse_ids", ()))))
+                    == cand_ids
                     and not (e <= int(existing["start_frame"]) or s >= int(existing["end_frame"]))
                     for existing in chosen
                 )

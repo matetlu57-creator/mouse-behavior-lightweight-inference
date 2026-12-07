@@ -23,12 +23,14 @@ from typing import Any, Iterator
 import cv2
 import numpy as np
 
+from mouse_behavior.behavior.hierarchy_assembler import assemble_hierarchical_output
+from mouse_behavior.behavior.hierarchy_schema import behavior_layer
 from mouse_behavior.behavior.individual_rules import DEFAULT_INDIVIDUAL_CONFIG, individual_rule_masks
 from mouse_behavior.behavior.duration_policy import qualify_event_duration
 from mouse_behavior.behavior.event_boundaries import EventBoundary
 from mouse_behavior.behavior.reviewed_comparisons import ReviewedComparisonScope, bound_comparison_review, bind_comparison_review
 from mouse_behavior.config import load_config
-from mouse_behavior.evaluation.confirmed_rules import pair_rule_masks, policy_receipt, together_contact_evidence
+from mouse_behavior.evaluation.confirmed_rules import pair_rule_masks, policy_receipt, social_profiles, together_contact_evidence
 from mouse_behavior.evaluation.exported_dataset_config import config_seed_parameters
 from mouse_behavior.evaluation.exported_dataset_features import load_exported_features
 from mouse_behavior.evaluation.exported_dataset_models import LABEL_TO_CANONICAL
@@ -36,7 +38,10 @@ from mouse_behavior.evaluation.group_event_rules import group_rule_candidates, i
 from mouse_behavior.evaluation.group_heuristic_config import DEFAULT_GROUP_HEURISTIC_CONFIG
 from mouse_behavior.evaluation.segment_export import _sha256, _write_json
 from mouse_behavior.evaluation.social_event_geometry import observed_path_and_net, observed_motion_statistics
-from mouse_behavior.evaluation.social_heuristic_config import DEFAULT_SOCIAL_HEURISTIC_CONFIG
+from mouse_behavior.evaluation.social_heuristic_config import (
+    DEFAULT_SOCIAL_HEURISTIC_CONFIG,
+    UNIFIED_SOCIAL_HEURISTIC_CONFIG,
+)
 from mouse_behavior.preprocessing.scale_resolution import robust_reference_body_px
 from mouse_behavior.tracking.cache import _iter_cache_records
 
@@ -436,13 +441,20 @@ def whole_range_isolation_audit(store: TrackStore, binding: dict, scale: dict, p
     for row in store.rows(0, info["frame_count"]):
         ids, centers = [], []
         for detection in row["detections"]:
-            points = np.asarray(detection["keypoints"], float)
-            good = np.isfinite(points).all(axis=1) & (points[:, 2] >= .25)
-            if not good.any():
+            points = np.asarray(detection.get("keypoints") or [], float)
+            center = None
+            if points.shape == (7, 3):
+                good = np.isfinite(points).all(axis=1) & (points[:, 2] >= .25)
+                if good.any():
+                    body = np.array([3, 4, 5])
+                    subset = body[good[body]]
+                    center = np.median(points[subset if len(subset) else np.flatnonzero(good), :2], axis=0)
+            if center is None:
+                box = np.asarray(detection.get("box") or [], float)
+                if box.shape == (4,) and np.isfinite(box).all() and (box[2:] > box[:2]).all():
+                    center = np.array([(box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0], dtype=float)
+            if center is None:
                 continue
-            body = np.array([3, 4, 5])
-            subset = body[good[body]]
-            center = np.median(points[subset if len(subset) else np.flatnonzero(good), :2], axis=0)
             ids.append(int(detection["track_id"]))
             centers.append(center * scale["cm_per_pixel"])
         if len(ids) < 2:
@@ -513,13 +525,23 @@ def infer_window_events(rows: list[dict], fps: float, scale: dict, params, *,
             for start, end in _runs(individual[name][:, slot]):
                 result.append(_evidence(_event(name, [track], start, end), features.valid[:, slot]))
     roles: dict[str, np.ndarray] = {}
-    social = pair_rule_masks(features, params, roles=roles)
+    unified_social_params = social_profiles(params, UNIFIED_SOCIAL_HEURISTIC_CONFIG)[0]
+    social = pair_rule_masks(
+        features,
+        unified_social_params,
+        social_config=UNIFIED_SOCIAL_HEURISTIC_CONFIG,
+        roles=roles,
+    )
     for name, canonical in PAIR_LABELS.items():
         for edge, (left, right) in enumerate(zip(features.pair_i, features.pair_j)):
             ids = [features.track_ids[left], features.track_ids[right]]
             observed = features.valid[:, left] & features.valid[:, right]
             mask = np.asarray(social[name][:, edge], bool)
-            if name in {"approach", "chasing"}:
+            if (
+                name in {"approach", "chasing", "attack", "head_contact", "tail_contact"}
+                and (name + "_actor") in roles
+                and (name + "_target") in roles
+            ):
                 actor = np.asarray(roles[name + "_actor"][:, edge], dtype=int)
                 target = np.asarray(roles[name + "_target"][:, edge], dtype=int)
                 directed = _directed_events(mask, actor, target, ids, canonical, observed, fps=fps)
@@ -692,8 +714,9 @@ def _infer_core_task(spec: tuple) -> tuple[list[dict], dict]:
 def infer_video_events(store: TrackStore, binding: dict, scale: dict, params, *,
                        core_seconds: float = 20, context_seconds: float = 10,
                        workers: int = 1, posture_mode: str = "disabled",
-                       enable_fine_cropping: bool = False,
-                       max_events_per_behavior: int | None = None) -> tuple[list[dict], dict]:
+                       enable_fine_cropping: bool = True,
+                       max_events_per_behavior: int | None = None,
+                       enforce_hierarchical_arbitration: bool = True) -> tuple[list[dict], dict]:
     fps, total = binding["source_video"]["fps"], binding["source_video"]["frame_count"]
     if not math.isfinite(core_seconds) or core_seconds <= 0 or not math.isfinite(context_seconds) or context_seconds < 10:
         raise ValueError("core seconds must be positive and context must be at least 10 seconds")
@@ -779,12 +802,14 @@ def infer_video_events(store: TrackStore, binding: dict, scale: dict, params, *,
             event["start_frame"], event["end_frame"], event["event_id"]))
     refinement_audit: dict[str, Any] = {}
     selection_audit: dict[str, Any] = {}
+    from mouse_behavior.behavior.segment_clipping import (
+        _deduplicate_same_behavior_overlaps,
+        find_same_behavior_target_overlaps,
+        refine_behavior_segments,
+        select_behavior_segments,
+    )
+    from mouse_behavior.behavior.segment_clipping_common import _observed_support_intervals
     if enable_fine_cropping or max_events_per_behavior is not None:
-        from mouse_behavior.behavior.segment_clipping import (
-            refine_behavior_segments,
-            select_behavior_segments,
-        )
-        from mouse_behavior.behavior.segment_clipping_common import _observed_support_intervals
         if enable_fine_cropping:
             merged, refinement_audit = refine_behavior_segments(
                 merged,
@@ -795,6 +820,7 @@ def infer_video_events(store: TrackStore, binding: dict, scale: dict, params, *,
                 enable_huddle_sliding=(scale is not None),
                 enable_approach_requalification=False,
                 enable_fine_cropping=True,
+                deduplicate_overlapping=True,
             )
             for event in merged:
                 if "parent_candidate_event_id" in event:
@@ -818,11 +844,75 @@ def infer_video_events(store: TrackStore, binding: dict, scale: dict, params, *,
             max_per_behavior=max_events_per_behavior,
             require_closed_boundaries=False,
             require_endpoint_visibility=False,
+            strict_non_overlapping_same_ids=True,
+            strict_non_overlapping_shared_mouse=True,
         )
+    else:
+        # Even if fine-cropping is explicitly disabled for raw diagnostics, never
+        # emit overlapping segments for the same behavior and same/shared mouse ID(s).
+        merged, dropped_overlaps = _deduplicate_same_behavior_overlaps(
+            merged,
+            fps,
+            params=params,
+            strict_shared_mouse=True,
+        )
+        selection_audit = {
+            "total_input_events": len(merged) + dropped_overlaps,
+            "total_selected_events": len(merged),
+            "max_per_behavior": None,
+            "rejected_counts": {"duplicate_or_overlapping": dropped_overlaps},
+        }
     if enable_fine_cropping:
         from mouse_behavior.behavior.segment_clipping_common import qualify_clip_duration as _duration_check
     else:
         _duration_check = qualify_event_duration
+
+    hier_audit: dict[str, Any] = {}
+    hier_cons: dict[str, Any] = {}
+    if enforce_hierarchical_arbitration:
+        # Top-down 3-layer arbitration & containment assembly (Group -> Social -> Individual):
+        # preserves any non-canonical review events (e.g. posture_review) untouched while enforcing
+        # strict single-group per mouse per frame, Attack>Chase>Contact>Approach>Together social
+        # exclusivity, Isolation physical consistency, and bidirectional parent/child links.
+        canonical_events = [
+            ev for ev in merged
+            if behavior_layer(str(ev.get("canonical_behavior") or ev.get("behavior") or "")) is not None
+        ]
+        review_passthrough = [
+            ev for ev in merged
+            if behavior_layer(str(ev.get("canonical_behavior") or ev.get("behavior") or "")) is None
+        ]
+        hier_out = assemble_hierarchical_output(
+            canonical_events,
+            fps=fps,
+            total_frames=total,
+            enforce_single_group_per_frame=True,
+            enforce_social_exclusivity=True,
+            enforce_isolation_consistency=True,
+        )
+        arbitrated_canonical = [
+            ev for ev in hier_out.flatten_to_events_json()
+            if _duration_check(ev, fps, parameters=params)["ok"]
+        ]
+        if len(arbitrated_canonical) != len(hier_out.all_events()):
+            hier_out = assemble_hierarchical_output(
+                arbitrated_canonical,
+                fps=fps,
+                total_frames=total,
+                enforce_single_group_per_frame=True,
+                enforce_social_exclusivity=True,
+                enforce_isolation_consistency=True,
+            )
+            arbitrated_canonical = hier_out.flatten_to_events_json()
+        merged = sorted(
+            arbitrated_canonical + review_passthrough,
+            key=lambda event: (event["start_frame"], event["end_frame"], event["event_id"]),
+        )
+        hier_audit = hier_out.arbitration_audit
+        hier_cons = hier_out.containment_consistency_audit()
+    overlap_conflicts = find_same_behavior_target_overlaps(merged, shared_mouse=True)
+    if overlap_conflicts:
+        raise ValueError(f"overlapping same-behavior shared-mouse events escaped deduplication: {overlap_conflicts[:3]}")
     for event in merged:
         if not _duration_check(event, fps, parameters=params)["ok"]:
             raise ValueError("merged event lost standalone duration qualification")
@@ -849,6 +939,9 @@ def infer_video_events(store: TrackStore, binding: dict, scale: dict, params, *,
                                      static_posture_conflicts=posture_conflicts,
                                      segment_refinement_audit=refinement_audit,
                                      segment_selection_audit=selection_audit,
+                                     hierarchical_arbitration_audit=hier_audit,
+                                     hierarchical_containment_consistency=hier_cons,
+                                     social_config_name="UNIFIED_SOCIAL_HEURISTIC_CONFIG",
                                      enable_fine_cropping=enable_fine_cropping,
                                      max_events_per_behavior=max_events_per_behavior,
                                      workers=workers, track_truncation=False, boundary_approximation=True,
@@ -890,7 +983,7 @@ def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
                  clip_context_seconds: float = 0., original_video: bool = False, clip_codec: str = "libx264",
                  comparison_reviews: Path | None = None, comparison_sample_id: str | None = None,
                  comparison_tracks: Path | None = None, target_overlay: bool = False,
-                 enable_fine_cropping: bool = False, max_events_per_behavior: int | None = None) -> dict:
+                 enable_fine_cropping: bool = True, max_events_per_behavior: int | None = None) -> dict:
     """Create a new independently inspectable run; never overwrite a prior run."""
     from mouse_behavior.visualization.behavior_packages import export_packages, render_full_package, reuse_full_package, write_manifests
     if output.exists() or output.is_symlink():
@@ -916,6 +1009,10 @@ def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
         raise ValueError("clip codec must be libx264 or h264_nvenc")
     if posture_mode not in {"disabled", "v3_review", "calibrated"}:
         raise ValueError("posture_mode must be disabled, v3_review, or calibrated")
+    if type(enable_fine_cropping) is not bool:
+        raise ValueError("enable_fine_cropping must be a boolean")
+    if events_from is None and mode in {"all", "clips"} and not enable_fine_cropping:
+        raise ValueError("enable_fine_cropping=True is required when exporting clips (mode='all' or 'clips')")
     output.mkdir(parents=True)
     enabled_list = list(DISPLAY_LABELS) if posture_mode == "calibrated" else list(ENABLED_BEHAVIORS)
     disabled_list = [] if posture_mode == "calibrated" else ["grooming", "rearing"]
@@ -961,6 +1058,8 @@ def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
                 bind_comparison_review(binding, store, comparison_reviews, comparison_sample_id, comparison_tracks)
             params = config_seed_parameters(load_config(config))
             binding.update(rule_execution_binding(params, posture_mode))
+            if enable_fine_cropping:
+                binding["clipping_duration_policy"] = "calibrated_clip_v1"
             events, audit = infer_video_events(store, binding, scale, params, core_seconds=core_seconds,
                                                context_seconds=context_seconds, workers=workers, posture_mode=posture_mode,
                                                enable_fine_cropping=enable_fine_cropping,
@@ -970,6 +1069,18 @@ def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
         _write_json(output / "input_binding.json", binding)
         _write_json(output / "scale_receipt.json", scale)
         _write_json(output / "events.json", events)
+        hier_export = assemble_hierarchical_output(
+            [
+                ev for ev in events
+                if behavior_layer(str(ev.get("canonical_behavior") or ev.get("behavior") or "")) is not None
+            ],
+            fps=float(binding["source_video"]["fps"]),
+            total_frames=int(binding["source_video"]["frame_count"]),
+            enforce_single_group_per_frame=True,
+            enforce_social_exclusivity=True,
+            enforce_isolation_consistency=True,
+        )
+        _write_json(output / "hierarchical_events.json", hier_export.to_dict())
         rows = []
         if mode != "infer":
             if mode == "clips" and (original_video or target_overlay):
@@ -1005,7 +1116,7 @@ def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
                        track_truncation=False, source_preserved_sha256=_sha256(video))
         if receipt["source_preserved_sha256"] != binding["source_video"]["sha256"]:
             raise ValueError("source video changed during the run")
-        names = ["input_binding.json", "scale_receipt.json", "events.json", "manifest.json", "manifest.csv"]
+        names = ["input_binding.json", "scale_receipt.json", "events.json", "hierarchical_events.json", "manifest.json", "manifest.csv"]
         names.append("tracks.sqlite")
         receipt["payload_sha256"] = {name: _sha256(output / name) for name in names}
         _write_json(output / "run_receipt.json", receipt)

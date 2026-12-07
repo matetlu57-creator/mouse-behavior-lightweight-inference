@@ -103,13 +103,17 @@ python -m pytest -q tests/unit/test_segment_clipping_upgrade.py tests/unit/test_
 | 社交 | 一起/共处 | `Together` | `together` | 2 | `>= 1.0 s` | 无上限 | 无方向 (`roles: null`, `actor_id=-1`) | 无上限 (`None`) |
 | 群体 | 扎堆 | `Huddling` | `huddle` | 3 | `>= 5.0 s` | `<= 15.0 s` | 无 (N/A) | 无上限 (`None`) |
 | 群体 | 社会聚集 | `Social clustering` | `social_clustering` | 3 | `> 3.0 s`（含稳定聚集） | 聚集后稳定保持最多 `3.0 s` | 无 (N/A) | 无上限 (`None`) |
-| 群体 | 散开 | `Dispersal` | `dispersal` | 3 | `> 5.0 s` | `<= 15.0 s` | 无 (N/A) | 无上限 (`None`) |
+| 群体 | 散开 | `Dispersal` | `dispersal` | 3 | `> 5.0 s` | `<= 9.0 s`（且剔除远端离群鼠） | 无 (N/A) | 无上限 (`None`) |
 | 群体 | 群体同步运动 | `Group locomotion` | `group_locomotion` | 3 | `> 3.0 s` | `<= 9.0 s` | 无 (N/A) | 无上限 (`None`) |
 | 群体 | 孤立 | `Isolation` | `isolation` | 1（需 `>= 2` 在场对照帧） | `> 10.0 s` | `<= 20.0 s` | 目标个体 | 无上限 (`None`) |
 
-> **工程契约边界**：
+> **工程与分层契约边界**：
 > - Ultralytics `YOLO.track()` 负责短时视觉跟踪 `visual_track_id`；外部 mTrack/RFID CSV 映射是稳定生物身份 `animal_id` 的唯一来源，系统绝不通过位置、毛色、亮度、姿态或运动轨迹反推缺失身份。
-> - `Together` 允许存在接触且与接触类互斥判定，两者不再做同层双标签互认。
+> - **自上而下三层行为架构（Group > Social > Individual）**：生产管线统一按群体层（单鼠同帧严格归属单个群体、`Social clustering -> Huddling` 相位切分、`Isolation` 同帧物理阻断近距离社交）→ 社交层（统一 6 选 1 优先级 `Attack > Chasing > Snout-head_contact > Snout-rear_contact > Approach > Together`，`Together` 与接触类不再互认）→ 个体层（4 选 1 永不被上层覆盖）输出，并同步落盘 `hierarchical_events.json`（含父子包含链 DAG）。
+> - **默认强制精修与零重叠保证**：裁剪导出（`--mode all` / `--mode clips` / `run_pipeline` / `infer_video_events` / `refine_behavior_segments`）**默认强制开启精修（`enable_fine_cropping=True`）**，并全程保证同一行为、同一/共享目标小鼠 ID 的输出片段在 `[start_frame, end_frame)` 上**严格零重复、零重叠**。
+- **nTrack + SAM 双关卡零冲突去重契约**（[`ntrack_sam_adapter.py`](../src/mouse_behavior/identity/ntrack_sam_adapter.py)）：
+  - 若上游追踪/补齐管线已基于像素级 SAM mask 完成去重，在 `identity_tracks.json` 或 `session_manifest.json` 中写入 `"sam2_overlap_cleaned": true`，下游自动切换为 `same_id_only_upstream_cleaned` 模式（仅守同 ID 同帧互斥底线，绝不二次误删紧挨小鼠的好框）；
+  - 若处理未标记清洗的历史数据，下游自动启用 `strict_ghost_fallback` 严格兜底模式（仅当 `(IoU >= 0.60 或 Containment >= 0.78) 且 中心距/最小长边 <= 0.35` 同时满足时才判定为同体漂移重影；SAM-SAM 碰撞按上一帧连续性择优保留 1 只而非全删），并在 `sam2_consolidation.high_suppression_warnings` 中监测单鼠高抑制告警。
 
 ---
 
@@ -160,7 +164,8 @@ python scripts/run_canonical_behavior_video.py `
 ```
 
 常用参数说明（详见 [`scripts/run_canonical_behavior_video.py`](../scripts/run_canonical_behavior_video.py)）：
-- `--all-behaviors`：自动等价于启用全部 15 类保留行为（含标定后的 `grooming`/`rearing`）、开启模块化精修裁剪（`enable_fine_cropping=True`），并保持无数量上限导出。
+- `--all-behaviors`：启用全部 15 类保留行为（含标定后的 `grooming`/`rearing`），配合默认开启的精修裁剪与零重叠去重，保持无数量上限导出。
+- 精修裁剪默认开启（`--enable-fine-cropping` 默认为 `True`）：无论是否传入 `--all-behaviors`，只要执行 `--mode clips` 或 `--mode all` 导出片段，管线都强制执行模块化精修裁剪与同行为同目标/共享鼠零重叠去重，不会输出未经精修的原始冗余片段。
 - `--mode`：
   - `infer`：只输出行为事件 `events.json` 与轨迹 SQLite，不渲染视频。
   - `full`：在推理基础上输出整段带叠加标注视频 `full/clip.mp4`。
@@ -384,7 +389,8 @@ selected_events, select_summary = select_behavior_segments(
 ├── input_binding.json      # 源视频、Pose缓存与模型哈希绑定及规则源码摘要
 ├── scale_receipt.json      # 像素到厘米尺度标定凭据（含 reference_body_cm=7.918）
 ├── tracks.sqlite           # 标准化轨迹数据库
-├── events.json             # 识别与裁剪后的全部行为事件列表
+├── events.json             # 识别、精修、分层仲裁与零重叠去重后的扁平行为事件列表
+├── hierarchical_events.json # 自上而下三层结构化输出（Group / Social / Individual + 父子包含链）
 ├── manifest.json           # 导出片段总清单（含 counts_by_behavior、actor_id、target_id、participants）
 ├── manifest.csv            # 同清单表格形式
 ├── run_receipt.json        # 运行配置、状态与产物 SHA-256 账本
