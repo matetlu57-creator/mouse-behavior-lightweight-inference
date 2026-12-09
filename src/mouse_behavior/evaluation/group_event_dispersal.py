@@ -4,39 +4,132 @@ from __future__ import annotations
 import sys
 from typing import Any, Sequence
 
-import cv2
 import numpy as np
 
 from . import screening_signals
 from .event_frames import mask_intervals
 from .exported_dataset_models import ExportedFeatures, HeuristicParameters
-from .group_event_geometry import MIN_MOTION_SUPPORT_SECONDS, _components
+from .group_event_geometry import (
+    MIN_MOTION_SUPPORT_SECONDS,
+    _components,
+    _point_to_pile_region,
+)
 from .group_heuristic_config import DEFAULT_GROUP_HEURISTIC_CONFIG, GroupHeuristicConfig
 from .screening_signals import ScreenPolicy, runs
 
 
-def _departure_origins(centers: np.ndarray, observed: np.ndarray, start: int,
-                       radius_cm: float) -> tuple[np.ndarray, np.ndarray]:
-    """Record each existing visual ID's first observation in the fixed origin.
+DISPERSAL_BOX_GAP_CM = 1.0
 
-    IDs may become visible progressively. A first observation outside the
-    origin is not backfilled, even if that track enters the origin later.
-    No point or ID is interpolated across its missing prefix.
+
+def _boxes_within_gap(box_a: np.ndarray, boxes_b: np.ndarray, max_gap_cm: float) -> bool:
+    """True when axis-aligned box ``box_a`` lies within ``max_gap_cm`` of any finite box in ``boxes_b``."""
+    if not np.isfinite(box_a).all() or len(boxes_b) == 0:
+        return False
+    good = np.isfinite(boxes_b).all(axis=1)
+    if not good.any():
+        return False
+    bb = boxes_b[good]
+    dx = np.maximum(0.0, np.maximum(bb[:, 0] - box_a[2], box_a[0] - bb[:, 2]))
+    dy = np.maximum(0.0, np.maximum(bb[:, 1] - box_a[3], box_a[1] - bb[:, 3]))
+    return bool(float(np.min(np.hypot(dx, dy))) <= float(max_gap_cm) + 1e-9)
+
+
+def _departure_origins(
+    centers: np.ndarray,
+    observed: np.ndarray,
+    start: int,
+    radius_cm: float,
+    *,
+    pair_near_at_start: np.ndarray | None = None,
+    boxes_cm: np.ndarray | None = None,
+    box_gap_cm: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Record each existing visual ID's first observation in the connected pile region.
+
+    Uses connected-component membership under physical proximity (center distance,
+    caller-supplied ``pair_near_at_start`` edges, or tight body-box proximity) without
+    a circular centroid cap, so compact piles, L-shaped corner piles, and elongated
+    wall-hugging chains ("string-of-pearls") are preserved while physically disconnected
+    far outliers stay excluded. Late-appearing occluded mice join only when their own
+    first observation attaches to the pile region; far-first IDs are never backfilled.
     """
-    initial = centers[start, observed[start]]
-    joins = np.full(centers.shape[1], len(centers), int)
-    origins = np.full((centers.shape[1], 2), np.nan)
-    if len(initial) < 2:
+    n_frames, n_slots = observed.shape
+    joins = np.full(n_slots, n_frames, int)
+    origins = np.full((n_slots, 2), np.nan)
+    vis_start = np.flatnonzero(observed[start])
+    if len(vis_start) < 2:
         return joins, origins
-    anchor = np.median(initial, axis=0)
-    for slot in range(centers.shape[1]):
-        seen = np.flatnonzero(observed[start:, slot]) + start
-        if not len(seen):
+
+    pts_start = centers[start, vis_start]
+    dists = np.linalg.norm(pts_start[:, None, :] - pts_start[None, :, :], axis=2)
+    adj = dists <= float(radius_cm) + 1e-9
+    if pair_near_at_start is not None:
+        adj |= np.asarray(pair_near_at_start, dtype=bool)[np.ix_(vis_start, vis_start)]
+    if boxes_cm is not None and box_gap_cm is not None:
+        b_start = boxes_cm[start, vis_start]
+        good_b = np.isfinite(b_start).all(axis=1)
+        if int(good_b.sum()) >= 2:
+            dx = np.maximum(
+                0.0,
+                np.maximum(b_start[:, None, 0] - b_start[None, :, 2], b_start[None, :, 0] - b_start[:, None, 2]),
+            )
+            dy = np.maximum(
+                0.0,
+                np.maximum(b_start[:, None, 1] - b_start[None, :, 3], b_start[None, :, 1] - b_start[:, None, 3]),
+            )
+            adj |= good_b[:, None] & good_b[None, :] & (np.hypot(dx, dy) <= float(box_gap_cm) + 1e-9)
+    np.fill_diagonal(adj, False)
+    comps = _components(adj, np.ones(len(vis_start), dtype=bool))
+    best_comp = max(
+        comps,
+        key=lambda c: (
+            len(c),
+            -float(dists[np.ix_(c, c)].mean()) if len(c) > 1 else 0.0,
+            -int(vis_start[c[0]]),
+        ),
+    )
+    admitted_slots = [int(vis_start[i]) for i in best_comp]
+    admitted_boxes: list[np.ndarray] = []
+    for slot in admitted_slots:
+        joins[slot] = start
+        origins[slot] = centers[start, slot]
+        if boxes_cm is not None:
+            admitted_boxes.append(boxes_cm[start, slot])
+
+    # Progressively admit occluded mice in chronological first-seen order against
+    # the connected pile region boundary (never backfilling far-first IDs).
+    late_candidates: list[tuple[int, int]] = []
+    for slot in range(n_slots):
+        if joins[slot] < n_frames:
             continue
-        first = int(seen[0])
-        position = centers[first, slot]
-        if np.isfinite(position).all() and np.linalg.norm(position - anchor) <= radius_cm:
-            joins[slot], origins[slot] = first, position
+        seen = np.flatnonzero(observed[start:, slot]) + start
+        if len(seen):
+            late_candidates.append((int(seen[0]), slot))
+    late_candidates.sort()
+    changed = True
+    while changed:
+        changed = False
+        for first, slot in late_candidates:
+            if joins[slot] < n_frames:
+                continue
+            position = centers[first, slot]
+            if not np.isfinite(position).all():
+                continue
+            d_pile = float(np.min(np.linalg.norm(origins[admitted_slots] - position, axis=1)))
+            attached = d_pile <= float(radius_cm) + 1e-9
+            if not attached and boxes_cm is not None and box_gap_cm is not None and admitted_boxes:
+                attached = _boxes_within_gap(
+                    boxes_cm[first, slot],
+                    np.asarray(admitted_boxes, dtype=float),
+                    float(box_gap_cm),
+                )
+            if attached:
+                joins[slot] = first
+                origins[slot] = position
+                admitted_slots.append(slot)
+                if boxes_cm is not None:
+                    admitted_boxes.append(boxes_cm[first, slot])
+                changed = True
     return joins, origins
 
 
@@ -68,18 +161,23 @@ def _departing_member_slots(
     if len(points) < 3:
         return ()
     anchor = np.median(points, axis=0)
-    hull = cv2.convexHull(points.astype(np.float32))
+    cand_slots = np.flatnonzero(admitted & observed[endpoint])
+    if not len(cand_slots):
+        return ()
+    finals = centers[endpoint, cand_slots]
+    d_out, _, _ = _point_to_pile_region(finals, points)
     leaving = []
-    for slot in np.flatnonzero(admitted & observed[endpoint]):
+    for k_idx, slot in enumerate(cand_slots):
         first = int(member_starts[slot])
         if observed[first:endpoint + 1, slot].mean() < minimum_visible_fraction:
             continue
-        initial, final = origin_points[slot], centers[endpoint, slot]
-        if not np.isfinite(final).all():
+        initial, final = origin_points[slot], finals[k_idx]
+        if not np.isfinite(final).all() or not np.isfinite(d_out[k_idx]):
             continue
-        outward = np.linalg.norm(final - anchor) - np.linalg.norm(initial - anchor)
-        net = np.linalg.norm(final - initial)
-        outside = cv2.pointPolygonTest(hull, tuple(map(float, final)), False) < 0
+        outside = float(d_out[k_idx]) > 1e-6
+        outward_anchor = float(np.linalg.norm(final - anchor) - np.linalg.norm(initial - anchor))
+        outward = max(outward_anchor, float(d_out[k_idx]))
+        net = float(np.linalg.norm(final - initial))
         if outside and outward >= minimum_outward_displacement_cm and net >= minimum_outward_displacement_cm:
             leaving.append(int(slot))
     return tuple(leaving)
@@ -98,7 +196,10 @@ def _dispersal_process(distances: np.ndarray, visible: np.ndarray, compact: np.n
                     pause_max_s: float = DEFAULT_GROUP_HEURISTIC_CONFIG.dispersal_pause_max_s,
                     member_velocity_cm_s: np.ndarray | None = None,
                     confirmations: list | None = None,
-                    origin_start: int | None = None) -> tuple[np.ndarray, tuple[int, ...], int | None]:
+                    origin_start: int | None = None,
+                    pair_near_at_start: np.ndarray | None = None,
+                    boxes_cm: np.ndarray | None = None,
+                    box_gap_cm: float | None = None) -> tuple[np.ndarray, tuple[int, ...], int | None]:
     """Confirm a >5-second actual departure at a measured checkpoint after5s.
 
     A connected observed pair anchors the original pile. At least three IDs
@@ -139,7 +240,15 @@ def _dispersal_process(distances: np.ndarray, visible: np.ndarray, compact: np.n
         start = int(origin_start)
     else:
         start = int(starts[0])
-    joins, origins = _departure_origins(centers, observed, start, initial_group_radius_cm)
+    joins, origins = _departure_origins(
+        centers,
+        observed,
+        start,
+        initial_group_radius_cm,
+        pair_near_at_start=pair_near_at_start,
+        boxes_cm=boxes_cm,
+        box_gap_cm=box_gap_cm,
+    )
     # Historical explicit checkpoint mode is available for old receipts only.
     # The canonical path requires a measured checkpoint strictly AFTER5s and
     # a genuine motion process longer than5s, with no quiet-tail padding.
@@ -255,7 +364,6 @@ def _prepare_departure_process(
     if len(initial) < 3 or not np.isfinite(initial).all():
         return None
     anchor = np.median(initial, axis=0)
-    hull = cv2.convexHull(initial.astype(np.float32))
     if velocity_cm_s is None:
         velocity = np.full_like(centers, np.nan, dtype=float)
         measured = observed[1:] & observed[:-1]
@@ -269,10 +377,31 @@ def _prepare_departure_process(
     valid = observed[:, leaving] & np.isfinite(positions).all(axis=2)
     if member_starts is not None:
         valid &= np.arange(count)[:, None] >= np.asarray(member_starts)[list(leaving)]
-    offset = positions - anchor
-    radius = np.linalg.norm(offset, axis=2)
-    radial = np.divide(np.sum(offset * velocity[:, leaving], axis=2), radius,
-                       out=np.full_like(radius, np.nan), where=radius > 1e-9)
+    offset_anchor = positions - anchor
+    rad_anchor = np.linalg.norm(offset_anchor, axis=2)
+    vel_leaving = velocity[:, leaving]
+    radial_anchor = np.divide(
+        np.sum(offset_anchor * vel_leaving, axis=2),
+        rad_anchor,
+        out=np.full_like(rad_anchor, np.nan),
+        where=rad_anchor > 1e-9,
+    )
+    # Region-boundary outward normal handles perpendicular departure from elongated chains.
+    d_out, in_depth, nearest_pt = _point_to_pile_region(positions, initial)
+    offset_region = positions - nearest_pt
+    rad_region = np.linalg.norm(offset_region, axis=2)
+    radial_region = np.divide(
+        np.sum(offset_region * vel_leaving, axis=2),
+        rad_region,
+        out=np.full_like(rad_region, np.nan),
+        where=rad_region > 1e-9,
+    )
+    radial = np.where(
+        np.isfinite(radial_region) & (d_out > 1e-6),
+        np.fmax(radial_anchor, radial_region),
+        radial_anchor,
+    )
+    radius = np.where(np.isfinite(d_out), np.fmax(rad_anchor, d_out), rad_anchor)
     measured = valid & np.isfinite(radial)
     active = (measured.sum(axis=1) >= 2) & np.any(
         measured & (radial >= minimum_outward_speed_cm_s), axis=1,
@@ -283,6 +412,8 @@ def _prepare_departure_process(
     returns = np.zeros(count, bool)
     sub_valid = valid[start:]
     sub_pos = positions[start:]
+    sub_dout = d_out[start:]
+    sub_indep = in_depth[start:]
     start_positions = np.full((len(leaving), 2), np.nan, dtype=float)
     for slot in range(len(leaving)):
         valid_slots = np.flatnonzero(sub_valid[:, slot])
@@ -295,13 +426,12 @@ def _prepare_departure_process(
     for slot in range(len(leaving)):
         outside_seen = False
         for offset_f in np.flatnonzero(sub_valid[:, slot]):
-            px = float(sub_pos[offset_f, slot, 0])
-            py = float(sub_pos[offset_f, slot, 1])
-            dist = cv2.pointPolygonTest(hull, (px, py), True)
-            inside = (dist > 0.25) or bool(ret_mat[offset_f, slot])
+            do = float(sub_dout[offset_f, slot])
+            di = float(sub_indep[offset_f, slot])
+            inside = (di > 0.25) or bool(ret_mat[offset_f, slot])
             if outside_seen and inside:
                 returns[start + offset_f] = True
-            outside_seen = dist <= 0.0
+            outside_seen = do > 1e-6
 
     active[returns] = False
     bridged = active.copy()
@@ -382,12 +512,13 @@ def _prune_chain_outliers(
     seed: Sequence[int],
     neighbor_cm: float,
     *,
-    max_core_radius_factor: float = 1.5,
+    pair_adjacency: np.ndarray | None = None,
 ) -> tuple[tuple[int, ...], np.ndarray]:
-    """Keep only members spatially compact around the densest origin core.
+    """Keep the largest connected pile region in ``seed`` while rejecting disconnected outliers.
 
-    Prevents single-linkage chains (e.g. a distant mouse in another corner bridged
-    by intermediate mice) from polluting a compact dispersal origin cluster.
+    Preserves compact clumps, L-shaped piles, and elongated wall-hugging chains
+    ("string-of-pearls") without imposing a circular centroid radius cap; physically
+    disconnected distant mice remain excluded.
     """
     valid_slots = [int(s) for s in seed if np.isfinite(positions[int(s)]).all()]
     if len(valid_slots) <= 2:
@@ -396,23 +527,22 @@ def _prune_chain_outliers(
         return tuple(sorted(valid_slots)), anchor
     pts = np.asarray(positions[valid_slots], dtype=float)
     dists = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)
-    # Pick the densest core member (most neighbors within neighbor_cm, smallest mean dist).
-    deg = (dists <= neighbor_cm + 1e-9).sum(axis=1)
-    best_i = max(
-        range(len(valid_slots)),
-        key=lambda i: (int(deg[i]), -float(dists[i, dists[i] <= neighbor_cm + 1e-9].mean()), -valid_slots[i]),
+    adj = dists <= float(neighbor_cm) + 1e-9
+    if pair_adjacency is not None:
+        adj |= np.asarray(pair_adjacency, dtype=bool)[np.ix_(valid_slots, valid_slots)]
+    np.fill_diagonal(adj, False)
+    comps = _components(adj, np.ones(len(valid_slots), dtype=bool))
+    best_comp = max(
+        comps,
+        key=lambda c: (
+            len(c),
+            -float(dists[np.ix_(c, c)].mean()) if len(c) > 1 else 0.0,
+            -valid_slots[c[0]],
+        ),
     )
-    core_indices = np.flatnonzero(dists[best_i] <= neighbor_cm + 1e-9)
-    anchor = np.median(pts[core_indices], axis=0)
-    max_radius = max(float(neighbor_cm), float(max_core_radius_factor) * float(neighbor_cm))
-    kept = [
-        valid_slots[i]
-        for i in range(len(valid_slots))
-        if float(np.linalg.norm(pts[i] - anchor)) <= max_radius + 1e-9
-    ]
-    if len(kept) >= 2:
-        anchor = np.median(positions[kept], axis=0)
-    return tuple(sorted(kept)), anchor
+    kept = sorted(valid_slots[i] for i in best_comp)
+    anchor = np.median(positions[kept], axis=0) if len(kept) else np.full(2, np.nan, dtype=float)
+    return tuple(kept), anchor
 
 
 def _initial_compact_components(
@@ -438,18 +568,33 @@ def _initial_compact_components(
     for raw_seed in _components(adjacency, visible[first]):
         if len(raw_seed) < 2:
             continue
-        seed, anchor = _prune_chain_outliers(f.centers_cm[first], raw_seed, neighbor_cm)
+        seed, anchor = _prune_chain_outliers(
+            f.centers_cm[first], raw_seed, neighbor_cm, pair_adjacency=adjacency,
+        )
         if len(seed) < 2 or not np.isfinite(anchor).all():
             continue
         members = set(seed)
-        for slot in range(tracks):
-            if slot in members or first_observed[slot] >= len(visible):
-                continue
-            first_frame = int(first_observed[slot])
-            position = f.centers_cm[first_frame, slot]
-            if (np.isfinite(position).all()
-                    and np.linalg.norm(position - anchor) <= neighbor_cm):
-                members.add(slot)
+        admitted_pts = list(f.centers_cm[first, list(seed)])
+        late_slots = sorted(
+            (slot for slot in range(tracks) if slot not in members and first_observed[slot] < len(visible)),
+            key=lambda slot: int(first_observed[slot]),
+        )
+        changed = True
+        while changed:
+            changed = False
+            for slot in late_slots:
+                if slot in members:
+                    continue
+                first_frame = int(first_observed[slot])
+                position = f.centers_cm[first_frame, slot]
+                if not np.isfinite(position).all():
+                    continue
+                d_pile = float(np.min(np.linalg.norm(np.asarray(admitted_pts) - position, axis=1)))
+                d_anchor = float(np.linalg.norm(position - anchor))
+                if d_pile <= float(neighbor_cm) + 1e-9 or d_anchor <= float(neighbor_cm) + 1e-9:
+                    members.add(slot)
+                    admitted_pts.append(position)
+                    changed = True
         # The back-fill admits a late ID by a CENTROID envelope test, while
         # dispersal_phase's entry gate reads `compact[start]` from _geometry, a
         # PAIRWISE-adjacency test. A back-filled point can sit inside the
@@ -483,22 +628,28 @@ def _observed_attempt_end(
     positions = centers[end:, leaving]
     valid = observed[end:, leaving] & np.isfinite(positions).all(axis=2)
     anchor = np.median(origin_points, axis=0)
-    offset = positions - anchor
-    radius = np.linalg.norm(offset, axis=2)
-    radial = np.divide(np.sum(offset * velocity[end:, leaving], axis=2), radius,
-                       out=np.full_like(radius, np.nan), where=radius > 1e-9)
+    offset_a = positions - anchor
+    rad_a = np.linalg.norm(offset_a, axis=2)
+    vel_l = velocity[end:, leaving]
+    radial_a = np.divide(np.sum(offset_a * vel_l, axis=2), rad_a,
+                         out=np.full_like(rad_a, np.nan), where=rad_a > 1e-9)
+    d_out, _, nearest_pt = _point_to_pile_region(positions, origin_points)
+    offset_r = positions - nearest_pt
+    rad_r = np.linalg.norm(offset_r, axis=2)
+    radial_r = np.divide(np.sum(offset_r * vel_l, axis=2), rad_r,
+                         out=np.full_like(rad_r, np.nan), where=rad_r > 1e-9)
+    radial = np.where(np.isfinite(radial_r) & (d_out > 1e-6), np.fmax(radial_a, radial_r), radial_a)
     measured = valid & np.isfinite(radial)
     inactive = measured.all(axis=1) & ~np.any(
         measured & (radial >= config.dispersal_min_outward_speed_cm_s), axis=1)
     limit = int(np.floor(config.dispersal_pause_max_s * fps + 1e-9))
     pauses = [low + end for low, high in runs(inactive) if high - low > limit]
     completion = pauses[0] if pauses else None
-    hull = cv2.convexHull(origin_points.astype(np.float32))
     # Every leaving member was observed outside at the measured checkpoint.
-    # Its later observed return is sufficient even if another ID stays hidden.
+    # Its later observed return into the initial pile region closes the attempt.
     for frame in range(end, count if completion is None else completion + 1):
         for slot in np.flatnonzero(valid[frame - end]):
-            if cv2.pointPolygonTest(hull, tuple(map(float, positions[frame - end, slot])), False) >= 0:
+            if np.isfinite(d_out[frame - end, slot]) and float(d_out[frame - end, slot]) <= 1e-6:
                 return frame
     return completion
 
@@ -507,6 +658,7 @@ def _compact_origin_episodes(
     f: ExportedFeatures, near: np.ndarray, neighbor_cm: float,
     *, velocity_cm_s: np.ndarray | None = None,
     config: GroupHeuristicConfig = DEFAULT_GROUP_HEURISTIC_CONFIG,
+    box_gap_cm: float | None = DISPERSAL_BOX_GAP_CM,
 ) -> list[tuple[int, int, tuple[int, ...]]]:
     """Find observed formations without resetting a continuing pile's ID clock.
 
@@ -525,6 +677,7 @@ def _compact_origin_episodes(
     can cut off the predecessor before its real confirmation.
     """
     visible = f.valid & np.isfinite(f.centers_cm).all(axis=2)
+    boxes_all = f.collective_boxes_cm
     count, tracks = visible.shape
     if not count:
         return []
@@ -601,20 +754,57 @@ def _compact_origin_episodes(
             for index in retired:
                 stops[index] = frame
             active.difference_update(retired)
-            compact_seed, anchor = _prune_chain_outliers(f.centers_cm[frame], seed, neighbor_cm)
+            compact_seed, anchor = _prune_chain_outliers(
+                f.centers_cm[frame], seed, neighbor_cm, pair_adjacency=adjacency,
+            )
             if len(compact_seed) < 2 or not np.isfinite(anchor).all():
                 continue
             first = next_observed[frame]
             members = set(compact_seed)
-            for slot in np.flatnonzero(first < count):
-                if int(slot) in members:
-                    continue
-                position = f.centers_cm[first[slot], slot]
-                if np.isfinite(position).all() and np.linalg.norm(position - anchor) <= neighbor_cm:
-                    members.add(int(slot))
+            admitted_pts = list(f.centers_cm[frame, list(compact_seed)])
+            admitted_boxes = list(boxes_all[frame, list(compact_seed)]) if boxes_all is not None else []
+            late_slots = [
+                int(slot)
+                for slot in np.flatnonzero(first < count)
+                if int(slot) not in members and int(first[slot]) > frame
+            ]
+            late_slots.sort(key=lambda slot: int(first[slot]))
+            changed = True
+            while changed:
+                changed = False
+                for slot in late_slots:
+                    if slot in members:
+                        continue
+                    position = f.centers_cm[first[slot], slot]
+                    if not np.isfinite(position).all():
+                        continue
+                    d_pile = float(np.min(np.linalg.norm(np.asarray(admitted_pts) - position, axis=1)))
+                    attached = d_pile <= float(neighbor_cm) + 1e-9
+                    if not attached and boxes_all is not None and box_gap_cm is not None and admitted_boxes:
+                        attached = _boxes_within_gap(
+                            boxes_all[first[slot], slot],
+                            np.asarray(admitted_boxes, dtype=float),
+                            float(box_gap_cm),
+                        )
+                    if attached:
+                        members.add(slot)
+                        admitted_pts.append(position)
+                        if boxes_all is not None:
+                            admitted_boxes.append(boxes_all[first[slot], slot])
+                        changed = True
             members = tuple(sorted(members))
             centers, observed = f.centers_cm[:, members], visible[:, members]
-            joins, points = _departure_origins(centers, observed, frame, neighbor_cm)
+            b_mem = boxes_all[:, members] if boxes_all is not None else None
+            p_start = adjacency[np.ix_(members, members)] if edges.size else None
+            joins, points = _departure_origins(
+                centers,
+                observed,
+                frame,
+                neighbor_cm,
+                pair_near_at_start=p_start,
+                boxes_cm=b_mem,
+                box_gap_cm=box_gap_cm,
+            )
             index = len(origins)
             active.add(index)
             departures[index] = centers, observed, joins, points

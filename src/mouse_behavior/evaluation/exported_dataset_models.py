@@ -22,7 +22,7 @@ RETAINED_BEHAVIORS = (
     "Grooming",
     "Huddling",
     "Isolation",
-    "Locomotion",
+    "Moving",
     "Rearing",
     "Snout-head_contact",
     "Snout-rear_contact",
@@ -45,7 +45,7 @@ LABEL_TO_CANONICAL = {
     "Grooming": "grooming",
     "Huddling": "huddle",
     "Isolation": "isolation",
-    "Locomotion": "locomotion",
+    "Moving": "moving",
     "Rearing": "rearing",
     "Snout-head_contact": "nose_head_contact",
     "Snout-rear_contact": "nose_tail_contact",
@@ -57,7 +57,7 @@ LABEL_TO_CANONICAL = {
 }
 
 CANONICAL_BEHAVIORS = tuple(LABEL_TO_CANONICAL.values())
-INDIVIDUAL_BEHAVIORS = ("locomotion", "stationary", "grooming", "rearing")
+INDIVIDUAL_BEHAVIORS = ("moving", "stationary", "grooming", "rearing")
 PAIR_BEHAVIORS = (
     "approach",
     "together",
@@ -229,7 +229,7 @@ class HeuristicParameters:
     # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
     # walking_min_speed_cm_s: float = 10.0
     # walking_max_speed_cm_s: float = 85.0
-    locomotion_stop_gap_s: float = 0.5
+    moving_stop_gap_s: float = 0.5
     # Retained: high-speed locomotion floor used elsewhere (score normalization/external scripts).
     # [STEP6 2026-10-05] Chasing: chased 速度门改用 chase_min_speed_cm_s；running_min_speed_cm_s 保留给别处使用。
     running_min_speed_cm_s: float = 113.6875
@@ -330,7 +330,7 @@ class HeuristicParameters:
     stationary_min_duration_s: float = 1.0
     # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
     # walking_min_duration_s: float = 1.0
-    locomotion_min_duration_s: float = 0.5
+    moving_min_duration_s: float = 0.5
     pair_min_duration_s: float = 0.1
     together_min_duration_s: float = 1.0
     group_min_duration_s: float = 0.3

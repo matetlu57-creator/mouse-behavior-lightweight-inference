@@ -15,8 +15,8 @@ def _rows():
     for behavior, nearest, speed, distance, visibility, displacement in (
         ("isolation", 2.4, .15, 2.6, 1.0, .1),
         ("stationary", 1.2, .12, 1.8, 1.0, .01),
-        # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion
-        ("locomotion", 1.0, .7, 1.6, 1.0, .7),
+        # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Moving
+        ("moving", 1.0, .7, 1.6, 1.0, .7),
         ("huddle", .2, .15, .22, .3, .05),
         ("social_clustering", .25, .17, .35, .9, .3),
     ):

@@ -227,11 +227,11 @@ def individual_config(params: HeuristicParameters) -> IndividualHeuristicConfig:
         DEFAULT_INDIVIDUAL_CONFIG,
         motion_speed_threshold_cm_s=params.individual_motion_speed_threshold_cm_s,
         static_min_duration_s=params.stationary_min_duration_s,
-        locomotion_min_duration_s=params.locomotion_min_duration_s,
+        moving_min_duration_s=params.moving_min_duration_s,
         static_max_radius_cm=params.stationary_max_center_radius_cm,
         static_transient_max_s=params.stationary_transient_max_duration_s,
         static_transient_max_displacement_cm=params.stationary_transient_max_displacement_cm,
-        locomotion_pause_max_s=params.locomotion_stop_gap_s,
+        moving_pause_max_s=params.moving_stop_gap_s,
     )
 
 

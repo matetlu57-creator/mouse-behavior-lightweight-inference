@@ -27,8 +27,8 @@ from mouse_behavior.evaluation.calibrated_rule_ranker import CandidateTable
 
 
 _BEHAVIOR_LAYER_AND_LABEL = {
-    # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
-    "locomotion": (Level.INDIVIDUAL, MotionLabel.LOCOMOTION.value),
+    "moving": (Level.INDIVIDUAL, MotionLabel.MOVING.value),
+    "locomotion": (Level.INDIVIDUAL, MotionLabel.MOVING.value),
     "grooming": (Level.INDIVIDUAL, MotionLabel.GROOMING.value),
     "rearing": (Level.INDIVIDUAL, MotionLabel.REARING.value),
     "stationary": (Level.INDIVIDUAL, MotionLabel.STATIC.value),

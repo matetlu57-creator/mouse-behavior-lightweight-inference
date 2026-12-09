@@ -38,7 +38,7 @@
 
 | 输出层 | 行为 | 目标数量 |
 |---|---|---:|
-| 个体（底层） | Locomotion（移动）、Static（静止）；Grooming（理毛）、Rearing（站立攀爬）槽位已建、检测器待 Step 5-A 标定启用 | 1 |
+| 个体（底层） | Moving（移动，原 Locomotion）、Static（静止）；Grooming（理毛）、Rearing（站立攀爬） | 1 |
 | 社交（中层，包含/伴随个体状态） | Approach、Together、Chasing、Attack、Snout-head contact、Snout-rear contact（Avoiding、Following 自 2026-10-04 Step 3 暂停） | 2 |
 | 群体（顶层，包含/伴随个体与社交状态） | Huddling、Social clustering、Dispersal、Group locomotion | ≥3 |
 | 群体空间关系（顶层目标事件） | Isolation | 1 个被判定孤立的目标；判定需与场景中的其他鼠比较 |
@@ -51,7 +51,7 @@
 
 | 行为 | 可执行判据 | 最短持续时间 |
 |---|---|---:|
-| ［Step 4 合并］Locomotion | 身体中心平移速度高于静止上限即移动（原 Walking+Running 合并）；允许不超过 0.5 s 的短暂停顿间隔；理毛/站立攀爬证据门启用后以负定义排除 | 0.5 s |
+| ［Step 4 合并 → 统一命名 Moving］Moving | 身体中心平移速度高于静止上限即移动（原 Walking+Running 合并，原名 Locomotion）；允许不超过 0.5 s 的短暂停顿间隔；理毛/站立攀爬证据门启用后以负定义排除 | 0.5 s |
 | Static | 身体中心平移速度不超过适配器的静止上限；一个片段内中心半径 ≤1.3375 cm。允许完整观测下 ≤0.2 s 的短暂挪动，但该片段的最大位移也须 ≤1.3375 cm；允许头部左右转动和有限抬头探索 | 1 s |
 
 短暂挪动的上限复用已标定的 0.2 s 缺口和 1.3375 cm 中心稳定半径；超时、缺帧、超出位移/半径或持续漂移都不能并入 Static。当前 extended ethogram / 导出适配器的速度上限仍为 13.375 cm/s，分层 Core 的静止速度上限为 0.66875 cm/s；这些适配器因平滑口径不同暂未统一，新增的短时位移和空间限制在两条逐帧适配器中一致执行。配置键为 `extended_behavior.individual.stationary_transient_max_duration_seconds`（0.2）、`stationary_transient_max_displacement_cm`（1.3375）、`stationary_max_center_radius_cm`（1.3375）；Core 汇总窗还要求调用方提供独立测得的短暂运动时长与位移。

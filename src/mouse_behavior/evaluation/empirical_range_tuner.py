@@ -29,7 +29,7 @@ class RangeSpec:
 
 RANGE_SPECS = (
     RangeSpec("isolation", "stationary", "nearest_q50", "min", "cm"),
-    RangeSpec("stationary", "locomotion", "speed_q50", "max", "cm/s"),
+    RangeSpec("stationary", "moving", "speed_q50", "max", "cm/s"),
     RangeSpec("huddle", "social_clustering", "distance_q50", "max", "cm"),
     RangeSpec("huddle", "social_clustering", "member_visibility_min", "max", "fraction"),
     RangeSpec("social_clustering", "huddle", "member_visibility_min", "min", "fraction"),
@@ -37,7 +37,7 @@ RANGE_SPECS = (
 )
 LAYER = {
     # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
-    "locomotion": 0, "stationary": 0,
+    "moving": 0, "locomotion": 0, "stationary": 0,
     "approach": 1, "together": 1, "chase": 1,
     # [SUSPENDED-STEP3 2026-10-04] Following/Avoiding 暂停（用户决策），保留待恢复
     # "avoidance": 1, "following": 1,

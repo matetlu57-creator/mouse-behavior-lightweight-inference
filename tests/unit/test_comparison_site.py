@@ -94,7 +94,7 @@ def test_combined_demo_fallback_covers_all_six_behaviors() -> None:
     assert DEMO_FALLBACK_DATA_COMBINED["is_fallback_demo"] is True
     assert DEMO_FALLBACK_DATA_STATIC_LOCO["is_fallback_demo"] is True
     behaviors = {c["ground_truth_behavior"] for c in DEMO_FALLBACK_DATA_COMBINED["per_clip_results"]}
-    assert behaviors == {"Attack", "Chasing", "Isolation", "Group locomotion", "Static", "Locomotion"}
+    assert behaviors == {"Attack", "Chasing", "Isolation", "Group locomotion", "Static", "Moving"}
 
 
 @pytest.fixture

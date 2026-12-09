@@ -27,14 +27,14 @@ def test_scoring_can_choose_short_salient_event_over_long_background():
     # A single duration multiplier can never pick ID 2 here. A calibrated
     # trajectory feature must be able to prefer salient motion over duration.
     table = CandidateTable(
-        (Candidate("locomotion", (1,), 8.0), Candidate("locomotion", (2,), 2.0)),
+        (Candidate("moving", (1,), 8.0), Candidate("moving", (2,), 2.0)),
         np.asarray([[1.0, 0.8, 0.0], [1.0, 0.2, 1.0]], dtype=np.float32),
         ("bias", "duration_fraction", "motion_salience"),
     )
-    label = LabeledClip("opaque", "unused", 30.0, "session", "locomotion", (2,))
+    label = LabeledClip("opaque", "unused", 30.0, "session", "moving", (2,))
     model, _ = fit_ranker([table], [label], steps=100, regularization=0.01)
     prediction = predict_table(table, model)
-    assert prediction.behavior == "locomotion"
+    assert prediction.behavior == "moving"
     assert prediction.target_ids == (2,)
     # File names, session names and opaque sample IDs are not scoring inputs.
     renamed = replace(label, sample_id="attack_ID1", tracks_path="attack/1.json")
@@ -69,7 +69,7 @@ def test_training_does_not_credit_a_candidate_with_extra_group_members():
 
 def test_empty_candidates_produce_abstention():
     table = CandidateTable((), np.empty((0, 1), dtype=np.float32), ("bias",))
-    label = LabeledClip("opaque", "unused", 30.0, "s", "locomotion", (1,))
+    label = LabeledClip("opaque", "unused", 30.0, "s", "moving", (1,))
     model, metrics = fit_ranker([table], [label], steps=2, regularization=0.01)
     assert predict_table(table, model).behavior is None
     assert metrics["joint_top1_accuracy"] == 0.0
@@ -124,11 +124,11 @@ def test_unrelated_group_does_not_override_social_candidate():
 
 def test_hard_margin_objective_is_explicit_and_reproducible():
     table = CandidateTable(
-        (Candidate("locomotion", (1,), 1.0), Candidate("locomotion", (2,), 1.0)),
+        (Candidate("moving", (1,), 1.0), Candidate("moving", (2,), 1.0)),
         np.asarray([[1.0, 0.9], [1.0, 0.1]], dtype=np.float32),
         ("bias", "salience"),
     )
-    label = LabeledClip("opaque", "unused", 30.0, "session", "locomotion", (2,))
+    label = LabeledClip("opaque", "unused", 30.0, "session", "moving", (2,))
     first, _ = fit_ranker([table], [label], steps=20, regularization=0.01,
                            learning_rate=0.03, objective="hard_margin")
     second, _ = fit_ranker([table], [label], steps=20, regularization=0.01,
@@ -413,7 +413,7 @@ def test_visible_tracks_and_pairs_remain_candidates_when_threshold_evidence_is_z
         # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion
         # The merged mask has no speed band any more, so an unreachable duration
         # floor is what zeroes its evidence now.
-        locomotion_min_duration_s=1_000,
+        moving_min_duration_s=1_000,
         together_max_distance_cm=0,
         pair_max_distance_cm=0,
         contact_distance_cm=0,
@@ -426,7 +426,7 @@ def test_visible_tracks_and_pairs_remain_candidates_when_threshold_evidence_is_z
     for track_id in features.track_ids:
         # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion。
         # grooming/rearing 是个体评分槽位，但 Phase B 进入标注 schema 前不作 ranker 候选。
-        for behavior in ("locomotion", "stationary", "isolation"):
+        for behavior in ("moving", "stationary", "isolation"):
             assert (behavior, (int(track_id),)) in keys
     for left, right in zip(features.pair_i, features.pair_j):
         ids = tuple(sorted((int(features.track_ids[left]), int(features.track_ids[right]))))

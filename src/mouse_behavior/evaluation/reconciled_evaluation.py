@@ -97,7 +97,7 @@ SOCIAL_DISPLAY_BEHAVIORS: tuple[str, ...] = (
 )
 INDIVIDUAL_DISPLAY_BEHAVIORS: tuple[str, ...] = (
     "Static",
-    "Locomotion",
+    "Moving",
     "Grooming",
     "Rearing",
 )
@@ -127,7 +127,8 @@ CANONICAL_TO_DISPLAY: dict[str, str] = {
     "together": "Together",
     "stationary": "Static",
     "static": "Static",
-    "locomotion": "Locomotion",
+    "moving": "Moving",
+    "locomotion": "Moving",
     "grooming": "Grooming",
     "rearing": "Rearing",
     "isolation": "Isolation",
@@ -141,7 +142,7 @@ DISPLAY_TO_CANONICAL: dict[str, str] = {
     display: LABEL_TO_CANONICAL[display] for display in BEHAVIOR_DISPLAY_ORDER
 }
 DISPLAY_BEHAVIOR_ALIASES: dict[str, str] = {
-    "Moving": "Locomotion",
+    "Locomotion": "Moving",
 }
 _DISPLAY_BEHAVIOR_LOOKUP: dict[str, str] = {
     **{name.casefold(): name for name in BEHAVIOR_DISPLAY_ORDER},
@@ -150,7 +151,7 @@ _DISPLAY_BEHAVIOR_LOOKUP: dict[str, str] = {
 
 
 def normalize_display_behavior(raw_behavior: str) -> str:
-    """Normalize a display/folder behavior label, mapping ``Moving`` to ``Locomotion``."""
+    """Normalize a display/folder behavior label, mapping legacy ``Locomotion`` to ``Moving``."""
     cleaned = str(raw_behavior or "").strip()
     if not cleaned:
         return cleaned
@@ -179,7 +180,7 @@ PRIMARY_METHOD_BY_BEHAVIOR: dict[str, str] = {
     "Snout-rear_contact": "predict_features_pair_conditioned",
     "Together": "predict_features_pair_conditioned",
     "Static": "clip_benchmark_six_behavior",
-    "Locomotion": "clip_benchmark_six_behavior",
+    "Moving": "clip_benchmark_six_behavior",
     "Isolation": "clip_benchmark_six_behavior",
     "Group locomotion": "clip_benchmark_six_behavior",
     "Dispersal": "clip_benchmark_six_behavior",
@@ -1295,7 +1296,7 @@ def _evaluate_clip_worker(task: tuple[ClipIndexEntry, str, bool, Mapping[str, An
     target_individual_intervals: dict[str, list[dict[str, int]]] = {}
     for ind_key, disp_name in (
         ("stationary", "Static"),
-        ("locomotion", "Locomotion"),
+        ("moving", "Moving"),
         ("grooming", "Grooming"),
         ("rearing", "Rearing"),
     ):
@@ -1394,7 +1395,7 @@ def _evaluate_clip_worker(task: tuple[ClipIndexEntry, str, bool, Mapping[str, An
 
     elif gt_behavior in {
         "Static",
-        "Locomotion",
+        "Moving",
         "Isolation",
         "Group locomotion",
         "Dispersal",
@@ -1563,7 +1564,7 @@ def _evaluate_clip_worker(task: tuple[ClipIndexEntry, str, bool, Mapping[str, An
             }
             for s, e in matching_cand_intervals
         ]
-    elif pf_joint_behavior in {"stationary", "locomotion", "grooming", "rearing"}:
+    elif pf_joint_behavior in {"stationary", "moving", "grooming", "rearing"}:
         if pf_joint_target_ids and pf_joint_target_ids[0] in track_to_slot:
             slot = track_to_slot[pf_joint_target_ids[0]]
             m = ind_res.masks.get(pf_joint_behavior)

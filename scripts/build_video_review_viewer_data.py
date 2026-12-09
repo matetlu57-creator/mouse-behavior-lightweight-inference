@@ -33,7 +33,7 @@ DISPLAY_NAMES = {
     "dispersal": "群体分散",
     "stationary": "静止",
     "together": "一起",
-    # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion
+    "moving": "移动",
     "locomotion": "移动",
     # [SUSPENDED-STEP3 2026-10-04] Following/Avoiding 暂停（用户决策），保留待恢复
     # "following": "跟随",

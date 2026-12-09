@@ -23,7 +23,7 @@ GROUP_BEHAVIORS = (
     "dispersal",
     "isolation",
 )
-INDIVIDUAL_BEHAVIORS = ("locomotion", "stationary", "grooming", "rearing")
+INDIVIDUAL_BEHAVIORS = ("moving", "stationary", "grooming", "rearing")
 EXTENDED_BEHAVIORS = SOCIAL_BEHAVIORS + GROUP_BEHAVIORS + INDIVIDUAL_BEHAVIORS
 BEHAVIOR_LAYERS = {
     "individual": INDIVIDUAL_BEHAVIORS,
@@ -54,6 +54,7 @@ BEHAVIOR_DISPLAY_PRIORITY = {
     # "following": 120,
     # Individual labels have no biological precedence over one another.
     # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
+    "moving": 55,
     "locomotion": 55,
     "stationary": 55,
     "grooming": 55,
@@ -76,6 +77,7 @@ BEHAVIOR_NAMES_ZH = {
     "dispersal": "群体分散",
     "isolation": "孤立",
     # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
+    "moving": "移动",
     "locomotion": "移动",
     "stationary": "静止",
     "grooming": "理毛",

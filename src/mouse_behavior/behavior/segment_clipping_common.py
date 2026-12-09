@@ -45,7 +45,7 @@ MIN_PARTICIPANTS_BY_BEHAVIOR: dict[str, int] = {
     "tail_contact": 2,
     "together": 2,
     "static": 1,
-    "locomotion": 1,
+    "moving": 1,
     "grooming": 1,
     "rearing": 1,
     "isolation": 1,
@@ -62,7 +62,7 @@ MAX_DURATION_S_BY_BEHAVIOR: dict[str, float] = {
 # Every exported clip must satisfy its behavior's explicit minimum duration gate.
 MIN_CLIP_DURATION_S_BY_BEHAVIOR: dict[str, tuple[float, str]] = {
     "static": (1.0, ">="),
-    "locomotion": (0.5, ">="),
+    "moving": (0.5, ">="),
     "grooming": (0.3, ">="),
     "rearing": (0.5, ">="),
     "approach": (1.0, ">="),
@@ -79,7 +79,7 @@ MIN_CLIP_DURATION_S_BY_BEHAVIOR: dict[str, tuple[float, str]] = {
 }
 
 _PARAM_DRIVEN_CLIP_DURATIONS = frozenset(
-    {"static", "locomotion", "huddle", "dispersal", "group_locomotion", "isolation"}
+    {"static", "moving", "huddle", "dispersal", "group_locomotion", "isolation"}
 )
 _CLIP_CALIBRATED_OVERRIDE_DURATIONS = frozenset({"approach", "attack", "chasing"})
 
@@ -105,7 +105,9 @@ _BEHAVIOR_ALIASES: dict[str, str] = {
     "together": "together",
     "static": "static",
     "stationary": "static",
-    "locomotion": "locomotion",
+    "moving": "moving",
+    "locomotion": "moving",
+    "移动": "moving",
     "grooming": "grooming",
     "rearing": "rearing",
     "爬墙": "rearing",

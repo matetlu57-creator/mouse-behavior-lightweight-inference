@@ -238,11 +238,11 @@ DEMO_FALLBACK_DATA_STATIC_LOCO = {
         },
         {
             "clip_id": "007a717ba81cb573958f905c",
-            "ground_truth_behavior": "Locomotion",
-            "predicted_behavior": "Locomotion",
+            "ground_truth_behavior": "Moving",
+            "predicted_behavior": "Moving",
             "is_correct": True,
             "target_mouse_ids": [1],
-            "semantic_roles": {"Locomotion": [1]},
+            "semantic_roles": {"Moving": [1]},
             "ground_truth_range_half_open": {"start": 0, "end": 43},
             "predicted_range_half_open": {"start": 0, "end": 43},
             "temporal_iou": 1.0,
@@ -338,7 +338,7 @@ def _select_demo_fallback(evaluation_file: Path) -> dict[str, Any]:
         return DEMO_FALLBACK_DATA_COMBINED
     if "group_behaviors" in name or "dispersal" in name or "clustering" in name:
         return DEMO_FALLBACK_DATA_GROUP_BEHAVIORS
-    if "static" in name or ("locomotion" in name and "group" not in name):
+    if "static" in name or "moving" in name or ("locomotion" in name and "group" not in name):
         return DEMO_FALLBACK_DATA_STATIC_LOCO
     if "isolation" in name or "group" in name:
         return DEMO_FALLBACK_DATA_ISO_GLOCO
@@ -1599,7 +1599,7 @@ function getBehaviorBadgeClass(beh) {{
   if (beh === 'Attack') return 'clip-badge badge-attack';
   if (beh === 'Chasing') return 'clip-badge badge-chasing';
   if (beh === 'Static') return 'clip-badge badge-static';
-  if (beh === 'Locomotion') return 'clip-badge badge-locomotion';
+  if (beh === 'Moving' || beh === 'Locomotion') return 'clip-badge badge-locomotion';
   return 'clip-badge';
 }}
 
@@ -1639,6 +1639,7 @@ function updateDashboardMetrics(data, isFallback) {{
     'Dispersal': '#f472b6',
     'Social clustering': '#2dd4bf',
     'Static': '#38bdf8',
+    'Moving': '#34d399',
     'Locomotion': '#34d399'
   }};
 
@@ -1650,6 +1651,7 @@ function updateDashboardMetrics(data, isFallback) {{
     'Attack': '攻击',
     'Chasing': '追逐',
     'Static': '静止',
+    'Moving': '移动',
     'Locomotion': '移动'
   }};
 
@@ -2331,7 +2333,7 @@ class ComparisonServerHandler(BaseHTTPRequestHandler):
                 source_file = self.chasing_dir / clip_id / "clip.mp4"
             elif beh_lower in ("static", "stationary") and (self.static_dir / clip_id / "clip.mp4").is_file():
                 source_file = self.static_dir / clip_id / "clip.mp4"
-            elif beh_lower in ("locomotion",) and (self.locomotion_dir / clip_id / "clip.mp4").is_file():
+            elif beh_lower in ("moving", "locomotion") and (self.locomotion_dir / clip_id / "clip.mp4").is_file():
                 source_file = self.locomotion_dir / clip_id / "clip.mp4"
             elif (self.dataset_dir / beh_clean / clip_id / "clip.mp4").is_file():
                 candidate = (self.dataset_dir / beh_clean / clip_id / "clip.mp4").resolve()

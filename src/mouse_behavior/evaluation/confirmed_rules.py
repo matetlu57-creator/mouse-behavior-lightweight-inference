@@ -115,6 +115,19 @@ def policy_receipt(
                     f"bounded unknown gaps<={social_config.together_bridge_max_gap_s:g}s; "
                     f"no contact veto; priority_order={','.join(social_config.priority_order)}"
                     + (
+                        f"; tight_contact_arbitration(head<={social_config.together_contact_tight_head_cm:g}cm,"
+                        f"tail<={social_config.together_contact_tight_tail_cm:g}cm,"
+                        f"min>={social_config.together_contact_tight_min_duration_s:g}s,"
+                        f"frac>={social_config.together_contact_tight_min_fraction:g})"
+                        if social_config.together_contact_tight_arbitration
+                        and social_config.priority_order.index("together")
+                        > min(
+                            social_config.priority_order.index("head_contact"),
+                            social_config.priority_order.index("tail_contact"),
+                        )
+                        else ""
+                    )
+                    + (
                         f"; wide_branch: center<{social_config.together_wide_max_distance_cm:g}cm "
                         f"AND each smoothed_speed<{social_config.vel_together_max_cm_s if social_config.together_wide_max_speed_cm_s is None else social_config.together_wide_max_speed_cm_s:g}cm/s "
                         f"AND body_gap>={social_config.together_wide_min_body_gap_cm:g}cm "
@@ -158,7 +171,19 @@ def policy_receipt(
         if social_config.approach_require_no_body_contact else "; explicit historical contact-free opt-out")
     rules["attack"] = rules["attack"].replace(
         "legacy trigger>=0.15s", f"legacy trigger>={social_config.attack_min_duration_s}s")
-    rules["chase"] += f"; each participant own adjacent-observed mean speed>={social_config.chasing_min_mean_speed_cm_s}cm/s"
+    rules["chase"] += (
+        f"; each participant own adjacent-observed mean speed>={social_config.chasing_min_mean_speed_cm_s}cm/s"
+        + (
+            f"; prior close contact/attack/proximity within [{social_config.chasing_onset_lookback_s:g}s before, "
+            f"{social_config.chasing_onset_grace_s:g}s after] onset "
+            f"(center<={social_config.chasing_onset_max_center_cm:g}cm OR "
+            f"box_gap<={social_config.chasing_onset_max_box_gap_cm:g}cm OR "
+            f"endpoint<={social_config.chasing_onset_max_endpoint_cm:g}cm) "
+            f"and episode median distance<={social_config.chasing_max_median_distance_cm:g}cm"
+            if social_config.chasing_require_prior_proximity
+            else ""
+        )
+    )
     receipt = {
         "version": "confirmed_rules_v31",
         "requested_policy_revision": "2026-10-26-v31-observed-action-minima-strict-isolation-retained",
@@ -168,6 +193,15 @@ def policy_receipt(
             attack_duration_s=social_config.attack_min_duration_s,
             chase_each_mean_speed_cm_s=social_config.chasing_min_mean_speed_cm_s),
         "chasing_mean_speed_contract": f"each participant real adjacent eligible path divided by adjacent-step time >= {social_config.chasing_min_mean_speed_cm_s}cm/s; no cross-gap jumps, missing time or imputed frames; explicit user setting, not calibrated optimum",
+        "chasing_prior_proximity_contract": (
+            f"chasing episodes require close contact, attack, or tight proximity within "
+            f"[-{social_config.chasing_onset_lookback_s:g}s, +{social_config.chasing_onset_grace_s:g}s] of onset "
+            f"(center<={social_config.chasing_onset_max_center_cm:g}cm, box_gap<={social_config.chasing_onset_max_box_gap_cm:g}cm, "
+            f"or endpoint<={social_config.chasing_onset_max_endpoint_cm:g}cm), trim leading far-away frames before contact, "
+            f"and cap episode median distance <= {social_config.chasing_max_median_distance_cm:g}cm"
+            if social_config.chasing_require_prior_proximity
+            else "explicit historical opt-out of chasing prior-proximity prerequisite"
+        ),
         "contact_onset_contract": "independent head-triangle and tail-root first-measured onset gates; per-class first-finite annotated-frame p90 from159 head/75 tail samples; onset must survive higher-priority arbitration; no retrospective painting before onset; full-data retrospective fit, no independent validation",
         "contact_onset_statistics_sha256": "c99e75282843b88844630044e96a98bd29c1d319a47c518190a20ec3b6ed00f6",
         "contact_subtype_competition_contract": "baseline and short extensions compare each measured primary endpoint with both competing subtype directions of the same pair; only the closer subtype survives, unknown competitor supplies no veto, equal distances defer to configured head/tail priority; no endpoint or frame is inferred; selected over broad-head temporal tightening in full234 retrospective ablation, not independent validation",
@@ -1370,14 +1404,109 @@ def _coobserved_chase_motion(
     return centers, velocity, speed
 
 
+def _pair_box_gap_cm(f: ExportedFeatures, left: int, right: int) -> np.ndarray:
+    """Axis-aligned bounding-box gap (cm) for one visual pair; NaN when boxes are unavailable."""
+    n = len(f.valid)
+    if f.collective_boxes_cm is None:
+        return np.full(n, np.nan, dtype=float)
+    b0 = f.collective_boxes_cm[:, left]
+    b1 = f.collective_boxes_cm[:, right]
+    ok = (
+        f.valid[:, left] & f.valid[:, right]
+        & np.isfinite(b0).all(axis=1) & np.isfinite(b1).all(axis=1)
+    )
+    dx = np.maximum(0.0, np.maximum(b0[:, 0] - b1[:, 2], b1[:, 0] - b0[:, 2]))
+    dy = np.maximum(0.0, np.maximum(b0[:, 1] - b1[:, 3], b1[:, 1] - b0[:, 3]))
+    return np.where(ok, np.hypot(dx, dy), np.nan)
+
+
+def _apply_chasing_prior_proximity_gate(
+    f: ExportedFeatures,
+    edge: int,
+    mask: np.ndarray,
+    known: np.ndarray,
+    centers: np.ndarray,
+    config: SocialHeuristicConfig,
+    *,
+    prior_attack_mask: np.ndarray | None = None,
+    head_directed: tuple[np.ndarray, np.ndarray] | None = None,
+    tail_directed: tuple[np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
+    """Require prior/onset close contact, attack, or proximity before fleeing into a chase.
+
+    Far-apart leading frames before close proximity are trimmed away and the
+    surviving post-contact pursuit is re-qualified independently; episodes with
+    no close contact/proximity or excessive median separation are rejected.
+    """
+    if not config.chasing_require_prior_proximity or not mask.any():
+        return mask
+    left, right = int(f.pair_i[edge]), int(f.pair_j[edge])
+    obs = f.valid[:, left] & f.valid[:, right]
+    center_d = np.where(obs, f.pair_distance_cm[:, edge], np.nan)
+    box_gap = _pair_box_gap_cm(f, left, right)
+    if head_directed is None:
+        head_directed = endpoint_distances(f, edge, "head")
+    if tail_directed is None:
+        tail_directed = endpoint_distances(f, edge, "tail")
+    min_ep = np.fmin(
+        np.fmin(head_directed[0], head_directed[1]),
+        np.fmin(tail_directed[0], tail_directed[1]),
+    )
+    close = obs & (
+        (np.isfinite(center_d) & (center_d <= config.chasing_onset_max_center_cm + 1e-9))
+        | (np.isfinite(box_gap) & (box_gap <= config.chasing_onset_max_box_gap_cm + 1e-9))
+        | (np.isfinite(min_ep) & (min_ep <= config.chasing_onset_max_endpoint_cm + 1e-9))
+    )
+    if prior_attack_mask is not None:
+        close |= np.asarray(prior_attack_mask, dtype=bool)
+
+    limit = int(np.floor(config.chasing_reacquisition_gap_max_s * f.fps + 1e-9))
+    episodes: list[tuple[int, int]] = []
+    for low, high in runs(mask):
+        if (episodes and low - episodes[-1][1] <= limit
+                and (~known[episodes[-1][1]:low]).all()):
+            episodes[-1] = episodes[-1][0], high
+        else:
+            episodes.append((low, high))
+
+    lb = int(round(config.chasing_onset_lookback_s * f.fps))
+    gr = max(1, int(round(config.chasing_onset_grace_s * f.fps)))
+    n = len(mask)
+    gated = np.zeros_like(mask)
+    for low, high in episodes:
+        pre_lo = max(0, low - lb)
+        pre_hi = min(n, low + gr)
+        if close[pre_lo:pre_hi].any():
+            ep_lo = low
+        else:
+            in_close = np.flatnonzero(close[low:high])
+            if not len(in_close):
+                continue
+            ep_lo = low + int(in_close[0])
+        sub = np.zeros_like(mask)
+        sub[ep_lo:high] = mask[ep_lo:high]
+        if ep_lo != low:
+            sub = _qualify_observed_chase(sub, known, centers, left, right, f.fps, config)
+            if not sub.any():
+                continue
+        sub_c = center_d[sub]
+        if np.isfinite(sub_c).any() and float(np.nanmedian(sub_c)) > config.chasing_max_median_distance_cm + 1e-9:
+            continue
+        gated |= sub
+    return gated
+
+
 def _chase_mask(
     f: ExportedFeatures, edge: int,
     social_config: SocialHeuristicConfig = DEFAULT_SOCIAL_HEURISTIC_CONFIG,
     *, measured_motion: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     direction_evidence: dict | None = None,
     orientation=None,
+    prior_attack_mask: np.ndarray | None = None,
+    head_directed: tuple[np.ndarray, np.ndarray] | None = None,
+    tail_directed: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> np.ndarray:
-    """Constrain pursuit only with jointly visible measured body motion."""
+    """Constrain pursuit only with jointly visible measured body motion and prior proximity."""
     result = np.zeros(len(f.valid), dtype=bool)
     directed_candidates = np.zeros((2, len(f.valid)), bool)
     facing_evidence = np.zeros_like(directed_candidates)
@@ -1440,8 +1569,14 @@ def _chase_mask(
         bridged_qual = _qualify_observed_chase(
             bridged_eligible, motion_known, f.centers_cm, left, right, f.fps, social_config)
 
+        combined_dir = _apply_chasing_prior_proximity_gate(
+            f, edge, base_qual | bridged_qual, motion_known, f.centers_cm, social_config,
+            prior_attack_mask=prior_attack_mask,
+            head_directed=head_directed,
+            tail_directed=tail_directed,
+        )
         facing_evidence[direction] = base_facing | bridged_facing
-        directed_candidates[direction] = base_qual | bridged_qual
+        directed_candidates[direction] = combined_dir
         result |= directed_candidates[direction]
     return result
 
@@ -1525,13 +1660,6 @@ def _base_pair_rule_masks(
         tail_directed = _edge_endpoint_distances(f, edge, "tail", geom_cache)
         observed_pair = visible[:, edge]
         center = f.pair_distance_cm[:, edge]
-        chase = _chase_mask(
-            f, edge, social_config, measured_motion=chase_motion,
-            direction_evidence=chase_evidence,
-            **filter_optional_kwargs(_chase_mask, {"orientation": orientation}),
-        )
-        if role_evidence is not None:
-            role_evidence[edge] = {"approach": approach_evidence, "chasing": chase_evidence}
         attack_channels = {}
         attack = _attack_action_mask(
             f, edge, social_config, point_kinematics=point_kinematics,
@@ -1543,6 +1671,21 @@ def _base_pair_rule_masks(
             diagnostics['new_coherent_candidate'] = True
             diagnostics.setdefault('new_coherent_edges', set()).add(edge)
         center_only_attack = attack_channels.get('center_only_raw', attack)
+        chase = _chase_mask(
+            f, edge, social_config, measured_motion=chase_motion,
+            direction_evidence=chase_evidence,
+            **filter_optional_kwargs(
+                _chase_mask,
+                {
+                    "orientation": orientation,
+                    "prior_attack_mask": attack,
+                    "head_directed": head_directed,
+                    "tail_directed": tail_directed,
+                },
+            ),
+        )
+        if role_evidence is not None:
+            role_evidence[edge] = {"approach": approach_evidence, "chasing": chase_evidence}
 
         head = np.zeros(len(f.valid), bool)
         tail = np.zeros(len(f.valid), bool)
@@ -1694,8 +1837,49 @@ def _base_pair_rule_masks(
                   "chasing": social_config.chasing_min_duration_s,
                   "head_contact": social_config.nose_contact_min_duration_s,
                   "tail_contact": social_config.nose_tail_min_duration_s}
+        tight_contact_s = 0.0
+        tight_contact_in_together_fraction = 0.0
+        if (
+            together_qualified
+            and social_config.together_contact_tight_arbitration
+            and social_config.priority_order.index("together")
+            > min(
+                social_config.priority_order.index("head_contact"),
+                social_config.priority_order.index("tail_contact"),
+            )
+        ):
+            tight_any = np.zeros(len(f.valid), bool)
+            for directed_vals, other_vals, tight_cap in (
+                (head_directed, tail_directed, social_config.together_contact_tight_head_cm),
+                (tail_directed, head_directed, social_config.together_contact_tight_tail_cm),
+            ):
+                for primary in directed_vals:
+                    primary_arr = np.asarray(primary, dtype=float)
+                    strict_tight = (
+                        observed_pair
+                        & np.isfinite(primary_arr)
+                        & (primary_arr <= tight_cap)
+                        & _closest_contact_endpoint(primary_arr, other_vals)
+                    )
+                    tight_any |= _single_bout_mask(
+                        strict_tight,
+                        f.fps,
+                        social_config.together_contact_tight_min_duration_s,
+                    )
+            tight_contact_s = float(np.count_nonzero(tight_any)) / max(f.fps, 1e-9)
+            tog_frames = int(np.count_nonzero(together))
+            if tog_frames > 0:
+                tight_contact_in_together_fraction = (
+                    float(np.count_nonzero(tight_any & together)) / tog_frames
+                )
         pair_order = _effective_pair_priority_order(
-            social_config, approach_s=approach_s, head_s=head_s, tail_s=tail_s,
+            social_config,
+            approach_s=approach_s,
+            head_s=head_s,
+            tail_s=tail_s,
+            together_s=together_s,
+            tight_contact_s=tight_contact_s,
+            tight_contact_in_together_fraction=tight_contact_in_together_fraction,
         )
         if diagnostics is not None:
             diagnostics.setdefault("pair_priority_orders", {})[edge] = pair_order
@@ -1842,30 +2026,56 @@ def _effective_pair_priority_order(
     approach_s: float,
     head_s: float,
     tail_s: float,
+    together_s: float = 0.0,
+    tight_contact_s: float = 0.0,
+    tight_contact_in_together_fraction: float = 0.0,
 ) -> tuple[str, ...]:
-    """Yield short (<0.30s) approach fragments behind longer qualified contact."""
+    """Adjust pair-level priority for short approach fragments and calm Together vs loose Contact."""
     order = social_config.priority_order
-    if social_config.approach_min_duration_s + 1e-12 >= 0.30:
-        return order
-    if approach_s + 1e-12 >= 0.30 or approach_s + 1e-12 < social_config.approach_min_duration_s:
-        return order
-    contact_s = max(
-        head_s if head_s + 1e-12 >= social_config.nose_contact_min_duration_s else 0.0,
-        tail_s if tail_s + 1e-12 >= social_config.nose_tail_min_duration_s else 0.0,
-    )
-    if contact_s <= 0.0 or contact_s + 1e-12 < approach_s:
-        return order
-    remaining = tuple(name for name in order if name != "approach")
-    last_contact_idx = max(
-        (idx for idx, name in enumerate(remaining) if name in ("head_contact", "tail_contact")),
-        default=-1,
-    )
-    if order.index("approach") <= last_contact_idx:
-        return (
-            remaining[: last_contact_idx + 1]
-            + ("approach",)
-            + remaining[last_contact_idx + 1 :]
+    if (
+        social_config.approach_min_duration_s + 1e-12 < 0.30
+        and approach_s + 1e-12 < 0.30
+        and approach_s + 1e-12 >= social_config.approach_min_duration_s
+    ):
+        contact_s = max(
+            head_s if head_s + 1e-12 >= social_config.nose_contact_min_duration_s else 0.0,
+            tail_s if tail_s + 1e-12 >= social_config.nose_tail_min_duration_s else 0.0,
         )
+        if contact_s > 0.0 and contact_s + 1e-12 >= approach_s:
+            remaining = tuple(name for name in order if name != "approach")
+            last_contact_idx = max(
+                (idx for idx, name in enumerate(remaining) if name in ("head_contact", "tail_contact")),
+                default=-1,
+            )
+            if order.index("approach") <= last_contact_idx:
+                order = (
+                    remaining[: last_contact_idx + 1]
+                    + ("approach",)
+                    + remaining[last_contact_idx + 1 :]
+                )
+
+    if (
+        social_config.together_contact_tight_arbitration
+        and together_s + 1e-12 >= social_config.together_min_duration_s
+    ):
+        first_contact_idx = min(
+            (idx for idx, name in enumerate(order) if name in ("head_contact", "tail_contact")),
+            default=len(order),
+        )
+        tog_idx = order.index("together")
+        if tog_idx > first_contact_idx:
+            has_dominant_tight_contact = (tight_contact_s > 0.0) and (
+                tight_contact_in_together_fraction + 1e-12
+                >= social_config.together_contact_tight_min_fraction
+                or tight_contact_s + 1e-12 >= together_s
+            )
+            if not has_dominant_tight_contact:
+                remaining = tuple(name for name in order if name != "together")
+                insert_idx = min(
+                    (idx for idx, name in enumerate(remaining) if name in ("head_contact", "tail_contact")),
+                    default=len(remaining),
+                )
+                order = remaining[:insert_idx] + ("together",) + remaining[insert_idx:]
     return order
 
 

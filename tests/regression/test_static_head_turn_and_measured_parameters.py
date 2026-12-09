@@ -36,7 +36,7 @@ def _head_turns(translation_px=0.0):
     return points
 
 
-@pytest.mark.parametrize("translation_px, expected", [(0., "stationary"), (12., "locomotion")])
+@pytest.mark.parametrize("translation_px, expected", [(0., "stationary"), (12., "moving")])
 def test_turning_head_does_not_replace_body_translation(tmp_path, translation_px, expected):
     points = _head_turns(translation_px)
     frames = len(points)
@@ -54,7 +54,7 @@ def test_turning_head_does_not_replace_body_translation(tmp_path, translation_px
         kin, pair_metrics={}, pair_i=np.array([], dtype=int), pair_j=np.array([], dtype=int),
         source_video=Path("head_turn.mp4"), source_fps=30., sample_stride=1, config=cfg,
     )
-    individual = {e["behavior"] for e in events if e["behavior"] in {"stationary", "locomotion"}}
+    individual = {e["behavior"] for e in events if e["behavior"] in {"stationary", "moving"}}
     assert expected in individual
     if translation_px == 0:
         assert individual == {"stationary"}
@@ -71,7 +71,7 @@ def test_turning_head_does_not_replace_body_translation(tmp_path, translation_px
     )
     thresholds = core.thresholds_from_config(cfg["hierarchical_heuristic_core"])
     assert core.detect_individual_motion(stats, thresholds.motion).label == (
-        core.MotionLabel.STATIC.value if expected == "stationary" else core.MotionLabel.LOCOMOTION.value
+        core.MotionLabel.STATIC.value if expected == "stationary" else core.MotionLabel.MOVING.value
     )
 
     payload = [{"frame": i, "detections": [{"track_id": 7,
@@ -83,7 +83,7 @@ def test_turning_head_does_not_replace_body_translation(tmp_path, translation_px
     prediction = predict_features(features, config_seed_parameters(cfg))
     assert prediction["identity_scores"]["7"][expected] > 0.
     if translation_px == 0:
-        assert prediction["identity_scores"]["7"]["locomotion"] == 0.
+        assert prediction["identity_scores"]["7"]["moving"] == 0.
 
 
 def test_bounded_brief_body_excursion_stays_static_in_both_adapters(tmp_path):
@@ -107,7 +107,7 @@ def test_bounded_brief_body_excursion_stays_static_in_both_adapters(tmp_path):
         source_video=Path("brief_static_excursion.mp4"), source_fps=30., sample_stride=1,
         config=cfg,
     )
-    individual = [event for event in events if event["behavior"] in {"stationary", "locomotion"}]
+    individual = [event for event in events if event["behavior"] in {"stationary", "moving"}]
     assert {event["behavior"] for event in individual} == {"stationary"}
     assert individual[0]["start_frame"] == 0
     assert individual[0]["end_frame"] == len(points) - 1
@@ -127,7 +127,7 @@ def test_bounded_brief_body_excursion_stays_static_in_both_adapters(tmp_path):
     temporal = predict_features(features, config_seed_parameters(cfg), temporal_only=True)
 
     assert temporal["individual_masks"]["stationary"][:, 0].all()
-    assert not temporal["individual_masks"]["locomotion"][:, 0].any()
+    assert not temporal["individual_masks"]["moving"][:, 0].any()
 
 
 def test_measured_body_parameter_boundaries_and_unchanged_time():

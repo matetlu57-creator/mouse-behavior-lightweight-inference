@@ -199,11 +199,31 @@ class SocialHeuristicConfig:
     # Each mouse must pass; missing rows/jumps across gaps add neither operand.
     # Zero is supported only for explicit historical experiment configurations.
     chasing_min_mean_speed_cm_s: float = 15.0
+    # Ethological pre-chase close-contact / proximity prerequisite: chasing must
+    # follow close contact, attack, or tight proximity rather than two distant
+    # mice merely running fast in the same direction across the arena.
+    chasing_require_prior_proximity: bool = True
+    chasing_onset_lookback_s: float = 2.0
+    chasing_onset_grace_s: float = 0.30
+    chasing_onset_max_center_cm: float = 11.5
+    chasing_onset_max_box_gap_cm: float = 1.5
+    chasing_onset_max_endpoint_cm: float = 4.0
+    chasing_max_median_distance_cm: float = 28.0
     # Separate tail baseline/bridge restore V26 without undoing head's gain.
     nose_tail_min_duration_s: float = 0.5
     contact_tail_bridge_max_gap_s: float = 0.15
     contact_head_onset_distance_cm: float = CONTACT_HEAD_ONSET_DISTANCE_CM
     contact_tail_onset_distance_cm: float = CONTACT_TAIL_ONSET_DISTANCE_CM
+    # Calm-Together vs Contact arbitration (active only when contact outranks
+    # together in priority_order, e.g. UNIFIED_SOCIAL_HEURISTIC_CONFIG):
+    # loose non-touching proximity (up to 4.38 cm head / 12.99 cm tail) or
+    # brief incidental brushes must not erase a qualified calm Together bout;
+    # only sustained tight nose-endpoint contact preempts Together.
+    together_contact_tight_arbitration: bool = True
+    together_contact_tight_head_cm: float = 2.2344581844846205
+    together_contact_tight_tail_cm: float = 2.5
+    together_contact_tight_min_duration_s: float = 0.50
+    together_contact_tight_min_fraction: float = 0.50
 
     def contact_minimum_s(self, kind: str) -> float:
         if kind not in ("head", "tail"):
@@ -262,6 +282,10 @@ class SocialHeuristicConfig:
             raise ValueError("approach_require_no_body_contact must be bool")
         if not isinstance(self.together_use_smoothed_speed, bool):
             raise ValueError("together_use_smoothed_speed must be bool")
+        if not isinstance(self.chasing_require_prior_proximity, bool):
+            raise ValueError("chasing_require_prior_proximity must be bool")
+        if not isinstance(self.together_contact_tight_arbitration, bool):
+            raise ValueError("together_contact_tight_arbitration must be bool")
         positive_fields = (
             "attack_min_duration_s", "dist_attack_max_cm",
             "attack_contact_surface_max_gap_cm", "attack_contact_max_footprint_body_lengths",
@@ -290,6 +314,7 @@ class SocialHeuristicConfig:
             "chasing_min_net_displacement_cm", "chasing_min_path_displacement_cm",
             "chasing_track_gap_max_s", "chasing_reacquisition_gap_max_s",
             "chasing_role_turn_grace_s",
+            "chasing_onset_max_center_cm", "chasing_max_median_distance_cm",
             "dist_approach_start_min_cm",
             "dist_approach_end_max_cm", "vel_approach_actor_min_cm_s",
             "approach_surface_endpoint_cm",
@@ -298,6 +323,8 @@ class SocialHeuristicConfig:
             "approach_window_max_gap_s", "approach_trailing_contact_max_s",
             "together_min_duration_s", "together_bridge_max_gap_s",
             "together_contact_veto_min_duration_s",
+            "together_contact_tight_head_cm", "together_contact_tight_tail_cm",
+            "together_contact_tight_min_duration_s",
             "dist_together_max_cm", "vel_together_max_cm_s",
             "together_wide_max_footprint_body_lengths",
         )
@@ -309,7 +336,9 @@ class SocialHeuristicConfig:
                      "vel_chasing_min_cm_s", "vel_chasing_target_min_cm_s",
                      "dist_approach_end_min_cm", "approach_surface_endpoint_tolerance_cm",
                      "chasing_min_mean_speed_cm_s", "approach_min_actor_path_cm",
-                     "together_wide_min_body_gap_cm"):
+                     "together_wide_min_body_gap_cm",
+                     "chasing_onset_lookback_s", "chasing_onset_grace_s",
+                     "chasing_onset_max_box_gap_cm", "chasing_onset_max_endpoint_cm"):
             value = float(getattr(self, name))
             if not isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
@@ -323,7 +352,11 @@ class SocialHeuristicConfig:
             value = float(getattr(self, name))
             if not isfinite(value) or not 0 < value <= 180:
                 raise ValueError(f"{name} must be in (0, 180]")
-        for name in ("approach_window_min_valid_ratio", "chasing_cross_gap_speed_factor"):
+        for name in (
+            "approach_window_min_valid_ratio",
+            "chasing_cross_gap_speed_factor",
+            "together_contact_tight_min_fraction",
+        ):
             value = float(getattr(self, name))
             if not isfinite(value) or not 0 < value <= 1:
                 raise ValueError(f"{name} must be a dimensionless ratio in (0, 1]")

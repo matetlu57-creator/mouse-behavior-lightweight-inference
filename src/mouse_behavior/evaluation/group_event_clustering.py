@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from .clustering_formation import formation_masks
+from .clustering_formation import _connected_by_distance, formation_masks
 from .event_frames import mask_intervals
 from .exported_dataset_models import ExportedFeatures, HeuristicParameters
 from .group_event_geometry import (
@@ -173,12 +173,17 @@ def _clustering_process(f: ExportedFeatures, members: tuple[int, ...], near: np.
         return _GroupProcess()
     compact, _, observed = _geometry(f, members, near)
     centers = f.centers_cm[:, members]
-    # The neighbor distance is a radius, not the group's diameter. A shared
-    # center envelope bounds long connected chains without halving that scale.
+    # Connected pile region: supports compact clumps, L-piles, and elongated chains
+    # without imposing a circular centroid radius cap, while bounding per-edge reach.
     env_cm = neighbor_cm * (1.0 + 0.20 * max(0, len(members) - 3))
-    common_center = np.mean(centers, axis=1)
-    radius = np.linalg.norm(centers - common_center[:, None], axis=2).max(axis=1)
-    dense = compact & observed.all(axis=1) & (radius <= env_cm)
+    finite_centers = np.isfinite(centers).all(axis=2)
+    obs_all = observed & finite_centers
+    safe_centers = np.where(obs_all[:, :, None], centers, 0.0)
+    known_all = obs_all.all(axis=1)
+    mean_pt = safe_centers.sum(axis=1) / max(len(members), 1)
+    radius = np.where(known_all, np.linalg.norm(safe_centers - mean_pt[:, None], axis=2).max(axis=1), np.inf)
+    chain_connected = _connected_by_distance(safe_centers, obs_all, float(neighbor_cm) * 1.5)
+    dense = compact & known_all & ((radius <= env_cm) | chain_connected)
     minimum = max(1, int(np.ceil(config.clustering_final_stability_s * f.fps - 1e-9)))
     mask = np.zeros(len(f.valid), bool)
     motion_mask = np.zeros(len(f.valid), bool)
@@ -188,16 +193,14 @@ def _clustering_process(f: ExportedFeatures, members: tuple[int, ...], near: np.
             seed_compact, _, seed_observed = _geometry(f, recipients, near)
             recipient_centers = f.centers_cm[:, recipients]
             seed_center = np.mean(recipient_centers, axis=1)
-            seed_env_cm = neighbor_cm * (1.0 + 0.20 * max(0, len(recipients) - 3))
-            seed_dense = (np.linalg.norm(recipient_centers - seed_center[:, None], axis=2)
-                          <= seed_env_cm).all(axis=1)
-            known = (observed.all(axis=1) & seed_observed.all(axis=1)
-                     & seed_compact & seed_dense)
+            known = observed.all(axis=1) & seed_observed.all(axis=1) & seed_compact
             actor_centers = centers[:, actor_column]
             offset = seed_center - actor_centers
             distance = np.linalg.norm(offset, axis=1)
-            # V26 uses the common group-center envelope. A second radius around
-            # recipients' centroid silently rejects valid nose-connected states.
+            min_recipient_distance = np.min(
+                np.linalg.norm(recipient_centers - actor_centers[:, None, :], axis=2),
+                axis=1,
+            )
             final = known & compact & dense
             if not any(b - a >= minimum for a, b in runs(final)):
                 continue
@@ -214,7 +217,7 @@ def _clustering_process(f: ExportedFeatures, members: tuple[int, ...], near: np.
             toward = np.r_[False, known[1:] & known[:-1]
                            & (step_speed >= config.clustering_actor_speed_cm_s)
                            & (cosine >= config.clustering_toward_cosine)
-                           & (np.diff(distance) < 0.)]
+                           & ((np.diff(distance) < 0.) | (np.diff(min_recipient_distance) < 0.))]
             for seed_low, seed_high in runs(known):
                 for low, high in runs(final[seed_low:seed_high]):
                     low, high = low + seed_low, high + seed_low
@@ -223,7 +226,8 @@ def _clustering_process(f: ExportedFeatures, members: tuple[int, ...], near: np.
                     active = np.flatnonzero(toward[seed_low + 1:high - minimum + 1]) + seed_low + 1
                     valid_onsets = [
                         int(idx) - 1 for idx in active
-                        if not dense[int(idx) - 1] and distance[int(idx) - 1] > env_cm
+                        if not dense[int(idx) - 1]
+                        and (min_recipient_distance[int(idx) - 1] > neighbor_cm or distance[int(idx) - 1] > env_cm)
                     ]
                     if not valid_onsets:
                         continue
@@ -231,7 +235,10 @@ def _clustering_process(f: ExportedFeatures, members: tuple[int, ...], near: np.
                     for arrival in range(max(low, onset + 1), high - minimum + 1):
                         delta = actor_centers[arrival] - actor_centers[onset]
                         net = float(np.linalg.norm(delta))
-                        drop = float(distance[onset] - distance[arrival])
+                        drop = max(
+                            float(distance[onset] - distance[arrival]),
+                            float(min_recipient_distance[onset] - min_recipient_distance[arrival]),
+                        )
                         relative_delta = delta - (seed_center[arrival] - seed_center[onset])
                         toward_denominator = np.linalg.norm(relative_delta) * np.linalg.norm(offset[onset])
                         net_cosine = (float(np.dot(relative_delta, offset[onset])) / toward_denominator
@@ -391,10 +398,7 @@ def _members_in_preexisting_scene_cluster(
                 if len(comp) >= 3:
                     pts = f.centers_cm[frame, comp]
                     if np.isfinite(pts).all():
-                        rad = float(np.linalg.norm(pts - pts.mean(axis=0), axis=1).max())
-                        env = neighbor_cm * (1.0 + 0.20 * max(0, len(comp) - 3))
-                        if rad <= env:
-                            comps_at_frame.append(comp)
+                        comps_at_frame.append(comp)
             built.append(tuple(comps_at_frame))
         scene_comps = built
         scene_cache["scene_comps"] = scene_comps

@@ -326,8 +326,8 @@ def test_collective_feature_toggle_only_replaces_huddle_and_clustering_scores() 
         HeuristicParameters(collective_feature_rules_enabled=1.0),
     )
     protected = {
-        # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion
-        "locomotion",
+        # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Moving
+        "moving",
         "stationary",
         "isolation",
         "dispersal",
@@ -379,8 +379,8 @@ def test_contact_rule_uses_absolute_head_or_tail_distance() -> None:
 def test_target_id_accuracy_does_not_credit_the_wrong_mouse() -> None:
     prediction = {
         "identity_scores": {
-            "1": {"stationary": 0.0, "locomotion": 2.0, "isolation": 0.0},
-            "2": {"stationary": 3.0, "locomotion": 0.0, "isolation": 0.0},
+            "1": {"stationary": 0.0, "moving": 2.0, "isolation": 0.0},
+            "2": {"stationary": 3.0, "moving": 0.0, "isolation": 0.0},
         },
         "pair_scores": {},
     }
@@ -391,13 +391,13 @@ def test_target_id_accuracy_does_not_credit_the_wrong_mouse() -> None:
 
     assert metrics["target_id_accuracy"] == 0.0
     assert metrics["per_behavior"]["stationary"]["correct"] == 0
-    assert metrics["confusion"] == {"stationary->locomotion": 1}
+    assert metrics["confusion"] == {"stationary->moving": 1}
 
 
 def test_target_id_accuracy_is_behavior_recognition_not_strict_top1() -> None:
     prediction = {
         "identity_scores": {
-            "1": {"stationary": 1.0, "locomotion": 2.0, "isolation": 0.0},
+            "1": {"stationary": 1.0, "moving": 2.0, "isolation": 0.0},
         },
         "pair_scores": {},
     }
@@ -691,7 +691,7 @@ def test_all_unsuspended_behaviors_have_distinct_auditable_feature_vectors() -> 
     # default-inference handcrafted vector contract.
     features = _group_formation_features(moving_members=2)
     categories = {
-        (1,): ("locomotion", "stationary", "isolation"),
+        (1,): ("moving", "stationary", "isolation"),
         (1, 2): (
             "approach", "together", "chase", "attack",
             "nose_head_contact", "nose_tail_contact",
@@ -706,10 +706,10 @@ def test_all_unsuspended_behaviors_have_distinct_auditable_feature_vectors() -> 
 
     assert len(vectors) == 13
     assert set(vectors) == set(CANONICAL_BEHAVIORS) - {"grooming", "rearing"}
-    assert vectors["locomotion"]["straightness"] is not None
+    assert vectors["moving"]["straightness"] is not None
     for merged_key in ("speed_p25_cm_s", "speed_p90_cm_s", "active_speed_median_cm_s",
                        "stop_fraction", "net_displacement_cm", "straightness"):
-        assert merged_key in vectors["locomotion"]
+        assert merged_key in vectors["moving"]
     assert vectors["together"]["head_contact_s"] == 0.0
     assert vectors["social_clustering"]["pair_distance_end_change_cm"] < 0.0
     assert vectors["dispersal"]["pair_distance_end_change_cm"] < 0.0
@@ -1210,12 +1210,12 @@ def test_locomotion_and_stationary_use_measured_body_translation() -> None:
     slow = HeuristicParameters(
         stationary_max_speed_cm_s=4.0,
         stationary_min_duration_s=0.05,
-        locomotion_min_duration_s=0.05,
+        moving_min_duration_s=0.05,
     )
     prediction = predict_features(features, slow)
 
     assert prediction["identity_scores"]["1"]["stationary"] > 0.0
-    assert prediction["identity_scores"]["1"]["locomotion"] == 0.0
+    assert prediction["identity_scores"]["1"]["moving"] == 0.0
 
     faster = predict_features(
         replace(features, speed_cm_s=np.full((frames, 1), 16.0, dtype=np.float32)),
@@ -1226,7 +1226,7 @@ def test_locomotion_and_stationary_use_measured_body_translation() -> None:
     translated_centers[:, 0, 0] = np.arange(frames) * 2.0
     translated = predict_features(replace(features, centers_cm=translated_centers), slow)
     assert translated["identity_scores"]["1"]["stationary"] == 0.0
-    assert translated["identity_scores"]["1"]["locomotion"] > 0.0
+    assert translated["identity_scores"]["1"]["moving"] > 0.0
 
     # The disabled Step 5-A detectors keep their score slots at exactly zero.
     assert prediction["identity_scores"]["1"]["grooming"] == 0.0
@@ -1244,8 +1244,8 @@ def test_default_static_locomotion_boundary_uses_calibrated_limits() -> None:
     assert parameters.individual_motion_speed_threshold_cm_s == 4.0
     assert parameters.stationary_max_center_radius_cm == 4.0
     assert parameters.stationary_transient_max_duration_s == 1.0
-    assert parameters.locomotion_min_duration_s == 0.5
-    assert parameters.locomotion_stop_gap_s == 0.5
+    assert parameters.moving_min_duration_s == 0.5
+    assert parameters.moving_stop_gap_s == 0.5
     # Retained as the Chasing high-speed floor and the locomotion score normaliser.
     assert parameters.running_min_speed_cm_s == 113.6875
     assert parameters.stationary_min_duration_s == 1.0
@@ -1409,7 +1409,7 @@ def test_fast_motion_is_locomotion_without_a_directionality_gate():
     centers[:, 0, 0] = np.arange(frames) * 10.0
     features = replace(features, centers_cm=centers)
     prediction = predict_features(features, HeuristicParameters())
-    assert prediction["identity_scores"]["5"]["locomotion"] == 2.0
+    assert prediction["identity_scores"]["5"]["moving"] == 2.0
     assert prediction["identity_scores"]["5"]["stationary"] == 0.0
 
     alternation = np.where(np.arange(frames) % 2 == 0, 1.0, -1.0).astype(np.float32)
@@ -1418,7 +1418,7 @@ def test_fast_motion_is_locomotion_without_a_directionality_gate():
     oscillating = replace(features, centers_cm=turning_centers,
                           velocity_cm_s=velocity * alternation[:, None, None])
     turned = predict_features(oscillating, HeuristicParameters())
-    assert turned["identity_scores"]["5"]["locomotion"] == 2.0
+    assert turned["identity_scores"]["5"]["moving"] == 2.0
 
     for deleted in ("running", "walking"):
         assert deleted not in prediction["identity_scores"]["5"]

@@ -115,7 +115,7 @@ def test_missing_annotated_target_cannot_be_replaced_by_visible_mouse():
 def test_unchanged_labels_keep_full_clip_and_locomotion_merge():
     f = features()
     plans, _ = screen_record(record("Running", f, (100,)), f, HeuristicParameters())
-    assert plans[0].behavior == "Locomotion"
+    assert plans[0].behavior == "Moving"
     assert (plans[0].start_frame, plans[0].end_frame) == (0, 40)
     assert plans[0].status == "original_label_preserved"
 

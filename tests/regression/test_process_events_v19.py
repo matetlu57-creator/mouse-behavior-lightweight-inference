@@ -174,7 +174,7 @@ def test_attack_keeps_directed_deceleration_after_a_real_acceleration_trigger(mo
 def test_center_trajectory_pursuit_does_not_require_an_unused_head_triangle():
     f = audit.features(90, 2)
     for slot in range(2):
-        f.centers_cm[:, slot, 0] = np.arange(90) / f.fps * 60.0 + slot * 20.0
+        f.centers_cm[:, slot, 0] = np.arange(90) / f.fps * 60.0 + slot * 10.0
     audit.sync(f)
     audit.resync_kinematics(f)
     f.heading_unit = None
@@ -186,7 +186,7 @@ def test_center_trajectory_pursuit_does_not_require_an_unused_head_triangle():
 def test_turning_leader_can_be_followed_without_instantaneous_parallel_velocity():
     f = audit.features(150, 2)
     time = np.arange(150) / f.fps
-    for slot, delay in [(0, 0.3), (1, 0.0)]:
+    for slot, delay in [(0, 0.15), (1, 0.0)]:
         shifted = time - delay
         f.centers_cm[:, slot, 0] = 60 * np.minimum(shifted, 2.0)
         f.centers_cm[:, slot, 1] = 60 * np.maximum(shifted - 2.0, 0.0)
@@ -194,7 +194,7 @@ def test_turning_leader_can_be_followed_without_instantaneous_parallel_velocity(
     audit.resync_kinematics(f)
     # During the corner, follower moves east while leader already moves north.
     cosine = social._pursuit_direction_cosine(f, 0, 1, social.DEFAULT_SOCIAL_HEURISTIC_CONFIG)
-    corner = (time > 2.05) & (time < 2.25)
+    corner = (time > 2.02) & (time < 2.13)
     assert (cosine[corner] > 0.9).all()
     assert social._chase_mask(f, 0)[corner].all()
 
@@ -214,7 +214,7 @@ def test_parallel_side_by_side_or_opposing_motion_is_not_pursuit(opposing):
 def test_unknown_chase_gap_is_unlabeled_and_an_observed_stop_still_splits():
     f = audit.features(120, 2)
     for slot in range(2):
-        f.centers_cm[:, slot, 0] = 60 * np.arange(120) / f.fps + slot * 20.0
+        f.centers_cm[:, slot, 0] = 60 * np.arange(120) / f.fps + slot * 10.0
     audit.sync(f)
     audit.resync_kinematics(f)
     f.valid[40:46] = False

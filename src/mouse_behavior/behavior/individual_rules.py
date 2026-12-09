@@ -22,22 +22,22 @@ class IndividualHeuristicConfig:
     motion_window_s: float = 0.3
     smooth_window_s: float = 0.1
     static_min_duration_s: float = 1.0
-    locomotion_min_duration_s: float = 0.5
+    moving_min_duration_s: float = 0.5
     static_max_radius_cm: float = 4.0
     static_transient_max_s: float = 1.0
     static_transient_max_displacement_cm: float = 4.0
     static_detection_gap_max_s: float = 1.0
-    locomotion_pause_max_s: float = 1.0
-    # [v16.2 IND-7] Bounds on how much fabricated (unobserved) time the locomotion
+    moving_pause_max_s: float = 1.0
+    # [v16.2 IND-7] Bounds on how much fabricated (unobserved) time the moving
     # pause bridge may introduce. Without them short dropout gaps chain: the real
     # rearing sample had visual track 3384 observed in only 10 of 60 frames yet
-    # labelled locomotion for 33, 29 of them rows where valid == False.
+    # labelled moving for 33, 29 of them rows where valid == False.
     # Per single bridged gap the unobserved span may not exceed the detection-gap
     # limit already used for Static; across one final bout the cumulative bridged
     # unobserved time is capped in seconds AND as a fraction of the bout, so a bout
     # always keeps a majority of genuinely detected frames.
-    locomotion_bridged_unobserved_max_s: float = 1.0
-    locomotion_bridged_unobserved_max_fraction: float = 0.5
+    moving_bridged_unobserved_max_s: float = 1.0
+    moving_bridged_unobserved_max_fraction: float = 0.5
     # Same cumulative bound for the Static path: a per-gap detection limit alone
     # still lets many short dropouts chain into a bout that is mostly fabricated.
     static_bridged_unobserved_max_fraction: float = 0.5
@@ -107,6 +107,21 @@ class IndividualHeuristicConfig:
     grooming_max_center_speed_ratio: float = 1.5
     rearing_veto_max_box_pulsation_body_ratio: float = 0.26
     rearing_veto_min_nose_to_pulsation_ratio: float = 5.5
+    # Non-scene_a static-box guard: reject sweep-only rearing when the box neither
+    # shrinks nor pulsates (flat resting mouse turning its head near the wall).
+    rearing_flat_box_min_rho: float = 0.85
+    rearing_flat_box_max_pulsation_body_ratio: float = 0.15
+    # Minimum raw-evidence density inside a bridged non-back grooming bout.
+    # Prevents sparse static head-probing twitches chained across 0.5 s gaps
+    # from fabricating long Grooming bouts while preserving sustained low-frequency
+    # and curled dorsal/back grooming.
+    grooming_min_raw_evidence_fraction: float = 0.40
+    # Duration-policy-compliant short-clip Static protection: when a qualified
+    # >= static_min_duration_s stationary bout would be wiped completely below
+    # static_min_duration_s by a minor posture fragment (<=35% and <=0.55 s),
+    # suppress that minor fragment so the dominant Static bout survives.
+    static_minor_posture_veto_max_fraction: float = 0.35
+    static_minor_posture_veto_max_s: float = 0.55
 
     def __post_init__(self) -> None:
         for name, value in asdict(self).items():
@@ -115,14 +130,16 @@ class IndividualHeuristicConfig:
         if self.motion_window_s <= 0 or self.grooming_signal_window_s <= 0:
             raise ValueError("signal windows must be positive")
         for fraction_name in (
-            "locomotion_bridged_unobserved_max_fraction",
+            "moving_bridged_unobserved_max_fraction",
             "static_bridged_unobserved_max_fraction",
+            "grooming_min_raw_evidence_fraction",
+            "static_minor_posture_veto_max_fraction",
         ):
             if not 0.0 <= getattr(self, fraction_name) <= 1.0:
                 raise ValueError(f"{fraction_name} must be finite and within [0, 1]")
-        if self.locomotion_bridged_unobserved_max_s > self.static_detection_gap_max_s:
+        if self.moving_bridged_unobserved_max_s > self.static_detection_gap_max_s:
             raise ValueError(
-                "locomotion_bridged_unobserved_max_s must not exceed static_detection_gap_max_s"
+                "moving_bridged_unobserved_max_s must not exceed static_detection_gap_max_s"
             )
         if self.grooming_step_window_s <= 0 or self.box_baseline_percentile <= 0:
             raise ValueError("grooming_step_window_s and box_baseline_percentile must be positive")
@@ -621,7 +638,7 @@ def individual_rule_masks(
             raise ValueError("boxes must be (frames, mice, 4) as x0, y0, x1, y1")
     else:
         boxes = None
-    masks = {name: np.zeros_like(observed) for name in ("stationary", "locomotion", "grooming", "rearing")}
+    masks = {name: np.zeros_like(observed) for name in ("stationary", "moving", "grooming", "rearing")}
     if not len(centers):
         return IndividualRuleResult(masks, {})
     observed = observed & np.isfinite(centers).all(axis=2)
@@ -672,18 +689,18 @@ def individual_rule_masks(
         max_bridged_missing_fraction=config.static_bridged_unobserved_max_fraction,
     )
     stationary = _qualify(stationary, config.static_min_duration_s, fps)
-    locomotion = observed & np.isfinite(speed) & (speed > config.motion_speed_threshold_cm_s)
+    moving = observed & np.isfinite(speed) & (speed > config.motion_speed_threshold_cm_s)
     # Displacement prevents a long, slow drift from disappearing between two
     # speed categories. Rest confined to the spatial bound remains Static.
     local_excursion = np.linalg.norm(_range(smoothed, round(2 * fps)), axis=2)
-    locomotion |= observed & ~stationary & (local_excursion > config.static_max_radius_cm)
+    moving |= observed & ~stationary & (local_excursion > config.static_max_radius_cm)
     # [v16.2 IND-2] A bout that already qualified as Static survived the spatial
     # bound, which is stronger evidence of rest than the lagging trailing mean at
     # that bout's edges. Let it keep its own frames instead of losing them to
-    # smeared locomotion here and then to `stationary &= ~locomotion` below. This
+    # smeared moving here and then to `stationary &= ~moving` below. This
     # is the second half of "an already-qualified stationary bout is never consumed
-    # by locomotion"; the pause bridge guard is the first half.
-    locomotion &= ~stationary
+    # by moving"; the pause bridge guard is the first half.
+    moving &= ~stationary
     # Frames a bounded posture bridge filled in; see _enforce_observation_bound.
     posture_bridged = np.zeros_like(observed)
     if keypoints_cm is not None and config.enable_posture_screen:
@@ -955,7 +972,14 @@ def individual_rule_masks(
         )
         for slot in range(grooming.shape[1]):
             for bout_start, bout_end in _runs(grooming[:, slot]):
-                if not (raw_grooming[bout_start:bout_end, slot] & grooming_seed[bout_start:bout_end, slot]).any():
+                bout_raw = raw_grooming[bout_start:bout_end, slot]
+                has_seed = bool((bout_raw & grooming_seed[bout_start:bout_end, slot]).any())
+                has_back = bool(back[bout_start:bout_end, slot].any())
+                raw_density = float(np.count_nonzero(bout_raw)) / max(1, bout_end - bout_start)
+                if (not has_seed) or (
+                    (not has_back)
+                    and raw_density + 1e-12 < config.grooming_min_raw_evidence_fraction
+                ):
                     grooming[bout_start:bout_end, slot] = False
                     grooming_filled[bout_start:bout_end, slot] = False
 
@@ -1008,7 +1032,26 @@ def individual_rule_masks(
         )
         dorsal_groom_veto = dorsal_groom_curled | back
 
-        rearing_active = rear_stable & (scene_a | scene_b) & ~grooming & ~mounted_veto & ~dorsal_groom_veto
+        # Flat-resting box guard: when scene_a (short projection + box shrink) did
+        # not trigger and box morphology is available, a resting mouse whose box
+        # neither shrinks (rho_box > 0.85) nor pulsates (< 0.15 * body_len) is
+        # lying flat on the floor with minor head turns rather than rearing.
+        flat_static_box = (
+            (~scene_a)
+            & has_box
+            & np.isfinite(rho_box)
+            & (rho_box > config.rearing_flat_box_min_rho)
+            & (box_pulsation < config.rearing_flat_box_max_pulsation_body_ratio * reference_body_cm)
+        )
+
+        rearing_active = (
+            rear_stable
+            & (scene_a | scene_b)
+            & ~flat_static_box
+            & ~grooming
+            & ~mounted_veto
+            & ~dorsal_groom_veto
+        )
         rearing_active &= (short_projection | scene_a | open_sweep_extended | standing_wall | wall_pattern)
         rearing_evidence, rearing_filled = _bridge_gaps(
             rearing_active, round(config.rearing_bridge_max_s * fps))
@@ -1034,33 +1077,10 @@ def individual_rule_masks(
                             "scene_a": scene_a, "scene_b": scene_b,
                             "rear_stable": rear_stable, "rearing_evidence": rearing_evidence})
     posture = masks["grooming"] | masks["rearing"]
-    locomotion &= ~posture
-    # [v16.2 IND-7 / IND-2 / IND-1] Bounded locomotion pause bridging.
-    #
-    # A gap is refused when any of these hold:
-    #   * it is longer than locomotion_pause_max_s;
-    #   * it holds an already-qualified Static bout (IND-2: the pause ceiling and
-    #     static_min_duration_s are both 1.0 s, so such a bout used to be filled in
-    #     here and then erased by `stationary &= ~locomotion` before it could ever
-    #     be reported - measured stationary recall 0.500 -> 0.375, FN 8 -> 10, while
-    #     locomotion FN went 3 -> 0). Sub-threshold pauses and short dropouts carry
-    #     no qualified Static bout and still bridge, which preserves that win;
-    #   * it holds any qualified posture (IND-1: grooming and rearing are both
-    #     _qualify()-ed to >= grooming_min_duration_s / rearing_min_duration_s, i.e.
-    #     >= 9 frames at 30 fps, so a posture interruption can never be a sub-frame
-    #     flicker. The old `gap_frames > posture_gap_limit` guard was therefore
-    #     unreachable, and bridging across posture is undone by the final
-    #     `& ~posture` below regardless, so refusing outright loses nothing);
-    #   * its own unobserved span exceeds static_detection_gap_max_s (IND-7 (a));
-    #   * the cumulative unobserved time of the resulting bout would exceed
-    #     locomotion_bridged_unobserved_max_s, or
-    #     locomotion_bridged_unobserved_max_fraction of that bout (IND-7 (b)). This
-    #     is what stops short dropouts chaining into a mostly fabricated bout.
-    # Every frame this loop fills is recorded in `locomotion_bridged` so each
-    # emitted mask can be checked against it (IND-7 (c)).
-    locomotion_bridged = np.zeros_like(observed)
+    moving &= ~posture
+    moving_bridged = np.zeros_like(observed)
     for slot in range(observed.shape[1]):
-        segments = list(_runs(locomotion[:, slot]))
+        segments = list(_runs(moving[:, slot]))
         if not segments:
             continue
         anchor_start = segments[0][0]
@@ -1071,7 +1091,7 @@ def individual_rule_masks(
             gap_unobserved = int(np.count_nonzero(~observed[gap, slot]))
             refused = (
                 gap_frames <= 0
-                or gap_frames / fps > config.locomotion_pause_max_s + 1e-9
+                or gap_frames / fps > config.moving_pause_max_s + 1e-9
                 or stationary[gap, slot].any()
                 or posture[gap, slot].any()
                 or gap_unobserved / fps > config.static_detection_gap_max_s + 1e-9
@@ -1080,18 +1100,51 @@ def individual_rule_masks(
                 cumulative = bridged_unobserved + gap_unobserved
                 bout_length = right_end - anchor_start
                 refused = (
-                    cumulative / fps > config.locomotion_bridged_unobserved_max_s + 1e-9
+                    cumulative / fps > config.moving_bridged_unobserved_max_s + 1e-9
                     or cumulative
-                    > config.locomotion_bridged_unobserved_max_fraction * bout_length
+                    > config.moving_bridged_unobserved_max_fraction * bout_length
                 )
             if refused:
                 anchor_start = right_start
                 bridged_unobserved = 0
                 continue
-            locomotion[gap, slot] = True
-            locomotion_bridged[gap, slot] = True
+            moving[gap, slot] = True
+            moving_bridged[gap, slot] = True
             bridged_unobserved += gap_unobserved
-    stationary &= ~locomotion
+    stationary &= ~moving
+    if (
+        config.static_minor_posture_veto_max_fraction > 0.0
+        and config.static_minor_posture_veto_max_s > 0.0
+        and posture.any()
+    ):
+        for slot in range(observed.shape[1]):
+            cleared_any = False
+            for bout_start, bout_end in _runs(stationary[:, slot]):
+                bout_posture = posture[bout_start:bout_end, slot]
+                posture_frames = int(np.count_nonzero(bout_posture))
+                if posture_frames == 0:
+                    continue
+                rem = stationary[bout_start:bout_end, slot] & ~bout_posture
+                if _qualify(rem[:, None], config.static_min_duration_s, fps).any():
+                    continue
+                bout_len = bout_end - bout_start
+                if (
+                    posture_frames / max(1, bout_len)
+                    <= config.static_minor_posture_veto_max_fraction + 1e-12
+                    and posture_frames / fps <= config.static_minor_posture_veto_max_s + 1e-12
+                ):
+                    masks["grooming"][bout_start:bout_end, slot] = False
+                    masks["rearing"][bout_start:bout_end, slot] = False
+                    posture_bridged[bout_start:bout_end, slot] = False
+                    cleared_any = True
+            if cleared_any:
+                masks["grooming"][:, slot] = _qualify(
+                    masks["grooming"][:, slot : slot + 1], config.grooming_min_duration_s, fps
+                )[:, 0]
+                masks["rearing"][:, slot] = _qualify(
+                    masks["rearing"][:, slot : slot + 1], config.rearing_min_duration_s, fps
+                )[:, 0]
+                posture[:, slot] = masks["grooming"][:, slot] | masks["rearing"][:, slot]
     stationary_bridged = np.zeros_like(observed)
     for slot, gap_start, gap_end in stationary_gaps:
         stationary_bridged[gap_start:gap_end, slot] = True
@@ -1103,8 +1156,8 @@ def individual_rule_masks(
         _qualify(stationary & ~posture, config.static_min_duration_s, fps),
         observed, stationary_bridged, "stationary",
     )
-    masks["locomotion"] = _enforce_observation_bound(
-        _qualify(locomotion & ~posture, config.locomotion_min_duration_s, fps),
-        observed, locomotion_bridged, "locomotion",
+    masks["moving"] = _enforce_observation_bound(
+        _qualify(moving & ~posture, config.moving_min_duration_s, fps),
+        observed, moving_bridged, "moving",
     )
     return IndividualRuleResult(masks, diagnostics)

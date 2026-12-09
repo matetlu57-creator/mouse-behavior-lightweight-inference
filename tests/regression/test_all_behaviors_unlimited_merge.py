@@ -119,7 +119,7 @@ def test_run_all_behaviors_pipeline_enables_all_behaviors_and_fine_cropping(tmp_
     events = json.loads((out / "events.json").read_text(encoding="utf-8"))
     behaviors_seen = {ev["canonical_behavior"] for ev in events}
     assert "stationary" in behaviors_seen
-    assert "locomotion" in behaviors_seen
+    assert "moving" in behaviors_seen
 
     audit = receipt["inference_audit"]
     assert audit["enable_fine_cropping"] is True

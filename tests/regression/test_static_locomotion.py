@@ -203,8 +203,8 @@ def test_evaluate_single_clip_blind_inference() -> None:
         pytest.skip(f"Clip not found: {loco_clip_dir}")
 
     rec_loco = evaluate_single_clip(loco_clip_dir, expected_behavior=None, visualize=False)
-    assert rec_loco["predicted_behavior"] == "Locomotion"
-    assert rec_loco["ground_truth_behavior"] == "Locomotion"
+    assert rec_loco["predicted_behavior"] == "Moving"
+    assert rec_loco["ground_truth_behavior"] == "Moving"
     assert rec_loco["is_correct"] is True
     assert rec_loco["temporal_iou"] >= 0.90
 
@@ -221,17 +221,18 @@ def test_comparison_server_case_insensitive_and_preloaded_html(static_loco_serve
         assert "3837d36fc953a94770b41ae9" in html
 
     # 2. Case-insensitive lowercase original video routes
+    suffix = "?raw=1" if DEFAULT_DATASET_DIR.is_dir() else "?annotated=1"
     static_clip = next(c for c in eval_data["per_clip_results"] if c["ground_truth_behavior"] == "Static")
     static_id = static_clip["clip_id"]
-    lower_static_url = f"{base_url}/api/video/original/static/{static_id}?raw=1"
+    lower_static_url = f"{base_url}/api/video/original/static/{static_id}{suffix}"
     req = urllib.request.Request(lower_static_url, headers={"Range": "bytes=0-511"})
     with urllib.request.urlopen(req) as resp:
         assert resp.status == 206
         assert len(resp.read()) == 512
 
-    loco_clip = next(c for c in eval_data["per_clip_results"] if c["ground_truth_behavior"] == "Locomotion")
+    loco_clip = next(c for c in eval_data["per_clip_results"] if c["ground_truth_behavior"] in {"Moving", "Locomotion"})
     loco_id = loco_clip["clip_id"]
-    lower_loco_url = f"{base_url}/api/video/original/locomotion/{loco_id}?raw=1"
+    lower_loco_url = f"{base_url}/api/video/original/moving/{loco_id}{suffix}"
     req = urllib.request.Request(lower_loco_url, headers={"Range": "bytes=0-511"})
     with urllib.request.urlopen(req) as resp:
         assert resp.status == 206

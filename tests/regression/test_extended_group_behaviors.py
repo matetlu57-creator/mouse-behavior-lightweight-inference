@@ -307,7 +307,7 @@ def test_fast_dense_group_is_huddle_and_locomotion_in_parallel_layers():
 
     assert any(event["behavior"] == "huddle" for event in events)
     assert any(event["behavior"] == "group_locomotion" for event in events)
-    assert any(event["behavior"] == "locomotion" for event in events)
+    assert any(event["behavior"] == "moving" for event in events)
 
 
 def test_stationary_dense_triple_is_huddling():

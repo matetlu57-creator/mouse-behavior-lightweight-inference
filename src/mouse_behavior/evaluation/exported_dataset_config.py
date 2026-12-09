@@ -40,7 +40,9 @@ def config_seed_parameters(config: Mapping[str, Any]) -> HeuristicParameters:
         # ),
         # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
         # walking_max_speed_cm_s=float(individual.get("walking_max_speed_cm_s", 85.0)),
-        locomotion_stop_gap_s=float(individual.get("locomotion_stop_gap_seconds", 1.0)),
+        moving_stop_gap_s=float(
+            individual.get("moving_stop_gap_seconds", individual.get("locomotion_stop_gap_seconds", 1.0))
+        ),
         running_min_speed_cm_s=float(individual.get("running_min_speed_cm_s", 113.6875)),
         together_max_distance_cm=float(social.get("together_max_distance_cm", 7.0)),
         together_min_distance_cm=float(social.get("together_min_distance_cm", 4.0125)),
@@ -73,7 +75,10 @@ def config_seed_parameters(config: Mapping[str, Any]) -> HeuristicParameters:
         ),
         # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
         # running_min_duration_s=max(float(individual.get("running_min_duration_seconds", 0.5)), 0.5),
-        locomotion_min_duration_s=max(float(individual.get("locomotion_min_duration_seconds", 0.5)), 0.5),
+        moving_min_duration_s=max(
+            float(individual.get("moving_min_duration_seconds", individual.get("locomotion_min_duration_seconds", 0.5))),
+            0.5,
+        ),
         attack_min_speed_cm_s=float(
             dict(social.get("attack_fallback", {})).get("min_raw_actor_speed_cm_s", 10.7)
         ),

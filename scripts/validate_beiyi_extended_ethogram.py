@@ -53,8 +53,8 @@ LABELS = {
     # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion
     # The Beiyi sheet still ships two separate individual-motion directories; both
     # now resolve to the single merged canonical label.
-    ("个体行为", "1.奔跑"): "locomotion",
-    ("个体行为", "2.行走"): "locomotion",
+    ("个体行为", "1.奔跑"): "moving",
+    ("个体行为", "2.行走"): "moving",
     ("个体行为", "3.静止"): "stationary",
 }
 
@@ -66,7 +66,7 @@ UNSPECIFIED_MIN_DURATION_SECONDS = 1.0
 # the explicit project override for the current Beiyi examples: three seconds.
 DURATION_RULES_SECONDS: dict[str, float | None] = {
     # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion: merged floor equals locomotion_min_duration_seconds.
-    "locomotion": 0.5,
+    "moving": 0.5,
     "stationary": 1.0,
     "together": 1.0,
     "approach": UNSPECIFIED_MIN_DURATION_SECONDS,

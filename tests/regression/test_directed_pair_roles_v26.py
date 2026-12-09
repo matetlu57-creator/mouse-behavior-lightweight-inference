@@ -38,7 +38,7 @@ def _approach(target_motion=(0., 0.)):
 def _chase(turn=False):
     f = audit.features(150, 2, reference_body_cm=7.918)
     time = np.arange(150) / f.fps
-    for slot, delay in ((0, .3), (1, 0.)):
+    for slot, delay in ((0, .15), (1, 0.)):
         shifted = time - delay
         f.centers_cm[:, slot, 0] = 60 * (np.minimum(shifted, 2.) if turn else shifted)
         f.centers_cm[:, slot, 1] = 60 * np.maximum(shifted - 2., 0.) if turn else 0.
@@ -91,7 +91,7 @@ def test_fully_backward_pose_cannot_establish_directed_chase():
 
 def test_parallel_side_by_side_is_not_chase_even_when_both_heads_point_forward():
     f = _chase()
-    f.centers_cm[:, 0, 0] += 18.  # Cancel .3s follower lag at the new60cm/s fixture speed.
+    f.centers_cm[:, 0, 0] += 9.  # Cancel .15s follower lag at 60cm/s fixture speed.
     f.centers_cm[:, 1, 1] = 5.
     audit.sync(f)
     audit.resync_kinematics(f)
@@ -124,10 +124,10 @@ def test_short_actor_look_back_never_swaps_roles_and_missing_frames_stay_unknown
 
 
 def test_sustained_chase_overlap_is_not_swallowed_by_approach_priority():
-    f = audit.features(90, 2, reference_body_cm=7.918)
-    time = np.arange(90) / f.fps
+    f = audit.features(120, 2, reference_body_cm=7.918)
+    time = np.arange(120) / f.fps
     f.centers_cm[:, 0, 0] = 60 * time
-    f.centers_cm[:, 1, 0] = 18. + 57 * time
+    f.centers_cm[:, 1, 0] = 16. + 57 * time
     audit.sync(f)
     audit.resync_kinematics(f)
     _pose(f)

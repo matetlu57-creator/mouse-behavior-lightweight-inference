@@ -1,6 +1,6 @@
 {
   "stationary_max_speed_cm_s": 13.375,
-  "locomotion_stop_gap_s": 0.5,
+  "moving_stop_gap_s": 0.5,
   "running_min_speed_cm_s": 113.6875,
   "together_max_distance_cm": 8.025,
   "together_min_distance_cm": 4.0125,
@@ -53,7 +53,7 @@
   "clustering_initial_max_distance_cm": 32.1,
   "clustering_min_nearest_neighbor_drop_cm": 2.675,
   "stationary_min_duration_s": 1.0,
-  "locomotion_min_duration_s": 0.5,
+  "moving_min_duration_s": 0.5,
   "pair_min_duration_s": 0.1,
   "together_min_duration_s": 1.0,
   "group_min_duration_s": 0.3,

@@ -350,7 +350,7 @@ def test_all_behaviors_enables_posture_and_separates_exact_coverage_from_top1(
         enabled = kwargs["config"].enable_posture_screen
         enabled_calls.append(enabled)
         masks = {name: np.zeros_like(mask) for name, mask in result.masks.items()}
-        masks["locomotion"][:, 1] = True  # Background ID wins blind Top-1.
+        masks["moving"][:, 1] = True  # Background ID wins blind Top-1.
         if enabled:
             assert kwargs["boxes_cm"] is not None
             masks[canonical][:36, 0] = True
@@ -543,16 +543,17 @@ def test_invalid_target_cardinality_fails_at_existing_boundary(tmp_path, behavio
         )
 
 
-def test_moving_alias_normalizes_to_locomotion_preserving_15_canonical_classes(tmp_path: Path) -> None:
+def test_locomotion_alias_normalizes_to_moving_preserving_15_canonical_classes(tmp_path: Path) -> None:
     assert len(LABEL_TO_CANONICAL) == 15
     assert len(CANONICAL_BEHAVIORS) == 15
-    assert "Moving" not in LABEL_TO_CANONICAL
-    assert "moving" not in CANONICAL_BEHAVIORS
-    assert LABEL_TO_CANONICAL["Locomotion"] == "locomotion"
-    assert DISPLAY_BEHAVIOR_ALIASES == {"Moving": "Locomotion"}
-    assert normalize_display_behavior("Moving") == "Locomotion"
-    assert normalize_display_behavior("moving") == "Locomotion"
-    assert normalize_display_behavior("MOVING") == "Locomotion"
+    assert "Locomotion" not in LABEL_TO_CANONICAL
+    assert "locomotion" not in CANONICAL_BEHAVIORS
+    assert LABEL_TO_CANONICAL["Moving"] == "moving"
+    assert DISPLAY_BEHAVIOR_ALIASES == {"Locomotion": "Moving"}
+    assert normalize_display_behavior("Locomotion") == "Moving"
+    assert normalize_display_behavior("locomotion") == "Moving"
+    assert normalize_display_behavior("LOCOMOTION") == "Moving"
+    assert normalize_display_behavior("Moving") == "Moving"
 
     ds_c = tmp_path / "dataset_c"
     fps = 30.0
@@ -563,7 +564,7 @@ def test_moving_alias_normalizes_to_locomotion_preserving_15_canonical_classes(t
         }
         for f in range(60)
     ]
-    moving_dir = _write_clip(ds_c, "Moving", "clip_moving_01", mouse_ids=[12], tracks=moving_frames, fps=fps)
+    moving_dir = _write_clip(ds_c, "Locomotion", "clip_moving_01", mouse_ids=[12], tracks=moving_frames, fps=fps)
 
     # Second clip with calibrated metadata.distance_scale
     static_frames = [
@@ -579,40 +580,40 @@ def test_moving_alias_normalizes_to_locomotion_preserving_15_canonical_classes(t
     entries = index_dataset(ds_c, "C")
     by_id = {entry.clip_id: entry for entry in entries}
     moving_entry = by_id["clip_moving_01"]
-    assert moving_entry.behavior == "Locomotion"
-    assert moving_entry.canonical_behavior == "locomotion"
-    assert moving_entry.annotation_behavior == "Moving"
+    assert moving_entry.behavior == "Moving"
+    assert moving_entry.canonical_behavior == "moving"
+    assert moving_entry.annotation_behavior == "Locomotion"
     assert moving_entry.metadata_cm_per_pixel is None
 
     scaled_entry = by_id["clip_static_scaled"]
     assert scaled_entry.metadata_cm_per_pixel == pytest.approx(0.09900655529473237)
     assert scaled_entry.metadata_scale_source == "metadata_distance_scale"
 
-    # Benchmark evaluators normalize Moving (case-insensitive) to Locomotion
-    bench_direct = evaluate_static_loco_clip(moving_dir, expected_behavior="moving", render_videos=False)
+    # Benchmark evaluators normalize Locomotion (case-insensitive) to Moving
+    bench_direct = evaluate_static_loco_clip(moving_dir, expected_behavior="locomotion", render_videos=False)
     assert bench_direct["status"] == "ok"
-    assert bench_direct["ground_truth_behavior"] == "Locomotion"
-    assert bench_direct["predicted_behavior"] == "Locomotion"
+    assert bench_direct["ground_truth_behavior"] == "Moving"
+    assert bench_direct["predicted_behavior"] == "Moving"
     assert bench_direct["is_correct"] is True
     assert bench_direct["temporal_iou"] > 0.5
 
     bench_six = evaluate_six_behavior_clip(moving_dir, render_videos=False)
     assert bench_six["status"] == "ok"
-    assert bench_six["ground_truth_behavior"] == "Locomotion"
-    assert bench_six["predicted_behavior"] == "Locomotion"
+    assert bench_six["ground_truth_behavior"] == "Moving"
+    assert bench_six["predicted_behavior"] == "Moving"
     assert bench_six["is_correct"] is True
 
     # Full single-dataset evaluation under all_behaviors=True
     report = evaluate_single_dataset(ds_c, "C", workers=1, all_behaviors=True)
     assert report["inputs"]["all_behaviors"] is True
-    assert report["raw_behavior_counts"] == {"Moving": 1, "Static": 1}
-    assert report["normalized_behavior_counts"] == {"Locomotion": 1, "Static": 1}
+    assert report["raw_behavior_counts"] == {"Locomotion": 1, "Static": 1}
+    assert report["normalized_behavior_counts"] == {"Moving": 1, "Static": 1}
 
     clips_by_id = {c["clip_id"]: c for c in report["clips"]}
     c_mov = clips_by_id["clip_moving_01"]
-    assert c_mov["behavior"] == "Locomotion"
-    assert c_mov["canonical_behavior"] == "locomotion"
-    assert c_mov["annotation_behavior"] == "Moving"
+    assert c_mov["behavior"] == "Moving"
+    assert c_mov["canonical_behavior"] == "moving"
+    assert c_mov["annotation_behavior"] == "Locomotion"
     assert c_mov["primary_correct"] is True
     assert c_mov["pf_target_correct"] is True
     assert c_mov["pf_joint_correct"] is True
@@ -623,7 +624,7 @@ def test_moving_alias_normalizes_to_locomotion_preserving_15_canonical_classes(t
     assert c_sta["cm_per_pixel"] == pytest.approx(0.09900655529473237)
     assert c_sta["scale_source"] == "metadata_distance_scale"
 
-    loco_row = report["cohorts"]["dataset_c"]["per_behavior"]["Locomotion"]
+    loco_row = report["cohorts"]["dataset_c"]["per_behavior"]["Moving"]
     assert loco_row["support"] == 1
     assert loco_row["primary_correct"] == 1
     assert loco_row["pf_target_correct"] == 1
@@ -710,7 +711,7 @@ def test_evaluate_cleaned_dataset_and_merge_dedup_priority_and_metrics(tmp_path:
     assert recon["merged_raw_union_plus_c_count"] == 6  # 4 + 2 = 6
     assert recon["merged_union_abc_source_breakdown"] == {"A": 1, "B": 2, "C": 2}
 
-    c_loco = summary["baselines"]["quote2"]["cohorts"]["dataset_c"]["per_behavior"]["Locomotion"]
+    c_loco = summary["baselines"]["quote2"]["cohorts"]["dataset_c"]["per_behavior"]["Moving"]
     assert c_loco["support"] == 1
     assert c_loco["primary_correct"] == 1
     assert c_loco["pf_target_correct"] == 1

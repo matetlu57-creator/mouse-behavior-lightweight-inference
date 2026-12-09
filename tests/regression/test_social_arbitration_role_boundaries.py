@@ -12,7 +12,11 @@ from mouse_behavior.evaluation.exported_dataset_features import load_exported_fe
 from mouse_behavior.evaluation.pair_roles import assign_event_roles
 from mouse_behavior.evaluation.screening_signals import runs
 from mouse_behavior.evaluation.social_event_geometry import snout_surface_distances
-from mouse_behavior.evaluation.social_heuristic_config import DEFAULT_SOCIAL_HEURISTIC_CONFIG
+from mouse_behavior.evaluation.social_heuristic_config import (
+    DEFAULT_SOCIAL_HEURISTIC_CONFIG,
+    SocialHeuristicConfig,
+    UNIFIED_SOCIAL_HEURISTIC_CONFIG,
+)
 
 
 FPS = 30.
@@ -44,22 +48,36 @@ def _features(rows, tmp_path):
 
 
 def test_restored_chase_cannot_leave_approach_using_its_excluded_endpoint(tmp_path):
-    time = np.arange(66) / FPS
-    rows = _rows(40 * time, 40 + 30 * np.maximum(time - .4, 0))
+    # Brief close contact at frames 0..2, target springs out to 40 cm by t=0.4s, then actor approaches
+    # from 36 cm down to 24 cm before target flees again (prior close contact is <2s before chase onset).
+    n = 84
+    time = np.arange(n) / FPS
+    actor_x = np.zeros(n)
+    target_x = np.zeros(n)
+    for i, t in enumerate(time):
+        if i < 18:
+            actor_x[i] = 0.0
+            target_x[i] = 8.0 + (32.0 * i / 17.0)
+        else:
+            dt = (i - 18) / FPS
+            actor_x[i] = 40.0 * dt
+            target_x[i] = 40.0 + 30.0 * max(dt - 0.4, 0.0)
+    rows = _rows(actor_x, target_x)
     features = _features(rows, tmp_path)
     params = config_seed_parameters({})
     approach = rules._open_approach_mask(features, 0, params)
     chase = rules._chase_mask(features, 0)
     assert (approach & chase).any(), "the original valid prefix must overlap pursuit"
-    assert runs(chase) == [(13, 66)]
+    chase_runs = runs(chase)
+    assert len(chase_runs) == 1 and chase_runs[0][0] == 31
     config = DEFAULT_SOCIAL_HEURISTIC_CONFIG
-    assert features.pair_distance_cm[12, 0] > config.dist_approach_end_max_cm
-    assert snout_surface_distances(features, 0)[0][12] > (
+    assert features.pair_distance_cm[30, 0] > config.dist_approach_end_max_cm
+    assert snout_surface_distances(features, 0)[0][30] > (
         config.approach_surface_endpoint_cm + config.approach_surface_endpoint_tolerance_cm)
     events, _ = infer_window_events(rows, FPS, SCALE, params)
     assert not [event for event in events if event["behavior"] == "Approach"]
     assert [(event["start_frame"], event["end_frame"]) for event in events
-            if event["behavior"] == "Chasing"] == [(13, 66)]
+            if event["behavior"] == "Chasing"] == [chase_runs[0]]
 
 
 @pytest.mark.parametrize("departure_s, initial_cm", [(1.2, 58.), (1.1, 54.)])
@@ -80,19 +98,19 @@ def test_restored_chase_preserves_independently_valid_approach_prefix(
 
 
 def test_qualified_pursuit_reversal_emits_both_directions(tmp_path):
-    time = np.arange(75) / FPS
-    rows = _rows(45 * time, 16.25 + 30 * time, target_y=.1)
+    time = np.arange(80) / FPS
+    rows = _rows(40 * time, 11.25 + 30 * time, target_y=.1)
     features = _features(rows, tmp_path)
     evidence = {}
     assert rules._chase_mask(features, 0, direction_evidence=evidence).all()
     assert [runs(direction) for direction in evidence["candidates"]] == [
-        [(0, 33)], [(33, 75)]]
+        [(0, 34)], [(34, 80)]]
     events, _ = infer_window_events(rows, FPS, SCALE, config_seed_parameters({}))
     pursuits = [event for event in events if event["behavior"] == "Chasing"]
     assert [(event["start_frame"], event["end_frame"], event["actor_id"], event["target_id"])
-            for event in pursuits] == [(0, 33, 100, 101), (33, 75, 101, 100)]
+            for event in pursuits] == [(0, 34, 100, 101), (34, 80, 101, 100)]
     assert [event["role_support_frame_intervals"] for event in pursuits] == [
-        [(0, 33)], [(33, 75)]]
+        [(0, 34)], [(34, 80)]]
     assert all(not event["role_unknown_frame_intervals"] for event in pursuits)
 
 
@@ -132,3 +150,34 @@ def test_retained_approach_rechecks_its_own_observed_fraction(tmp_path):
     retained = original & (np.arange(60) < 19)
     assert features.valid[retained].all(axis=1).mean() < .8
     assert not rules._open_approach_mask(features, 0, params, config, retained_mask=retained).any()
+
+
+def test_unified_together_beats_loose_non_touching_contact_but_yields_to_tight_contact(tmp_path):
+    """Under UNIFIED_SOCIAL_HEURISTIC_CONFIG, calm Together must not be erased by loose
+    non-touching contact proximity (> 2.23 cm head), while genuine sustained tight contact
+    (<= 2.23 cm for >= 0.5 s covering >= 50% of Together) retains priority."""
+    n = 60  # 2.0 s at 30 fps
+    params = config_seed_parameters({})
+
+    # Case 1: Calm parallel side-by-side pair at y=3.8 cm (center=3.8 cm < 5.4 cm, stationary).
+    # Nose-to-head triangle distance is ~3.0 cm (<= 4.38 cm loose cap, > 2.23 cm tight cap).
+    loose_features = _features(_rows(np.zeros(n), np.zeros(n), target_y=3.8), tmp_path)
+    loose_masks = rules.pair_rule_masks(loose_features, params, UNIFIED_SOCIAL_HEURISTIC_CONFIG)
+    assert loose_masks["together"][:, 0].sum() >= 45, "Calm Together should beat loose non-touching contact"
+    assert not loose_masks["head_contact"][:, 0].any()
+
+    # Case 2: Genuine tight nose-to-head contact (y=1.5 cm -> nose-to-ear gap ~0.7 cm <= 2.23 cm for 2.0 s).
+    tight_dir = tmp_path / "tight"
+    tight_dir.mkdir()
+    tight_features = _features(_rows(np.zeros(n), np.zeros(n), target_y=1.5), tight_dir)
+    tight_masks = rules.pair_rule_masks(tight_features, params, UNIFIED_SOCIAL_HEURISTIC_CONFIG)
+    assert tight_masks["head_contact"][:, 0].sum() >= 45, "Sustained tight contact must keep priority over Together"
+    assert not tight_masks["together"][:, 0].any()
+
+    # Config validation rejects invalid tight-contact arbitration bounds
+    with pytest.raises(ValueError):
+        SocialHeuristicConfig(together_contact_tight_min_fraction=1.5)
+    with pytest.raises(ValueError):
+        SocialHeuristicConfig(together_contact_tight_head_cm=0.0)
+    with pytest.raises(ValueError):
+        SocialHeuristicConfig(together_contact_tight_arbitration="yes")  # type: ignore[arg-type]

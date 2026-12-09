@@ -28,7 +28,7 @@ from mouse_behavior.evaluation.group_event_rules import group_rule_candidates, i
 from mouse_behavior.evaluation.social_heuristic_config import DEFAULT_SOCIAL_HEURISTIC_CONFIG  # noqa: E402
 from mouse_behavior.evaluation.group_heuristic_config import DEFAULT_GROUP_HEURISTIC_CONFIG  # noqa: E402
 
-INDIVIDUAL = {"stationary", "locomotion", "grooming", "rearing"}
+INDIVIDUAL = {"stationary", "moving", "grooming", "rearing"}
 SOCIAL = set(CANONICAL_TO_SOCIAL_MASK)
 REJECTED = "f33eff112c9c720c1b974f84"
 
@@ -229,7 +229,7 @@ def summarize(records):
 
 def minimum_duration(behavior, params, config):
     social, group = DEFAULT_SOCIAL_HEURISTIC_CONFIG, DEFAULT_GROUP_HEURISTIC_CONFIG
-    return {"stationary": config.static_min_duration_s, "locomotion": config.locomotion_min_duration_s,
+    return {"stationary": config.static_min_duration_s, "moving": config.moving_min_duration_s,
             "grooming": config.grooming_min_duration_s, "rearing": config.rearing_min_duration_s,
             "attack": social.attack_min_duration_s, "approach": social.approach_min_duration_s,
             "chase": social.chasing_min_duration_s, "together": social.together_min_duration_s,

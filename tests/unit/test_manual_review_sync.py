@@ -879,12 +879,12 @@ def test_bottom_pagination_returns_to_top_after_page_change(review):
 
 def test_behavior_scoped_page_locks_queue_and_summarizes_only_that_behavior(review):
     store, _, _ = review
-    catalog = [dict(card, behavior='Locomotion' if index == 0 else 'Static')
+    catalog = [dict(card, behavior='Moving' if index == 0 else 'Static')
                for index, card in enumerate(store.cards.values())]
     render_review_page(store.package, [], catalog=catalog, candidate_sha256='test-candidate')
     page = (store.package/'index.html').read_text(encoding='utf-8')
     assert "new URLSearchParams(location.search).get('behavior')" in page
-    assert "behaviorAliases={'移动':'Locomotion','运动':'Locomotion','站立攀爬':'Rearing','静止':'Static','一起':'Together','接触行为复核':'ContactReview'}" in page
+    assert "behaviorAliases={'移动':'Moving','运动':'Moving','Locomotion':'Moving','站立攀爬':'Rearing','静止':'Static','一起':'Together','接触行为复核':'ContactReview'}" in page
     assert '此页面不会切换到其他行为类别' in page
     assert 'for(const card of scopedCards)' in page and 'scopedIds.has(id)' in page
 

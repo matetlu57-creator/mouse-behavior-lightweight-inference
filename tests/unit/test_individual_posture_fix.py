@@ -256,3 +256,137 @@ def test_unobserved_frames_never_claimed_without_bounded_bridge() -> None:
     )
     for mask in res.masks.values():
         assert not mask[30:70, 0].any(), "Long unobserved gap must not be fabricated by posture rules"
+
+
+def test_flat_resting_mouse_near_wall_head_turn_stays_static() -> None:
+    """A mouse resting near the wall with mild head/neck sweep (~1.7 cm) but flat un-shrunk
+    detection box (rho_box > 0.85, box_pulsation < 0.15 * ref) must stay Static, not Rearing."""
+    fps = 30.0
+    frames = 120
+    ref = 7.918
+    t = np.arange(frames, dtype=float)
+    sweep = 0.5 * (1.0 - np.cos(2.0 * np.pi * (t / 60.0)))  # gentle slow head nod/turn
+
+    tail = np.column_stack((np.full(frames, 1.0), np.full(frames, 10.0)))
+    neck = np.column_stack((5.0 - 1.3 * sweep, np.full(frames, 10.0)))
+    nose = np.column_stack((7.2 - 1.7 * sweep, np.full(frames, 10.0)))
+    centers, valid, kp, _ = _make_mouse_trajectory(
+        frames, fps=fps, ref=ref, tail_xy=tail, neck_xy=neck, nose_xy=nose,
+    )
+    # Flat resting bounding box: width varies by only 0.4 cm (< 0.15 * 7.918 = 1.19 cm) and rho_box >= 0.94
+    boxes = np.column_stack((
+        np.full(frames, 0.5),
+        np.full(frames, 8.8),
+        np.full(frames, 7.6) - 0.4 * sweep,
+        np.full(frames, 11.2),
+    ))[:, None, :]
+
+    c2 = np.broadcast_to([40.0, 40.0], (frames, 1, 2)).copy()
+    v2 = np.ones((frames, 1), dtype=bool)
+    k2 = np.broadcast_to(kp[:, 0:1], (frames, 1, 7, 2)).copy() + 30.0
+    b2 = np.broadcast_to([35.0, 35.0, 45.0, 45.0], (frames, 1, 4)).copy()
+
+    cfg = replace(DEFAULT_INDIVIDUAL_CONFIG, enable_posture_screen=True)
+    res = individual_rule_masks(
+        np.concatenate((centers, c2), axis=1),
+        np.concatenate((valid, v2), axis=1),
+        fps,
+        keypoints_cm=np.concatenate((kp, k2), axis=1),
+        boxes_cm=np.concatenate((boxes, b2), axis=1),
+        reference_body_cm=ref,
+        config=cfg,
+    )
+    assert not res.masks["rearing"][:, 0].any(), "Flat resting wall head-turn must not false-trigger Rearing"
+    assert res.masks["stationary"][:, 0].mean() >= 0.85
+
+
+def test_sparse_bridged_head_probing_does_not_fabricate_grooming() -> None:
+    """Occasional static head-probing twitches separated by ~0.4 s gaps must not chain
+    via 0.5 s gap bridging into a long Grooming bout when raw density is below 40%."""
+    fps = 30.0
+    frames = 120
+    ref = 7.918
+    t = np.arange(frames, dtype=float)
+    wash = np.zeros(frames, dtype=float)
+    # Sparse 6-frame head-probing bursts every 16 frames (<= 0.5 s bridge gaps),
+    # yielding a bridged 36-frame bout with only ~19.4% raw_grooming density (< 0.40).
+    for s_idx, e_idx in ((15, 21), (31, 37), (47, 53), (63, 69), (79, 85)):
+        sl = slice(s_idx, e_idx)
+        wash[sl] = 1.05 * np.sin(2.0 * np.pi * 5.0 * (t[sl] / fps))
+    tail = np.column_stack((np.full(frames, 10.0), np.full(frames, 10.0)))
+    neck = np.column_stack((np.full(frames, 13.5), np.full(frames, 10.0)))
+    nose = np.column_stack((np.full(frames, 15.0) + wash, np.full(frames, 10.0)))
+    centers, valid, kp, boxes = _make_mouse_trajectory(
+        frames, fps=fps, ref=ref, tail_xy=tail, neck_xy=neck, nose_xy=nose,
+    )
+    # Confirm without the density guard the sparse bridged bursts WOULD fabricate Grooming
+    cfg_no_dens = replace(
+        DEFAULT_INDIVIDUAL_CONFIG,
+        enable_posture_screen=True,
+        grooming_min_raw_evidence_fraction=0.0,
+        static_minor_posture_veto_max_fraction=0.0,
+    )
+    res_no_dens = individual_rule_masks(
+        centers, valid, fps, keypoints_cm=kp, boxes_cm=boxes, reference_body_cm=ref, config=cfg_no_dens,
+    )
+    assert res_no_dens.masks["grooming"][:, 0].any(), "Control fixture must trigger bridged grooming without density guard"
+    cfg = replace(DEFAULT_INDIVIDUAL_CONFIG, enable_posture_screen=True)
+    res = individual_rule_masks(
+        centers, valid, fps, keypoints_cm=kp, boxes_cm=boxes, reference_body_cm=ref, config=cfg,
+    )
+    assert not res.masks["grooming"][:, 0].any(), "Sparse bridged twitches (<40% density) must not trigger Grooming"
+    assert res.masks["stationary"][:, 0].mean() >= 0.85
+
+
+def test_short_static_bout_survives_minor_posture_blip_while_long_clip_keeps_both() -> None:
+    """A brief <=35% / <=0.55 s posture blip inside a short >=1.0 s Static bout must not
+    wipe stationary below 1.0 s, whereas a longer clip with >=1.0 s surviving Static keeps both."""
+    fps = 30.0
+    ref = 7.918
+    cfg = replace(DEFAULT_INDIVIDUAL_CONFIG, enable_posture_screen=True)
+
+    # Short 1.50 s (45-frame) stationary clip with a brief ~0.40 s (12-frame) grooming burst in the middle
+    # leaving ~0.50 s before and ~0.60 s after (both < 1.0 s).
+    n_short = 45
+    t_s = np.arange(n_short, dtype=float)
+    wash_s = np.zeros(n_short, dtype=float)
+    wash_s[15:28] = 0.75 * np.sin(2.0 * np.pi * 6.0 * (t_s[15:28] / fps))
+    c_s, v_s, k_s, b_s = _make_mouse_trajectory(
+        n_short,
+        fps=fps,
+        ref=ref,
+        tail_xy=np.column_stack((np.full(n_short, 10.0), np.full(n_short, 10.0))),
+        neck_xy=np.column_stack((np.full(n_short, 13.5), np.full(n_short, 10.0))),
+        nose_xy=np.column_stack((np.full(n_short, 15.0) + wash_s, np.full(n_short, 10.0))),
+    )
+    cfg_no_veto = replace(cfg, static_minor_posture_veto_max_fraction=0.0)
+    res_no_veto = individual_rule_masks(
+        c_s, v_s, fps, keypoints_cm=k_s, boxes_cm=b_s, reference_body_cm=ref, config=cfg_no_veto,
+    )
+    assert res_no_veto.masks["grooming"][:, 0].any(), "Control fixture must trigger brief grooming without short-static veto"
+    assert not res_no_veto.masks["stationary"][:, 0].any(), "Control fixture must show 1.0s cliff wipeout without veto"
+    res_short = individual_rule_masks(
+        c_s, v_s, fps, keypoints_cm=k_s, boxes_cm=b_s, reference_body_cm=ref, config=cfg,
+    )
+    assert res_short.masks["stationary"][:, 0].sum() >= 30, "Dominant short Static bout must survive >= 1.0 s"
+    assert not (res_short.masks["stationary"][:, 0] & res_short.masks["grooming"][:, 0]).any()
+
+    # Long 3.5 s (105-frame) clip with sustained 1.0 s grooming at frames [60, 90) and 2.0 s Static before it
+    n_long = 105
+    t_l = np.arange(n_long, dtype=float)
+    wash_l = np.zeros(n_long, dtype=float)
+    wash_l[60:95] = 0.75 * np.sin(2.0 * np.pi * 5.0 * (t_l[60:95] / fps))
+    c_l, v_l, k_l, b_l = _make_mouse_trajectory(
+        n_long,
+        fps=fps,
+        ref=ref,
+        tail_xy=np.column_stack((np.full(n_long, 10.0), np.full(n_long, 10.0))),
+        neck_xy=np.column_stack((np.full(n_long, 13.5), np.full(n_long, 10.0))),
+        nose_xy=np.column_stack((np.full(n_long, 15.0) + wash_l, np.full(n_long, 10.0))),
+    )
+    res_long = individual_rule_masks(
+        c_l, v_l, fps, keypoints_cm=k_l, boxes_cm=b_l, reference_body_cm=ref, config=cfg,
+    )
+    assert res_long.masks["stationary"][:, 0].sum() >= 30, "Long clip must preserve Static prefix"
+    assert res_long.masks["grooming"][:, 0].sum() >= 15, "Long clip must preserve sustained Grooming"
+    assert not (res_long.masks["stationary"][:, 0] & res_long.masks["grooming"][:, 0]).any()

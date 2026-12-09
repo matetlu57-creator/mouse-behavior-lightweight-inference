@@ -46,7 +46,7 @@ DISPLAY_NAMES_ZH = {
 
 FOCUS_BEHAVIORS = frozenset(
     {
-        # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
+        "moving",
         "locomotion",
         "grooming",
         "rearing",
@@ -81,7 +81,7 @@ FOCUS_NAMES_ZH = {
     "group_locomotion": "群体同步运动",
     "dispersal": "群体分散",
     "isolation": "孤立",
-    # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
+    "moving": "移动",
     "locomotion": "移动",
     "grooming": "理毛",
     "rearing": "站立攀爬",
@@ -116,7 +116,7 @@ EVENT_COLORS_BGR = {
     "group_locomotion": (120, 220, 120),
     "dispersal": (220, 150, 80),
     "isolation": (180, 120, 255),
-    # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
+    "moving": (0, 200, 255),
     "locomotion": (0, 200, 255),
     "grooming": (180, 220, 80),
     "rearing": (220, 160, 220),
@@ -173,6 +173,8 @@ def canonical_behavior(value: Any) -> str:
     """Return one display behavior name without mutating the source event."""
 
     behavior = str(value or "").strip().lower()
+    if behavior == "locomotion":
+        return "moving"
     return CONTACT_ALIASES.get(behavior, behavior)
 
 
@@ -185,8 +187,8 @@ def normalize_focus_behavior(value: Any) -> str | None:
     """
 
     aliases = {
-        # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
-        "移动": "locomotion",
+        "移动": "moving",
+        "locomotion": "moving",
         "理毛": "grooming",
         "站立攀爬": "rearing",
         "静止": "stationary",

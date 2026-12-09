@@ -172,7 +172,7 @@ def test_layer_selector_preserves_cooccurring_group_social_and_individual_candid
 def test_target_layer_candidate_diagnostic_counts_target_intersections():
     label = _clip("huddle", (1, 2, 3))
     candidates = (
-        Candidate("locomotion", (1,), 1.0),
+        Candidate("moving", (1,), 1.0),
         Candidate("approach", (2, 4), 2.0),
         Candidate("huddle", (2, 3, 4), 3.0),
         Candidate("attack", (5, 6), 4.0),
@@ -226,18 +226,18 @@ def test_hierarchical_behavior_schema_contains_all_active_labels_and_layers():
 
     assert len(LABEL_TO_CANONICAL) == len(CANONICAL_BEHAVIORS) == 15
     assert set(CANONICAL_BEHAVIORS) == {
-        "locomotion", "stationary", "grooming", "rearing", "isolation",
+        "moving", "stationary", "grooming", "rearing", "isolation",
         "approach", "together", "chase", "attack",
         "nose_head_contact", "nose_tail_contact",
         "huddle", "social_clustering", "dispersal", "group_locomotion",
     }
     assert SUSPENDED_POSTURE_BEHAVIORS == {"grooming", "rearing"}
     assert len(set(CANONICAL_BEHAVIORS) - SUSPENDED_POSTURE_BEHAVIORS) == 13
-    assert LABEL_TO_CANONICAL["Locomotion"] == "locomotion"
+    assert LABEL_TO_CANONICAL["Moving"] == "moving"
     for legacy in ("Walking", "Running"):
         assert legacy not in LABEL_TO_CANONICAL
     assert set(INDIVIDUAL_BEHAVIORS) == {
-        "locomotion", "stationary", "grooming", "rearing",
+        "moving", "stationary", "grooming", "rearing",
     }
     assert set(PAIR_BEHAVIORS) == {
         "approach", "together", "chase", "attack",
@@ -251,7 +251,7 @@ def test_hierarchical_behavior_schema_contains_all_active_labels_and_layers():
 def test_isolation_group_candidate_is_a_single_target_mouse():
     candidates = candidates_from_evidence(
         {
-            "identity_scores": {"7": {"locomotion": 2.0, "isolation": 4.0}},
+            "identity_scores": {"7": {"moving": 2.0, "isolation": 4.0}},
             "pair_scores": {},
             "group_scores": {"7": {"isolation": 4.0}},
         }
@@ -302,8 +302,8 @@ def test_blind_manifest_rejects_hidden_extra_csv_cell(tmp_path) -> None:
 def test_session_folds_never_mix_recordings() -> None:
     records = [
         _clip("stationary", (1,)),
-        _clip("locomotion", (2,)),
-        LabeledClip("opaque-2", "other.json", 30.0, "session-b", "locomotion", (2,)),
+        _clip("moving", (2,)),
+        LabeledClip("opaque-2", "other.json", 30.0, "session-b", "moving", (2,)),
     ]
 
     folds = session_folds(records)

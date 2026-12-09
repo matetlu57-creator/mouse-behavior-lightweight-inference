@@ -85,11 +85,11 @@ def predict_features(
         DEFAULT_INDIVIDUAL_CONFIG,
         motion_speed_threshold_cm_s=parameters.individual_motion_speed_threshold_cm_s,
         static_min_duration_s=parameters.stationary_min_duration_s,
-        locomotion_min_duration_s=parameters.locomotion_min_duration_s,
+        moving_min_duration_s=parameters.moving_min_duration_s,
         static_max_radius_cm=parameters.stationary_max_center_radius_cm,
         static_transient_max_s=parameters.stationary_transient_max_duration_s,
         static_transient_max_displacement_cm=parameters.stationary_transient_max_displacement_cm,
-        locomotion_pause_max_s=parameters.locomotion_stop_gap_s,
+        moving_pause_max_s=parameters.moving_stop_gap_s,
         enable_posture_screen=enable_posture_screen,
     )
     individual = individual_rule_masks(
@@ -99,14 +99,14 @@ def predict_features(
         reference_body_cm=features.reference_body_cm,
         config=individual_config,
     )
-    locomotion = individual.masks['locomotion']
+    moving = individual.masks['moving']
     for behavior, mask in individual.masks.items():
         if behavior in SUSPENDED_POSTURE_BEHAVIORS and not enable_posture_screen:
             continue
         durations = _durations_by_column(mask, fps)
         minimum = getattr(individual_config, {
             'stationary': 'static_min_duration_s',
-            'locomotion': 'locomotion_min_duration_s',
+            'moving': 'moving_min_duration_s',
             'grooming': 'grooming_min_duration_s',
             'rearing': 'rearing_min_duration_s',
         }[behavior])
@@ -710,8 +710,8 @@ def predict_features(
         pair_valid
         & (pair_distance < parameters.group_locomotion_max_distance_cm)
         & (features.pair_direction_similarity >= parameters.group_locomotion_min_direction_similarity)
-        & locomotion[:, features.pair_i]
-        & locomotion[:, features.pair_j]
+        & moving[:, features.pair_i]
+        & moving[:, features.pair_j]
     )
     locomotion_groups = _group_episode_scores(
         traveling_pairs,
@@ -721,10 +721,10 @@ def predict_features(
         fps=fps,
         minimum_seconds=parameters.group_locomotion_min_duration_s,
         strict_duration=True,
-        max_gap_seconds=parameters.locomotion_stop_gap_s,
+        max_gap_seconds=parameters.moving_stop_gap_s,
         min_member_support_fraction=parameters.group_locomotion_min_moving_fraction,
     )
-    dispersal_groups = _dispersal_scores(features, parameters, locomotion)
+    dispersal_groups = _dispersal_scores(features, parameters, moving)
     if parameters.clustering_motion_max_distance_cm > 0.0:
         # Formation may precede the exported clip. A sustained, spatially
         # connected group with net movement is still a clustering candidate;
@@ -1081,9 +1081,9 @@ def predict_features(
                 )
 
     ind_behaviors = (
-        ("grooming", "rearing", "locomotion", "stationary")
+        ("grooming", "rearing", "moving", "stationary")
         if enable_posture_screen
-        else ("locomotion", "stationary")
+        else ("moving", "stationary")
     )
     for slot, track_id in enumerate(track_ids):
         tid_int = int(track_id)

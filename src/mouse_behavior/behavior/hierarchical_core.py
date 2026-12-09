@@ -28,8 +28,9 @@ class Level(str, Enum):
 
 
 class MotionLabel(str, Enum):
-    # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
-    LOCOMOTION = "Locomotion"
+    # Individual base-motion label (renamed from Locomotion -> Moving; LOCOMOTION kept as enum alias).
+    MOVING = "Moving"
+    LOCOMOTION = "Moving"
     STATIC = "Static"
     GROOMING = "Grooming"
     REARING = "Rearing"
@@ -183,7 +184,7 @@ class MotionThresholds:
     # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
     moving_min_speed_cm_s: float = 0.66875
     static_max_speed_cm_s: float = 0.66875
-    locomotion_min_duration_s: float = 0.5
+    moving_min_duration_s: float = 0.5
     static_min_duration_s: float = 1.0
     static_max_center_radius_cm: float = 1.3375
     static_min_projected_body_length_ratio: float = 0.55
@@ -204,7 +205,7 @@ class MotionThresholds:
             self.static_min_projected_body_length_ratio,
         )
         if self.static_max_speed_cm_s > self.moving_min_speed_cm_s:
-            raise ValueError("Static and Locomotion speed intervals overlap")
+            raise ValueError("Static and Moving speed intervals overlap")
         if self.moving_min_speed_cm_s > self.running_min_speed_cm_s:
             raise ValueError("moving min speed must not exceed the chasing speed floor")
 
@@ -702,11 +703,11 @@ def detect_individual_motion(stats: MotionWindowStats, cfg: MotionThresholds) ->
         and stats.net_displacement_cm <= cfg.static_max_transient_displacement_cm
         and stats.center_radius_cm <= cfg.static_max_center_radius_cm
     )
-    locomotion = (stats.duration_s >= cfg.locomotion_min_duration_s
-                  and speed > cfg.moving_min_speed_cm_s
-                  and not transient_excursion
-                  and not bounded_segment_displacement
-                  and not stats.rearing_evidence and not stats.grooming_evidence)
+    moving = (stats.duration_s >= cfg.moving_min_duration_s
+              and speed > cfg.moving_min_speed_cm_s
+              and not transient_excursion
+              and not bounded_segment_displacement
+              and not stats.rearing_evidence and not stats.grooming_evidence)
     static = (
         stats.duration_s >= cfg.static_min_duration_s
         and (
@@ -731,7 +732,7 @@ def detect_individual_motion(stats: MotionWindowStats, cfg: MotionThresholds) ->
                                     evidence={"speed_cm_s": speed})
         return BehaviorDecision(Level.INDIVIDUAL, MotionLabel.REARING.value, (stats.mouse_id,), 1.0,
                                 evidence={"speed_cm_s": speed})
-    if locomotion and static:
+    if moving and static:
         raise RuntimeError("individual motion gates overlap; do not resolve by priority")
     static_evidence = {
         "speed_cm_s": speed,
@@ -745,7 +746,7 @@ def detect_individual_motion(stats: MotionWindowStats, cfg: MotionThresholds) ->
             stats.min_projected_body_length_ratio
         )
     for matched, label, evidence in (
-        (locomotion, MotionLabel.LOCOMOTION, {"speed_cm_s": speed, "active_fraction": stats.active_fraction}),
+        (moving, MotionLabel.MOVING, {"speed_cm_s": speed, "active_fraction": stats.active_fraction}),
         (static, MotionLabel.STATIC, static_evidence),
     ):
         if matched:
@@ -782,8 +783,8 @@ def social_candidates_from_pair(
     if (stats.duration_s >= cfg.chasing_min_duration_s
             and stats.center_distance_cm <= cfg.chasing_max_distance_cm
             and not stats.pair_contact
-            and stats.actor_motion == MotionLabel.LOCOMOTION.value
-            and stats.target_motion == MotionLabel.LOCOMOTION.value
+            and stats.actor_motion == MotionLabel.MOVING.value
+            and stats.target_motion == MotionLabel.MOVING.value
             and stats.actor_speed_cm_s >= cfg.chasing_min_speed_cm_s
             and stats.target_speed_cm_s >= cfg.chasing_min_speed_cm_s
             and stats.heading_similarity >= cfg.min_heading_similarity
@@ -813,7 +814,7 @@ def social_candidates_from_pair(
     #         {"distance_cm": stats.center_distance_cm,
     #          "heading_similarity": stats.heading_similarity}))
     if (stats.duration_s > cfg.approach_min_duration_s
-            and stats.actor_motion == MotionLabel.LOCOMOTION.value
+            and stats.actor_motion == MotionLabel.MOVING.value
             and stats.center_distance_cm <= cfg.approach_final_distance_cm
             and stats.center_distance_cm >= cfg.approach_min_end_distance_cm
             and stats.distance_slope_cm_s < -cfg.approach_min_closing_speed_cm_s

@@ -667,7 +667,7 @@ def build_candidate_table(
             config = replace(DEFAULT_INDIVIDUAL_CONFIG,
                              motion_speed_threshold_cm_s=parameters.individual_motion_speed_threshold_cm_s,
                              static_min_duration_s=parameters.stationary_min_duration_s,
-                             locomotion_min_duration_s=parameters.locomotion_min_duration_s)
+                             moving_min_duration_s=parameters.moving_min_duration_s)
             result = individual_rule_masks(f.centers_cm, f.valid, f.fps,
                                           keypoints_cm=f.collective_keypoints_cm,
                                           reference_body_cm=f.reference_body_cm, config=config)

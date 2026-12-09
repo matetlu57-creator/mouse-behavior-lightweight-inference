@@ -52,7 +52,7 @@ def evaluate_static_and_locomotion(
         loco_clips = loco_clips[:limit]
 
     tasks: list[tuple[Path, str]] = [(c, "Static") for c in static_clips] + [
-        (c, "Locomotion") for c in loco_clips
+        (c, "Moving") for c in loco_clips
     ]
 
     print(
@@ -96,7 +96,7 @@ def evaluate_static_and_locomotion(
     per_clip_results.sort(key=lambda r: (r["ground_truth_behavior"], r["clip_id"]))
 
     static_results = [r for r in per_clip_results if r["ground_truth_behavior"] == "Static"]
-    loco_results = [r for r in per_clip_results if r["ground_truth_behavior"] == "Locomotion"]
+    loco_results = [r for r in per_clip_results if r["ground_truth_behavior"] in {"Moving", "Locomotion"}]
 
     static_acc = float(np.mean([1.0 if r["is_correct"] else 0.0 for r in static_results])) if static_results else 0.0
     loco_acc = float(np.mean([1.0 if r["is_correct"] else 0.0 for r in loco_results])) if loco_results else 0.0

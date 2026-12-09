@@ -32,7 +32,7 @@ ALL_15_BEHAVIORS = [
     "Together",
     # Individual Behaviors (4)
     "Static",
-    "Locomotion",
+    "Moving",
     "Grooming",
     "Rearing",
     # Group Behaviors (5)
@@ -51,7 +51,7 @@ BEHAVIOR_CHINESE: dict[str, str] = {
     "Snout-rear_contact": "嗅闻尾部",
     "Together": "共处",
     "Static": "静止",
-    "Locomotion": "移动",
+    "Moving": "移动",
     "Grooming": "理毛",
     "Rearing": "站立",
     "Isolation": "孤立",
@@ -69,7 +69,7 @@ BEHAVIOR_LAYER: dict[str, str] = {
     "Snout-rear_contact": "Social",
     "Together": "Social",
     "Static": "Individual",
-    "Locomotion": "Individual",
+    "Moving": "Individual",
     "Grooming": "Individual",
     "Rearing": "Individual",
     "Isolation": "Group",

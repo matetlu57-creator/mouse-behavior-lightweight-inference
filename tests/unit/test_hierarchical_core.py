@@ -77,7 +77,7 @@ def test_individual_states_are_unranked_disjoint_and_allow_locomotion_stop():
     )
     assert fast.evidence["speed_cm_s"] == pytest.approx(45.)
     assert cfg.moving_min_speed_cm_s == 0.66875
-    assert cfg.locomotion_min_duration_s == .5
+    assert cfg.moving_min_duration_s == .5
     # Overlapping Static/Locomotion bands are rejected by the config guard. The
     # in-detector RuntimeError is a defensive backstop that a validate()-passing
     # config can never reach, so it is asserted through the reachable guard.
@@ -103,7 +103,8 @@ def test_locomotion_has_no_directionality_or_active_fraction_gate():
         "running_min_duration_s", "walking_min_duration_s",
     ):
         assert not hasattr(cfg, deleted), f"{deleted} must stay deleted"
-    assert h.MotionLabel.LOCOMOTION.value == "Locomotion"
+    assert h.MotionLabel.MOVING.value == "Moving"
+    assert h.MotionLabel.LOCOMOTION.value == "Moving"
     for deleted_label in ("RUNNING", "WALKING"):
         assert not hasattr(h.MotionLabel, deleted_label)
 
@@ -114,11 +115,11 @@ def test_locomotion_duration_floor_replaces_the_two_deleted_floors():
     moving = dict(mean_speed_cm_s=5., path_length_cm=6., net_displacement_cm=4.,
                   active_fraction=.45, center_radius_cm=2.)
     too_short = h.detect_individual_motion(
-        h.MotionWindowStats(1, cfg.locomotion_min_duration_s - .01, **moving), cfg)
+        h.MotionWindowStats(1, cfg.moving_min_duration_s - .01, **moving), cfg)
     long_enough = h.detect_individual_motion(
-        h.MotionWindowStats(1, cfg.locomotion_min_duration_s, **moving), cfg)
+        h.MotionWindowStats(1, cfg.moving_min_duration_s, **moving), cfg)
     assert too_short.label == h.MotionLabel.UNKNOWN.value
-    assert long_enough.label == h.MotionLabel.LOCOMOTION.value
+    assert long_enough.label == h.MotionLabel.MOVING.value
 
 
 def test_summary_adapter_posture_evidence_precedes_motion_only_when_explicit():
@@ -430,7 +431,7 @@ def test_default_config_uses_core_schema_and_hard_duration_floors():
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     thresholds = h.thresholds_from_config(config)
     # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion
-    assert thresholds.motion.locomotion_min_duration_s == .5
+    assert thresholds.motion.moving_min_duration_s == .5
     assert thresholds.motion.moving_min_speed_cm_s == 0.66875
     assert thresholds.motion.running_min_speed_cm_s == 53.5
     assert thresholds.social.chasing_min_speed_cm_s == 26.75

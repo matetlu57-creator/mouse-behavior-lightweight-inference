@@ -43,7 +43,7 @@ DISPLAY_NAMES = {
     "dispersal": "群体分散",
     "stationary": "静止",
     "together": "一起",
-    # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion
+    "moving": "移动",
     "locomotion": "移动",
     "following": "跟随",
     "chase": "追逐/被追逐",
@@ -82,9 +82,10 @@ def _canonical(value: str) -> str:
         "snout_rear_contact": "nose_tail_contact",
         "snout_tail_contact": "nose_tail_contact",
         "static": "stationary",
-        # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion: legacy per-frame labels collapse onto the merged class.
-        "running": "locomotion",
-        "walking": "locomotion",
+        "running": "moving",
+        "walking": "moving",
+        "locomotion": "moving",
+        "moving": "moving",
         "group_locomotion": "group_locomotion",
         "chasing": "chase",
         "avoiding": "avoidance",
@@ -162,7 +163,7 @@ def _feature_failures(
         checks.append(("最近邻距离 P10", values.get("nearest_p10_cm"), ">=", parameters.isolation_distance_cm, "cm"))
     elif behavior == "stationary":
         checks.append(("身体中心速度 P90", values.get("center_speed_p90_cm_s"), "<=", parameters.stationary_max_speed_cm_s, "cm/s"))
-    elif behavior == "locomotion":
+    elif behavior in {"moving", "locomotion"}:
         # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion
         # Locomotion is the negative definition of Static: speed above the static
         # ceiling, with no directionality gate and no upper speed band.

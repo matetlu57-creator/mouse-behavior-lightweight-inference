@@ -78,7 +78,7 @@ def test_min_participants_by_behavior_mapping_and_enforcement() -> None:
         "tail_contact": 2,
         "together": 2,
         "static": 1,
-        "locomotion": 1,
+        "moving": 1,
         "grooming": 1,
         "rearing": 1,
         "isolation": 1,

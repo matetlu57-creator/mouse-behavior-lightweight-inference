@@ -20,24 +20,31 @@ ASSETS = Path(__file__).with_name("error_review_assets")
 LABELS = {
     "Approach": "接近", "Attack": "攻击", "Chasing": "追逐",
     "Snout-head_contact": "嗅闻头部", "Snout-rear_contact": "嗅闻尾部",
-    "Together": "共处", "Static": "静止", "Locomotion": "移动",
+    "Together": "共处", "Static": "静止", "Moving": "移动",
     "Grooming": "理毛", "Rearing": "站立", "Isolation": "孤立",
     "Group locomotion": "群体同步运动", "Dispersal": "散开",
     "Social clustering": "社会聚集", "Huddling": "扎堆",
 }
+BEHAVIOR_ALIASES = {"Locomotion": "Moving"}
+
+
+def _normalize_behavior_name(value: Any) -> Any:
+    if isinstance(value, str):
+        return BEHAVIOR_ALIASES.get(value, value)
+    return value
 
 
 def primary_reason(row: dict[str, Any]) -> dict[str, str]:
     """Classify only the selected primary method, never a global rival's label."""
-    behavior = row["behavior"]
+    behavior = _normalize_behavior_name(row["behavior"])
     label = LABELS.get(behavior, behavior)
-    primary = row.get("primary_predicted_behavior")
+    primary = _normalize_behavior_name(row.get("primary_predicted_behavior"))
     prediction = LABELS.get(primary, primary) if primary else "专项检测未输出通过结果"
     note = "原因依据本次专项评测记录；候选证据不等于人工复核结论。"
     if row["primary_correct"]:
         code, title, summary = "passed", "通过", f"{label}通过当前专项评测。"
         prediction = prediction if primary else f"检测到{label}"
-        pf_pred = row.get("pf_target_predicted_behavior")
+        pf_pred = _normalize_behavior_name(row.get("pf_target_predicted_behavior"))
         if row.get("pf_target_correct") is False and pf_pred and pf_pred != behavior:
             pf_label = LABELS.get(pf_pred, pf_pred)
             summary = f"{label}专项通过，但15类竞争模型预测为{pf_label}。"
@@ -61,7 +68,7 @@ def primary_reason(row: dict[str, Any]) -> dict[str, str]:
         note = "此处按扎堆候选、完整目标 ID 和时间覆盖判断；其他鼠的其他行为不作为错判依据。"
     elif row.get("failure_category") == "misclassified":
         code, title = "other_behavior", "其他行为胜出或触发"
-        rival = primary or row.get("pf_pair_predicted_behavior") or row.get("pf_target_predicted_behavior")
+        rival = primary or _normalize_behavior_name(row.get("pf_pair_predicted_behavior")) or _normalize_behavior_name(row.get("pf_target_predicted_behavior"))
         rival_label = LABELS.get(rival, rival) if rival else "其他行为"
         if primary:
             summary = f"标注为{label}，专项输出为{rival_label}。"
@@ -105,8 +112,9 @@ class ReviewStore:
         required = {"record_key", "dataset", "clip_id", "clip_dir", "behavior", "target_mouse_ids",
                     "primary_correct", "frame_count", "fps"}
         for row in rows:
+            norm_behavior = _normalize_behavior_name(row.get("behavior")) if isinstance(row, dict) else None
             if (not isinstance(row, dict) or not required.issubset(row)
-                    or row["dataset"] not in {"A", "B", "C"} or row["behavior"] not in LABELS
+                    or row["dataset"] not in {"A", "B", "C"} or norm_behavior not in LABELS
                     or not isinstance(row["primary_correct"], bool)
                     or not isinstance(row["target_mouse_ids"], list)
                     or not all(isinstance(value, int) for value in row["target_mouse_ids"])
@@ -119,12 +127,13 @@ class ReviewStore:
         digest = hashlib.sha256(raw).hexdigest()
         clips = []
         for row in rows:
+            norm_behavior = _normalize_behavior_name(row["behavior"])
             reason = primary_reason(row)
-            clips.append(dict(id=row["record_key"], dataset=row["dataset"], behavior=row["behavior"],
-                label=LABELS[row["behavior"]], clip_id=row["clip_id"], target_ids=row["target_mouse_ids"],
+            clips.append(dict(id=row["record_key"], dataset=row["dataset"], behavior=norm_behavior,
+                label=LABELS[norm_behavior], clip_id=row["clip_id"], target_ids=row["target_mouse_ids"],
                 correct=row["primary_correct"], in_union=bool(row.get("in_union_b_priority") or row["dataset"] in {"B", "C"}),
                 pf_target_correct=row.get("pf_target_correct"),
-                pf_target_predicted_behavior=row.get("pf_target_predicted_behavior"),
+                pf_target_predicted_behavior=_normalize_behavior_name(row.get("pf_target_predicted_behavior")),
                 duration_s=row["frame_count"] / row["fps"], fps=row["fps"], frame_count=row["frame_count"],
                 source_video=row.get("source_video", ""), **reason))
         has_c = any(r["dataset"] == "C" for r in clips)
@@ -152,7 +161,10 @@ class ReviewStore:
             for behavior, zh in LABELS.items():
                 subset = [r for r in selected if r["behavior"] == behavior]
                 correct = sum(r["correct"] for r in subset)
-                fb = f_beh_map.get(behavior, {}) if isinstance(f_beh_map.get(behavior), dict) else {}
+                raw_fb = f_beh_map.get(behavior)
+                if raw_fb is None and behavior == "Moving":
+                    raw_fb = f_beh_map.get("Locomotion")
+                fb = raw_fb if isinstance(raw_fb, dict) else {}
                 b_entry = dict(behavior=behavior, label=zh, total=len(subset), correct=correct,
                     failed=len(subset) - correct, accuracy=correct / len(subset) if subset else None,
                     error_counts=dict(Counter(r["reason_code"] for r in subset if not r["correct"])))

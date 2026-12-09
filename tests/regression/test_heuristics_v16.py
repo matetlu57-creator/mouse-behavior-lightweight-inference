@@ -115,7 +115,7 @@ def test_locomotion_connects_point_8_second_pause_with_two_missing_frames():
     ) * (10.0 / fps)
     valid[47:49, 0] = False
     result = individual_rule_masks(centers, valid, fps)
-    bouts = _runs(result.masks["locomotion"][:, 0])
+    bouts = _runs(result.masks["moving"][:, 0])
     assert len(bouts) == 1
     assert bouts[0][0] < pause_start
     assert bouts[0][1] > pause_end
@@ -133,7 +133,7 @@ def test_short_foreshortened_mouse_remains_stationary_through_three_missing_fram
     keypoints[~valid] = np.nan
     result = individual_rule_masks(centers, valid, fps, keypoints_cm=keypoints)
     assert result.masks["stationary"][40:43, 0].all()
-    assert not result.masks["locomotion"][:, 0].any()
+    assert not result.masks["moving"][:, 0].any()
 
 
 def test_single_long_id_dropout_is_unknown_not_heavy_attack():

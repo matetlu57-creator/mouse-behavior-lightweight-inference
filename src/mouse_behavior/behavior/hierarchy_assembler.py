@@ -496,6 +496,7 @@ def assemble_hierarchical_output(
     audit: dict[str, Any] = {
         "input_total": len(raw_events),
         "ignored_unknown_or_empty": ignored_unknown,
+        "group_under_min_members_dropped": 0,
         "group_clustering_trimmed_at_huddle": 0,
         "group_overlaps_trimmed_or_dropped": 0,
         "social_blocked_by_isolation": 0,
@@ -506,7 +507,14 @@ def assemble_hierarchical_output(
     # ------------------------------------------------------------------
     # PHASE B1: Layer 1 (Group) Arbitrator — strict single-group per mouse per frame
     # ------------------------------------------------------------------
-    raw_group = parsed_by_layer[LAYER_GROUP]
+    # Collective group behaviors require >= 3 mice; exclude 2-mouse leaving-subset
+    # fragments so they never outrank or erase valid >= 3-mouse collective events.
+    raw_group: list[dict[str, Any]] = []
+    for g in parsed_by_layer[LAYER_GROUP]:
+        if g["canonical_behavior"] != "isolation" and len(g["mouse_ids"]) < 3:
+            audit["group_under_min_members_dropped"] += 1
+            continue
+        raw_group.append(g)
     # Phase transition: trim social_clustering when overlapping huddling on shared members begins.
     huddle_spans_by_mouse: dict[int, list[tuple[int, int]]] = {}
     for g in raw_group:

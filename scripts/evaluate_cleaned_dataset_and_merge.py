@@ -510,7 +510,8 @@ def _audit_dataset_c(c_report: Mapping[str, Any]) -> dict[str, Any]:
         if c.get("canonical_rule_status") != "enabled"
         or c.get("failure_subcategory") == "disabled_rule"
     ]
-    moving_clips = [c for c in clips if c.get("annotation_behavior") == "Moving"]
+    moving_clips = [c for c in clips if c.get("annotation_behavior") in {"Moving", "Locomotion"}]
+    locomotion_alias_clips = [c for c in clips if c.get("annotation_behavior") == "Locomotion"]
     grooming_clips = [c for c in clips if c.get("behavior") == "Grooming"]
     rearing_clips = [c for c in clips if c.get("behavior") == "Rearing"]
     return {
@@ -525,6 +526,7 @@ def _audit_dataset_c(c_report: Mapping[str, Any]) -> dict[str, Any]:
         "benchmark_error_count": len(err_clips),
         "benchmark_error_clip_ids": err_clips,
         "disabled_rule_clip_count": len(disabled_clips),
+        "locomotion_to_moving_count": len(locomotion_alias_clips),
         "moving_to_locomotion_count": len(moving_clips),
         "grooming_count": len(grooming_clips),
         "rearing_count": len(rearing_clips),
@@ -586,7 +588,7 @@ def format_merged_markdown(summary_payload: Mapping[str, Any]) -> str:
         f"- **当前最新代码 A+B 基线**: `{meta.get('ab_current_report') or '未提供（仅使用 Quote 2 基线）'}`",
         f"- **评测配置**: `all_behaviors={c_audit['all_behaviors']}`, `enable_posture_screen={c_audit['enable_posture_screen']}`, "
         f"`dual_label_credit_enabled={c_audit['dual_label_credit_enabled']}` (严格禁止 Together 与接触标签互通计分)",
-        f"- **标签规范化审计**: `Moving` ({c_audit['moving_to_locomotion_count']} 段) 已全部规范化映射为 `Locomotion`，"
+        f"- **标签规范化审计**: 历史别名 `Locomotion` ({c_audit.get('locomotion_to_moving_count', 0)} 段) 自动规范化映射为正典 `Moving`，"
         f"保留 `15` 类正典常量契约；`Grooming` ({c_audit['grooming_count']} 段) 与 `Rearing` ({c_audit['rearing_count']} 段) 全量参与评测",
         f"- **尺度来源统计 (C)**: {c_audit['scale_source_counts']}（其中 `{meta_scale_cnt}` 段使用 `metadata.distance_scale` 固定尺度，`{default_scale_cnt}` 段使用默认体长尺度 `7.918 cm`）",
         f"- **Benchmark 错误数**: `{c_audit['benchmark_error_count']}` | 规则停用数: `{c_audit['disabled_rule_clip_count']}`",
@@ -596,7 +598,7 @@ def format_merged_markdown(summary_payload: Mapping[str, Any]) -> str:
         f"- **Dataset A**: `{recon['dataset_a_total']}` 段（补全集）",
         f"- **Dataset B**: `{recon['dataset_b_total']}` 段（人工清洗集）",
         f"- **Union(A, B) B 优先**: `{recon['union_ab_total']}` 段（`{recon['dataset_b_total']}` 段 B + `{recon['a_only_before_c_count']}` 段 A 独有；`A∩B={recon['overlap_ab_count']}`）",
-        f"- **Dataset C**: `{recon['dataset_c_total']}` 段（`{non_empty_c}` 个非空规范行为，零样本行为={zero_c or '无'}，含 `Moving={c_audit['moving_to_locomotion_count']} -> Locomotion`）",
+        f"- **Dataset C**: `{recon['dataset_c_total']}` 段（`{non_empty_c}` 个非空规范行为，零样本行为={zero_c or '无'}，含 `Moving={c_audit['moving_to_locomotion_count']}`）",
         "- **精确 `clip_id` 重叠关系**:",
         f"  - `A ∩ C` = **`{recon['overlap_ac_count']}`** 段（其中 `{recon['overlap_ac_in_a_only_count']}` 段位于 Union(A,B) 的 A-only 中，标签一致率 `{recon['ac_label_agreement_count']}/{recon['overlap_ac_count']}`）",
         f"  - `B ∩ C` = **`{recon['overlap_bc_count']}`** 段 | `A ∩ B ∩ C` = **`{recon['overlap_abc_count']}`** 段",
@@ -678,7 +680,7 @@ def format_merged_markdown(summary_payload: Mapping[str, Any]) -> str:
         [
             f"## 3. Dataset C ({recon['dataset_c_total']} 段) 单独展开明细表",
             "",
-            f"> 注：`Moving` ({c_audit['moving_to_locomotion_count']} 段) 规范化并入 `Locomotion`；零真值行为（{zero_c or '无'}）若存在模型误报仍计入 `Pred` 分母并压低 Micro Precision。`Grooming` ({c_audit['grooming_count']} 段)、`Rearing` ({c_audit['rearing_count']} 段) 与 `Huddling` ({c_cohort['per_behavior']['Huddling']['support']} 段) 在 `all_behaviors=True` 下主指标均采用 `exact_target_frame_coverage_ge_0.5`。",
+            f"> 注：正典移动标签为 `Moving`（兼容历史别名 `Locomotion`）；零真值行为（{zero_c or '无'}）若存在模型误报仍计入 `Pred` 分母并压低 Micro Precision。`Grooming` ({c_audit['grooming_count']} 段)、`Rearing` ({c_audit['rearing_count']} 段) 与 `Huddling` ({c_cohort['per_behavior']['Huddling']['support']} 段) 在 `all_behaviors=True` 下主指标均采用 `exact_target_frame_coverage_ge_0.5`。",
             "",
             "| 行为类别 (中/英) | 层级 | Support | 专项主指标 `primary`<br>(TP/Sup · P/R/F1) | Exact-ID 覆盖>=50% | 统一15类 `pf_target`<br>(TP/Sup · P/R/F1) | 严格盲评 `pf_joint`<br>(TP/Sup · P/R/F1) | 失败 (Missed/Miscls) | 专项评测方法 |",
             "|:---|:---|---:|:---:|:---:|:---:|:---:|:---:|:---|",
@@ -705,7 +707,7 @@ def format_merged_markdown(summary_payload: Mapping[str, Any]) -> str:
             r["pf_joint_precision"], r["pf_joint_recall"], r["pf_joint_f1"],
         )
         fail_cell = f"{r['missed_count']} / {r['misclassified_count']}" if sup > 0 else "—"
-        note = f" *(含 Moving {c_audit['moving_to_locomotion_count']})*" if beh == "Locomotion" and c_audit["moving_to_locomotion_count"] > 0 else ""
+        note = f" *(含 Locomotion 别名 {c_audit.get('locomotion_to_moving_count', 0)})*" if beh == "Moving" and c_audit.get("locomotion_to_moving_count", 0) > 0 else ""
         lines.append(
             f"| **{r['behavior_zh']}**{note}<br>`{beh}` | {r['layer']} | {sup} | {prim_cell} | {cov_cell} | "
             f"{pt_cell} | {pj_cell} | {fail_cell} | `{r['primary_method']}` |"
@@ -869,7 +871,7 @@ def format_merged_markdown(summary_payload: Mapping[str, Any]) -> str:
             "",
             "1. **严格 Target-ID Joint 口径与无双标签互通**: 严禁在 `Together` 与 `Snout-head_contact` / `Snout-rear_contact` 之间给予双标签兼容计分（`dual_label_credit_enabled=False`）。",
             "2. **视觉追踪与身份解耦**: 仅使用 `tracks.json` 中既有的 `visual_track_id` 与标注目标 ID 集合，绝不通过位置、外观、姿态或运动猜测缺失身份。",
-            "3. **全行为评测完整性**: `all_behaviors=True`，`Moving` (64 段) 规范化为 `Locomotion`，`Grooming` (118 段) 与 `Rearing` (362 段) 全量参与评测并计入统一 `pf_target` / `pf_joint` / `primary` 总分。",
+            "3. **全行为评测完整性**: `all_behaviors=True`，正典个体移动行为统一为 `Moving`（兼容历史 `Locomotion` 别名），`Grooming` (118 段) 与 `Rearing` (362 段) 全量参与评测并计入统一 `pf_target` / `pf_joint` / `primary` 总分。",
             "",
         ]
     )

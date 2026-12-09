@@ -31,7 +31,8 @@ def test_hierarchy_schema_covers_all_15_behaviors_and_user_social_priority() -> 
         "approach",
         "together",
     )
-    assert canonicalize_hierarchy_behavior("Moving") == "locomotion"
+    assert canonicalize_hierarchy_behavior("Moving") == "moving"
+    assert canonicalize_hierarchy_behavior("Locomotion") == "moving"
     assert canonicalize_hierarchy_behavior("Static") == "stationary"
     assert canonicalize_hierarchy_behavior("Snout-head_contact") == "nose_head_contact"
     assert canonicalize_hierarchy_behavior("Snout-rear_contact") == "nose_tail_contact"
@@ -54,7 +55,7 @@ def test_topdown_containment_huddling_contains_together_and_static_and_isolation
         {"event_id": "i_st3", "canonical_behavior": "stationary", "mouse_ids": [3], "start_frame": 0, "end_frame": 300},
         {"event_id": "i_gr3", "canonical_behavior": "grooming", "mouse_ids": [3], "start_frame": 120, "end_frame": 210},
         {"event_id": "i_st9", "canonical_behavior": "stationary", "mouse_ids": [9], "start_frame": 0, "end_frame": 300},
-        {"event_id": "i_loc4", "canonical_behavior": "locomotion", "mouse_ids": [4], "start_frame": 0, "end_frame": 150},
+        {"event_id": "i_loc4", "canonical_behavior": "moving", "mouse_ids": [4], "start_frame": 0, "end_frame": 150},
     ]
     out = assemble_hierarchical_output(raw, fps=30.0, total_frames=300)
     assert len(out.group_events) == 2
@@ -131,4 +132,16 @@ def test_isolation_blocks_close_social_events_on_same_frames() -> None:
     out = assemble_hierarchical_output(raw, fps=30.0, total_frames=350)
     assert len(out.social_events) == 0
     assert out.arbitration_audit["social_blocked_by_isolation"] == 1
+    assert out.containment_consistency_audit()["all_invariants_clean"] is True
+
+
+def test_two_mouse_dispersal_fragment_dropped_and_does_not_suppress_collective_group() -> None:
+    raw = [
+        {"event_id": "g_disp_2", "canonical_behavior": "dispersal", "mouse_ids": [1, 2], "start_frame": 0, "end_frame": 240, "score": 10.0},
+        {"event_id": "g_disp_4", "canonical_behavior": "dispersal", "mouse_ids": [1, 2, 3, 4], "start_frame": 0, "end_frame": 240, "score": 9.0},
+    ]
+    out = assemble_hierarchical_output(raw, fps=30.0, total_frames=240)
+    assert out.arbitration_audit["group_under_min_members_dropped"] == 1
+    assert len(out.group_events) == 1
+    assert out.group_events[0].mouse_ids == (1, 2, 3, 4)
     assert out.containment_consistency_audit()["all_invariants_clean"] is True

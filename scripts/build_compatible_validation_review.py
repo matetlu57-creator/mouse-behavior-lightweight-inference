@@ -38,10 +38,10 @@ BEHAVIOR_TO_PREDICTION = {
     "Social clustering": "social_clustering",
     "Static": "stationary",
     "Together": "together",
-    # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion: the merged display label plus legacy render aliases.
-    "Locomotion": "locomotion",
-    "Walking": "locomotion",
-    "Running": "locomotion",
+    "Moving": "moving",
+    "Locomotion": "moving",
+    "Walking": "moving",
+    "Running": "moving",
 }
 DISPLAY_NAMES = {
     "approach": "接近",
@@ -53,7 +53,7 @@ DISPLAY_NAMES = {
     "social_clustering": "社会聚集",
     "stationary": "静止",
     "together": "一起",
-    # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion
+    "moving": "移动",
     "locomotion": "移动",
     "chase": "追逐/被追逐",
     "following": "跟随",

@@ -2,7 +2,7 @@
 
 Unifies and modularizes:
 - Shared trajectory/scale/boundary utilities (`segment_clipping_common`)
-- Individual-layer fine-cropping (`segment_clipping_individual`: Rearing, Grooming, Static, Locomotion)
+- Individual-layer fine-cropping (`segment_clipping_individual`: Rearing, Grooming, Static, Moving)
 - Social/pair-layer fine-cropping (`segment_clipping_social`: Approach, Attack, Chasing, Contact, Together)
 - Group/collective-layer fine-cropping (`segment_clipping_group`: Huddling, Social clustering, Dispersal, Group locomotion, Isolation)
 - Non-overlapping behavior segment selection (`select_behavior_segments`) with
@@ -45,6 +45,7 @@ from mouse_behavior.behavior.segment_clipping_group import (
 )
 from mouse_behavior.behavior.segment_clipping_individual import (
     refine_grooming_segments,
+    refine_moving_segments,
     refine_locomotion_segments,
     refine_rearing_segments,
     refine_static_segments,
@@ -79,6 +80,7 @@ __all__ = [
     "refine_group_locomotion_segments",
     "refine_huddle_segments",
     "refine_isolation_segments",
+    "refine_moving_segments",
     "refine_locomotion_segments",
     "refine_rearing_segments",
     "refine_social_clustering_segments",
@@ -262,7 +264,7 @@ def refine_behavior_segments(
         current = refine_group_locomotion_segments(current, store, binding, scale=scale, parameters=parameters)
         current = refine_isolation_segments(current, store, binding, scale=scale, parameters=parameters)
         current = refine_static_segments(current, store, binding, scale=scale, parameters=parameters)
-        current = refine_locomotion_segments(current, store, binding, scale=scale, parameters=parameters)
+        current = refine_moving_segments(current, store, binding, scale=scale, parameters=parameters)
 
     fps_val = _resolve_fps(binding)
     eff_params = _resolve_parameters(binding, parameters)

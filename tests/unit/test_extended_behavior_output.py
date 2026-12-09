@@ -168,7 +168,7 @@ def test_locomotion_spans_the_whole_merged_speed_band():
         # and the Chasing high-speed floor; it no longer splits individual labels.
         "running_min_speed_cm_s": 85.0,
         "motion_speed_threshold_cm_s": 4.0,
-        "locomotion_min_duration_seconds": 0.5,
+        "moving_min_duration_seconds": 0.5,
         "confirm_seconds": 0.05,
         "fill_gap_seconds": 0.0,
         "min_pose_quality": 0.2,
@@ -176,16 +176,16 @@ def test_locomotion_spans_the_whole_merged_speed_band():
 
     by_behavior = {event["behavior"]: event for event in events}
     # The old 85.0 cm/s split is gone: the real 2 s trajectory is one event.
-    assert by_behavior["locomotion"]["start_frame"] == 0
-    assert by_behavior["locomotion"]["end_frame"] == frames - 1
-    assert sum(event["behavior"] == "locomotion" for event in events) == 1
+    assert by_behavior["moving"]["start_frame"] == 0
+    assert by_behavior["moving"]["end_frame"] == frames - 1
+    assert sum(event["behavior"] == "moving" for event in events) == 1
     for deleted in ("walking", "running"):
         assert deleted not in by_behavior, f"{deleted} must stay deleted"
 
 
 @pytest.mark.parametrize("physical_speed, expected", [
-    (0.0, "stationary"), (4.1, "locomotion"),
-    (85.0, "locomotion"), (200.0, "locomotion"),
+    (0.0, "stationary"), (4.1, "moving"),
+    (85.0, "moving"), (200.0, "moving"),
 ])
 def test_locomotion_uses_shared_motion_policy_and_measured_centers(physical_speed, expected):
     """The shared 4 cm/s policy reads centers, independent of the legacy mirror."""
@@ -197,7 +197,7 @@ def test_locomotion_uses_shared_motion_policy_and_measured_centers(physical_spee
         "stationary_max_speed_cm_s": 999.0,
         "motion_speed_threshold_cm_s": 4.0,
         "running_min_speed_cm_s": 85.0,
-        "locomotion_min_duration_seconds": 0.5,
+        "moving_min_duration_seconds": 0.5,
         "stationary_min_duration_seconds": 1.0,
         "confirm_seconds": 0.05,
         "fill_gap_seconds": 0.0,

@@ -486,11 +486,11 @@ def _individual_config(params, *, enable_posture_screen: bool = False):
     return replace(DEFAULT_INDIVIDUAL_CONFIG,
                    motion_speed_threshold_cm_s=params.individual_motion_speed_threshold_cm_s,
                    static_min_duration_s=params.stationary_min_duration_s,
-                   locomotion_min_duration_s=params.locomotion_min_duration_s,
+                   moving_min_duration_s=params.moving_min_duration_s,
                    static_max_radius_cm=params.stationary_max_center_radius_cm,
                    static_transient_max_s=params.stationary_transient_max_duration_s,
                    static_transient_max_displacement_cm=params.stationary_transient_max_displacement_cm,
-                   locomotion_pause_max_s=params.locomotion_stop_gap_s,
+                   moving_pause_max_s=params.moving_stop_gap_s,
                    enable_posture_screen=enable_posture_screen)
 
 
@@ -519,7 +519,7 @@ def infer_window_events(rows: list[dict], fps: float, scale: dict, params, *,
         features.centers_cm, features.valid, fps, keypoints_cm=features.collective_keypoints_cm,
         boxes_cm=features.collective_boxes_cm, reference_body_cm=features.reference_body_cm,
         config=_individual_config(params, enable_posture_screen=(posture_mode == "calibrated"))).masks
-    individual_names = ("stationary", "locomotion", "grooming", "rearing") if posture_mode == "calibrated" else ("stationary", "locomotion")
+    individual_names = ("stationary", "moving", "grooming", "rearing") if posture_mode == "calibrated" else ("stationary", "moving")
     for name in individual_names:
         for slot, track in enumerate(features.track_ids):
             for start, end in _runs(individual[name][:, slot]):

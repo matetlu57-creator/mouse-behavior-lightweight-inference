@@ -199,8 +199,8 @@ def test_individual_rules_stationary_fragments_after_posture_subtraction_requali
     assert res.masks["grooming"][:, 0].any()
     for start, end in _runs(res.masks["stationary"][:, 0]):
         assert (end - start) / fps + 1e-9 >= cfg.static_min_duration_s
-    for start, end in _runs(res.masks["locomotion"][:, 0]):
-        assert (end - start) / fps + 1e-9 >= cfg.locomotion_min_duration_s
+    for start, end in _runs(res.masks["moving"][:, 0]):
+        assert (end - start) / fps + 1e-9 >= cfg.moving_min_duration_s
     for start, end in _runs(res.masks["grooming"][:, 0]):
         assert (end - start) / fps + 1e-9 >= cfg.grooming_min_duration_s
     for start, end in _runs(res.masks["rearing"][:, 0]):

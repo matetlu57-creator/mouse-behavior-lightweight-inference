@@ -100,6 +100,49 @@ def _recover_dispersal_origin_members(
     return sorted(recovered)
 
 
+def _extract_box_px(det: Mapping[str, Any]) -> np.ndarray | None:
+    raw = det.get("box", det.get("bbox"))
+    if isinstance(raw, (list, tuple, np.ndarray)) and len(raw) == 4:
+        arr = np.asarray(raw, dtype=float)
+        if np.isfinite(arr).all() and arr[2] > arr[0] and arr[3] > arr[1]:
+            return arr
+    return None
+
+
+def _box_gap_px(box_a: np.ndarray | None, box_b: np.ndarray | None) -> float:
+    if box_a is None or box_b is None:
+        return float("inf")
+    dx = max(0.0, float(box_a[0] - box_b[2]), float(box_b[0] - box_a[2]))
+    dy = max(0.0, float(box_a[1] - box_b[3]), float(box_b[1] - box_a[3]))
+    return float(math.hypot(dx, dy))
+
+
+def _pts_boxes_connected(
+    pts: np.ndarray,
+    boxes: Sequence[np.ndarray | None],
+    radius_px: float,
+    box_gap_px: float,
+) -> bool:
+    """True when all observed points form one connected component under center or body-box proximity."""
+    from mouse_behavior.evaluation.group_event_geometry import _components
+
+    n = len(pts)
+    if n < 2:
+        return False
+    dists = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)
+    adj = dists <= float(radius_px) + 1e-9
+    for i in range(n):
+        bi = boxes[i]
+        if bi is None:
+            continue
+        for j in range(i + 1, n):
+            bj = boxes[j]
+            if bj is not None and _box_gap_px(bi, bj) <= float(box_gap_px) + 1e-9:
+                adj[i, j] = adj[j, i] = True
+    np.fill_diagonal(adj, False)
+    return len(_components(adj, np.ones(n, dtype=bool))) == 1
+
+
 def _filter_dispersal_origin_members(
     origin_rows: Sequence[Mapping[str, Any]],
     fallback_rows: Sequence[Mapping[str, Any]],
@@ -107,72 +150,85 @@ def _filter_dispersal_origin_members(
     cluster_radius_px: float,
     join_window_frames: int,
 ) -> tuple[list[int], list[int]]:
-    """Prune distant non-cluster outlier mice from a dispersal candidate's target IDs.
+    """Prune physically disconnected non-cluster outlier mice from a dispersal candidate.
 
-    Finds the densest compact spatial cluster core among ``mids`` near dispersal onset
-    and removes any mouse whose observed positions in the onset window lie outside
-    ``cluster_radius_px`` of that cluster core (e.g. a bottom-left mouse when the
-    dispersing pile is in the top-right corner).
+    Finds the largest connected pile region among ``mids`` near dispersal onset
+    (under center distance <= ``cluster_radius_px`` or tight body-box proximity),
+    preserving compact clumps, L-piles, and elongated chains ("string-of-pearls")
+    without imposing a circular centroid cap, while removing truly disconnected
+    distant mice (e.g. a bottom-left corner mouse when the pile is top-right).
     """
     if len(mids) < 3:
         return list(mids), []
 
+    from mouse_behavior.evaluation.group_event_geometry import _components
+
+    box_gap_limit_px = 0.10 * float(cluster_radius_px)
+
     def _find_core(
         scan_rows: Sequence[Mapping[str, Any]],
-    ) -> tuple[int | None, np.ndarray | None, list[int]]:
+    ) -> tuple[int | None, np.ndarray | None, list[int], dict[int, np.ndarray], dict[int, np.ndarray | None]]:
         best_frame: int | None = None
         best_anchor: np.ndarray | None = None
         best_core: list[int] = []
+        best_pts_map: dict[int, np.ndarray] = {}
+        best_boxes_map: dict[int, np.ndarray | None] = {}
         best_key: tuple[int, float, int] | None = None
         for row in scan_rows:
             fn = int(row.get("frame", row.get("source_frame", 0)))
             dmap = _detection_map(row)
             obs_ids: list[int] = []
             obs_pts: list[np.ndarray] = []
+            obs_boxes: list[np.ndarray | None] = []
             for m in mids:
                 if m in dmap:
                     c = _extract_center_px(dmap[m])
                     if c is not None:
                         obs_ids.append(int(m))
                         obs_pts.append(c)
+                        obs_boxes.append(_extract_box_px(dmap[m]))
             if len(obs_ids) < 2:
                 continue
             pts = np.asarray(obs_pts, dtype=float)
-            # Evaluate each observed mouse as a candidate cluster core center.
             dists = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)
-            for idx in range(len(obs_ids)):
-                in_ball = np.flatnonzero(dists[idx] <= cluster_radius_px * 1.25 + 1e-9)
-                if len(in_ball) < 2:
+            adj = dists <= float(cluster_radius_px) + 1e-9
+            for i in range(len(obs_ids)):
+                bi = obs_boxes[i]
+                if bi is None:
                     continue
-                anchor = np.median(pts[in_ball], axis=0)
-                rad_vec = np.linalg.norm(pts[in_ball] - anchor, axis=1)
-                core_idx = in_ball[rad_vec <= cluster_radius_px + 1e-9]
-                if len(core_idx) < 2:
+                for j in range(i + 1, len(obs_ids)):
+                    bj = obs_boxes[j]
+                    if bj is not None and _box_gap_px(bi, bj) <= box_gap_limit_px + 1e-9:
+                        adj[i, j] = adj[j, i] = True
+            np.fill_diagonal(adj, False)
+            for comp in _components(adj, np.ones(len(obs_ids), dtype=bool)):
+                if len(comp) < 2:
                     continue
-                anchor = np.median(pts[core_idx], axis=0)
-                mean_rad = float(np.linalg.norm(pts[core_idx] - anchor, axis=1).mean())
-                key = (int(len(core_idx)), -mean_rad, -fn)
+                comp_idx = list(comp)
+                anchor = np.median(pts[comp_idx], axis=0)
+                mean_pair = float(dists[np.ix_(comp_idx, comp_idx)].mean())
+                key = (int(len(comp_idx)), -mean_pair, -fn)
                 if best_key is None or key > best_key:
                     best_key = key
                     best_frame = fn
                     best_anchor = anchor
-                    best_core = [obs_ids[int(k)] for k in core_idx]
-        return best_frame, best_anchor, best_core
+                    best_core = [obs_ids[int(k)] for k in comp_idx]
+                    best_pts_map = {obs_ids[int(k)]: pts[int(k)] for k in comp_idx}
+                    best_boxes_map = {obs_ids[int(k)]: obs_boxes[int(k)] for k in comp_idx}
+        return best_frame, best_anchor, best_core, best_pts_map, best_boxes_map
 
-    core_frame, core_anchor, core_ids = _find_core(origin_rows)
+    core_frame, core_anchor, core_ids, kept_pts, kept_boxes = _find_core(origin_rows)
     active_rows = origin_rows
     if core_frame is None or core_anchor is None:
-        core_frame, core_anchor, core_ids = _find_core(fallback_rows)
+        core_frame, core_anchor, core_ids, kept_pts, kept_boxes = _find_core(fallback_rows)
         active_rows = fallback_rows
     if core_frame is None or core_anchor is None:
         return list(mids), []
 
     kept: set[int] = set(core_ids)
-    # Check remaining mids within ±join_window_frames of core_frame:
-    # if visible at core_frame outside cluster_radius_px, reject; if occluded at core_frame,
-    # admit only if its nearest observation within the join window lies within cluster_radius_px.
-    visible_at_core: dict[int, float] = {}
-    nearest_in_window: dict[int, tuple[int, float]] = {}
+    # Check remaining mids within ±join_window_frames of core_frame using connected-region attachment.
+    visible_at_core: dict[int, tuple[np.ndarray, np.ndarray | None]] = {}
+    nearest_in_window: dict[int, tuple[int, np.ndarray, np.ndarray | None]] = {}
     for row in active_rows:
         fn = int(row.get("frame", row.get("source_frame", 0)))
         dt = abs(fn - core_frame)
@@ -185,20 +241,41 @@ def _filter_dispersal_origin_members(
             c = _extract_center_px(dmap[m])
             if c is None:
                 continue
-            dist = float(np.linalg.norm(c - core_anchor))
+            bx = _extract_box_px(dmap[m])
             if fn == core_frame:
-                visible_at_core[m] = dist
+                visible_at_core[m] = (c, bx)
             elif m not in nearest_in_window or dt < nearest_in_window[m][0]:
-                nearest_in_window[m] = (dt, dist)
+                nearest_in_window[m] = (dt, c, bx)
 
+    candidates: list[tuple[int, int, np.ndarray, np.ndarray | None]] = []
     for m in mids:
         if m in kept:
             continue
         if m in visible_at_core:
-            if visible_at_core[m] <= cluster_radius_px + 1e-9:
+            candidates.append((0, m, visible_at_core[m][0], visible_at_core[m][1]))
+        elif m in nearest_in_window:
+            candidates.append((nearest_in_window[m][0], m, nearest_in_window[m][1], nearest_in_window[m][2]))
+    candidates.sort(key=lambda item: (item[0], float(np.linalg.norm(item[2] - core_anchor))))
+
+    changed = True
+    while changed:
+        changed = False
+        for _, m, pt, bx in candidates:
+            if m in kept:
+                continue
+            pile_arr = np.asarray(list(kept_pts.values()), dtype=float)
+            d_pile = float(np.min(np.linalg.norm(pile_arr - pt, axis=1)))
+            attached = d_pile <= float(cluster_radius_px) + 1e-9
+            if not attached and bx is not None:
+                attached = any(
+                    kb is not None and _box_gap_px(bx, kb) <= box_gap_limit_px + 1e-9
+                    for kb in kept_boxes.values()
+                )
+            if attached:
                 kept.add(m)
-        elif m in nearest_in_window and nearest_in_window[m][1] <= cluster_radius_px + 1e-9:
-            kept.add(m)
+                kept_pts[m] = pt
+                kept_boxes[m] = bx
+                changed = True
 
     retained = [m for m in mids if m in kept]
     pruned = [m for m in mids if m not in kept]
@@ -331,28 +408,33 @@ def refine_dispersal_segments(
 
         obs_counts: dict[int, int] = {m: 0 for m in mids}
         in_counts: dict[int, int] = {m: 0 for m in mids}
-        pre_rads: list[tuple[int, int, float]] = []
+        box_gap_limit_px = 0.10 * eff_cluster_radius_px
+        pre_rads: list[tuple[int, int, float, bool]] = []
         for row in pre_rows:
             fn = int(row.get("frame", row.get("source_frame", 0)))
             det_map = _detection_map(row)
             centers = []
+            boxes = []
             for m in mids:
                 if m in det_map:
                     c = _extract_center_px(det_map[m])
                     if c is not None:
                         obs_counts[m] += 1
                         centers.append(c)
+                        boxes.append(_extract_box_px(det_map[m]))
             if len(centers) >= 2:
                 pts = np.asarray(centers, dtype=float)
                 rad = float(np.linalg.norm(pts - pts.mean(axis=0), axis=1).mean())
-                pre_rads.append((fn, len(centers), rad))
+                conn = _pts_boxes_connected(pts, boxes, eff_cluster_radius_px, box_gap_limit_px)
+                pre_rads.append((fn, len(centers), rad, conn))
 
-        rads: list[tuple[int, int, float, np.ndarray | None]] = []
+        rads: list[tuple[int, int, float, np.ndarray | None, bool]] = []
         dep_rads: list[float] = []
         for row in rows:
             fn = int(row.get("frame", row.get("source_frame", 0)))
             det_map = _detection_map(row)
             centers = []
+            boxes = []
             dep_centers = []
             for m in mids:
                 if m in det_map:
@@ -361,12 +443,14 @@ def refine_dispersal_segments(
                         obs_counts[m] += 1
                         in_counts[m] += 1
                         centers.append(c)
+                        boxes.append(_extract_box_px(det_map[m]))
                         if departing_subset is not None and m in departing_subset:
                             dep_centers.append(c)
             if len(centers) >= 2:
                 pts = np.asarray(centers, dtype=float)
                 rad = float(np.linalg.norm(pts - pts.mean(axis=0), axis=1).mean())
-                rads.append((fn, len(centers), rad, pts.mean(axis=0)))
+                conn = _pts_boxes_connected(pts, boxes, eff_cluster_radius_px, box_gap_limit_px)
+                rads.append((fn, len(centers), rad, pts.mean(axis=0), conn))
             if departing_subset is not None and len(dep_centers) >= 2:
                 dpts = np.asarray(dep_centers, dtype=float)
                 dep_rads.append(float(np.linalg.norm(dpts - dpts.mean(axis=0), axis=1).mean()))
@@ -379,6 +463,7 @@ def refine_dispersal_segments(
         frames_arr = np.array([r[0] for r in rads], dtype=int)
         nobs_arr = np.array([r[1] for r in rads], dtype=int)
         vals_arr = np.array([r[2] for r in rads], dtype=float)
+        conn_arr = np.array([r[4] for r in rads], dtype=bool)
         first_obs_frame = int(frames_arr[0])
 
         early_all_compact = [
@@ -386,13 +471,13 @@ def refine_dispersal_segments(
             for i in range(len(rads))
             if int(frames_arr[i]) <= start + early_cutoff_frames
             and int(nobs_arr[i]) == len(mids)
-            and float(vals_arr[i]) <= eff_cluster_radius_px
+            and (float(vals_arr[i]) <= eff_cluster_radius_px or bool(conn_arr[i]))
         ]
         early_any_compact = [
             i
             for i in range(len(rads))
             if int(frames_arr[i]) <= start + early_cutoff_frames
-            and float(vals_arr[i]) <= eff_cluster_radius_px
+            and (float(vals_arr[i]) <= eff_cluster_radius_px or bool(conn_arr[i]))
         ]
         if early_all_compact or early_any_compact:
             cand_compact = early_all_compact if early_all_compact else early_any_compact
@@ -402,7 +487,7 @@ def refine_dispersal_segments(
                     i
                     for i in range(len(rads))
                     if int(nobs_arr[i]) == len(mids)
-                    and float(vals_arr[i]) <= eff_cluster_radius_px
+                    and (float(vals_arr[i]) <= eff_cluster_radius_px or bool(conn_arr[i]))
                 ]
                 origin_rad = float(
                     min(vals_arr[i] for i in all_compact[: max(1, len(early_all_compact) + 30)])
@@ -411,9 +496,13 @@ def refine_dispersal_segments(
                 origin_rad = float(min(vals_arr[i] for i in cand_compact))
         else:
             pre_all_compact = [
-                r[2] for r in pre_rads if r[1] == len(mids) and r[2] <= eff_cluster_radius_px
+                r[2]
+                for r in pre_rads
+                if r[1] == len(mids) and (r[2] <= eff_cluster_radius_px or r[3])
             ]
-            pre_any_compact = [r[2] for r in pre_rads if r[2] <= eff_cluster_radius_px]
+            pre_any_compact = [
+                r[2] for r in pre_rads if (r[2] <= eff_cluster_radius_px or r[3])
+            ]
             if pre_all_compact or pre_any_compact:
                 origin_rad = float(min(pre_all_compact if pre_all_compact else pre_any_compact))
                 new_s = start if (first_obs_frame - start) <= snap_gap_frames else first_obs_frame
@@ -422,10 +511,12 @@ def refine_dispersal_segments(
                     i
                     for i in range(len(rads))
                     if int(nobs_arr[i]) == len(mids)
-                    and float(vals_arr[i]) <= eff_cluster_radius_px
+                    and (float(vals_arr[i]) <= eff_cluster_radius_px or bool(conn_arr[i]))
                 ]
                 any_compact = [
-                    i for i in range(len(rads)) if float(vals_arr[i]) <= eff_cluster_radius_px
+                    i
+                    for i in range(len(rads))
+                    if (float(vals_arr[i]) <= eff_cluster_radius_px or bool(conn_arr[i]))
                 ]
                 chosen = all_compact if all_compact else any_compact
                 if not chosen:

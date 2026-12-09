@@ -215,9 +215,10 @@ def test_comparison_server_case_insensitive_and_preloaded_html(iso_gloco_server:
         assert "0580160ac4fa7d99b838c7ce" in html
 
     # 2. Case-insensitive lowercase original video routes
+    suffix = "?raw=1" if DEFAULT_DATASET_DIR.is_dir() else "?annotated=1"
     iso_clip = next(c for c in eval_data["per_clip_results"] if c["ground_truth_behavior"] == "Isolation")
     iso_id = iso_clip["clip_id"]
-    lower_iso_url = f"{base_url}/api/video/original/isolation/{iso_id}?raw=1"
+    lower_iso_url = f"{base_url}/api/video/original/isolation/{iso_id}{suffix}"
     req = urllib.request.Request(lower_iso_url, headers={"Range": "bytes=0-511"})
     with urllib.request.urlopen(req) as resp:
         assert resp.status == 206
@@ -225,7 +226,7 @@ def test_comparison_server_case_insensitive_and_preloaded_html(iso_gloco_server:
 
     gloco_clip = next(c for c in eval_data["per_clip_results"] if c["ground_truth_behavior"] == "Group locomotion")
     gloco_id = gloco_clip["clip_id"]
-    lower_gloco_url = f"{base_url}/api/video/original/group_locomotion/{gloco_id}?raw=1"
+    lower_gloco_url = f"{base_url}/api/video/original/group_locomotion/{gloco_id}{suffix}"
     req = urllib.request.Request(lower_gloco_url, headers={"Range": "bytes=0-511"})
     with urllib.request.urlopen(req) as resp:
         assert resp.status == 206

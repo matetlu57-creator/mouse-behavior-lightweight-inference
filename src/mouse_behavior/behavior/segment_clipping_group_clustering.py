@@ -53,10 +53,6 @@ def _sc_occluded_members_verified(
     if not len(pile_rel):
         return False
     pile_idx = low + pile_rel
-    pile_centers = np.array(
-        [c_full[idx, o_full[idx]].mean(axis=0) for idx in pile_idx],
-        dtype=float,
-    )
     search_lo = max(0, low - lookback_frames)
     edge_limit = env_cm + 5.0
     from mouse_behavior.evaluation.screening_signals import runs
@@ -75,11 +71,13 @@ def _sc_occluded_members_verified(
             others = o_full[last_t].copy()
             others[col] = False
             if others.any():
-                ref = c_full[last_t, others].mean(axis=0)
+                min_dist = float(np.min(np.linalg.norm(c_full[last_t, others] - c_full[last_t, col], axis=1)))
             else:
                 nearest_pos = int(np.argmin(np.abs(pile_idx - last_t)))
-                ref = pile_centers[nearest_pos]
-            if float(np.linalg.norm(c_full[last_t, col] - ref)) > edge_limit:
+                f_ref = int(pile_idx[nearest_pos])
+                ref_pts = c_full[f_ref, o_full[f_ref]]
+                min_dist = float(np.min(np.linalg.norm(ref_pts - c_full[last_t, col], axis=1))) if len(ref_pts) else float("inf")
+            if min_dist > edge_limit:
                 return False
             if gap_hi < len(o_full) and o_full[gap_hi, col]:
                 if float(np.linalg.norm(c_full[gap_hi, col] - c_full[last_t, col])) > neighbor_cm:
@@ -136,11 +134,7 @@ def _has_preexisting_scene_cluster_veto(
         comps: list[tuple[int, ...]] = []
         for comp in _components(adj, np.ones(len(tids), dtype=bool)):
             if len(comp) >= 3:
-                c_pts = arr[list(comp)]
-                rad = float(np.linalg.norm(c_pts - c_pts.mean(axis=0), axis=1).max())
-                env = float(neighbor_distance_cm) * (1.0 + 0.20 * max(0, len(comp) - 3))
-                if rad <= env:
-                    comps.append(tuple(tids[i] for i in comp))
+                comps.append(tuple(tids[i] for i in comp))
         frame_comps[fn] = tuple(comps)
 
     pre_frames = [fn for fn in range(pre_lo, onset_frame) if frame_obs_count.get(fn, 0) >= 3]
@@ -399,32 +393,36 @@ def refine_social_clustering_segments(
         all_obs = obs_cnt == k
         rad_all = np.full(n, np.nan, dtype=float)
         rad_vis = np.full(n, np.nan, dtype=float)
+        conn_all = np.zeros(n, dtype=bool)
         occ_connected = np.zeros(n, dtype=bool)
+        occ_edge_limit = float(neighbor_distance_cm) * 1.15
         for idx in range(n):
             if obs_cnt[idx] >= 2:
                 obs_cols = np.flatnonzero(o_in[idx])
                 pts = c_in[idx, obs_cols]
                 rad = float(np.max(np.linalg.norm(pts - pts.mean(axis=0), axis=1)))
                 rad_vis[idx] = rad
+                pmat = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)
                 if all_obs[idx]:
                     rad_all[idx] = rad
-                if rad <= env_cm:
-                    pmat = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)
-                    adj = pmat <= occ_edge_limit + 1e-9
-                    np.fill_diagonal(adj, False)
-                    occ_connected[idx] = len(_components(adj, np.ones(len(obs_cols), dtype=bool))) == 1
+                    adj_all = pmat <= float(neighbor_distance_cm) + 1e-9
+                    np.fill_diagonal(adj_all, False)
+                    conn_all[idx] = len(_components(adj_all, np.ones(len(obs_cols), dtype=bool))) == 1
+                adj = pmat <= occ_edge_limit + 1e-9
+                np.fill_diagonal(adj, False)
+                occ_connected[idx] = len(_components(adj, np.ones(len(obs_cols), dtype=bool))) == 1
 
-        dense_all = all_obs & (rad_all <= env_cm)
-        occ_dense = (obs_cnt >= 2) & (rad_vis <= env_cm) & occ_connected
+        dense_all = all_obs & ((rad_all <= env_cm) | conn_all)
+        occ_dense = (obs_cnt >= 2) & ((rad_vis <= env_cm) | occ_connected)
         occ_max = max(2, int(round(0.5 * fps))) if k >= 4 else max(1, int(round(0.2 * fps)))
 
         dense_env = dense_all.copy()
         edges = np.diff(np.r_[False, ~dense_all, False].astype(np.int8))
         for low, high in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
             if low > 0 and high < n and (high - low) <= occ_max:
-                measured_wide = np.any(all_obs[low:high] & (rad_all[low:high] > env_cm))
+                measured_wide = np.any(all_obs[low:high] & ~((rad_all[low:high] <= env_cm) | conn_all[low:high]))
                 vis_ok = np.all(
-                    np.where(obs_cnt[low:high] >= 2, rad_vis[low:high] <= env_cm * 1.15, True)
+                    np.where(obs_cnt[low:high] >= 2, (rad_vis[low:high] <= env_cm * 1.15) | occ_connected[low:high], True)
                 )
                 if not measured_wide and vis_ok:
                     dense_env[low:high] = True

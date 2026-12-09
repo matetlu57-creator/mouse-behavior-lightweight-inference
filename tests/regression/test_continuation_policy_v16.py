@@ -56,7 +56,7 @@ def test_offline_posture_screen_requires_explicit_opt_in(monkeypatch):
 
 def _unreviewed_result(centers, valid, fps, **kwargs):
     return IndividualRuleResult({
-        "stationary": np.zeros_like(valid), "locomotion": np.zeros_like(valid),
+        "stationary": np.zeros_like(valid), "moving": np.zeros_like(valid),
         "grooming": np.ones_like(valid), "rearing": np.ones_like(valid),
     }, {})
 
@@ -70,7 +70,7 @@ def test_export_prediction_rejects_positive_unreviewed_posture_evidence(monkeypa
         assert all(row[name] == 0.0 for row in result["identity_scores"].values())
 
 
-@pytest.mark.parametrize("subset", [None, ("locomotion", "stationary", "grooming", "rearing"), ("grooming",)])
+@pytest.mark.parametrize("subset", [None, ("moving", "stationary", "grooming", "rearing"), ("grooming",)])
 def test_ranker_never_seeds_or_promotes_suspended_posture(monkeypatch, subset):
     monkeypatch.setattr(individual_rules, "individual_rule_masks", _unreviewed_result)
     monkeypatch.setattr(prediction, "individual_rule_masks", _unreviewed_result)

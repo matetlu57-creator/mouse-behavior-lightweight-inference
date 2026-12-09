@@ -622,7 +622,7 @@ def test_parallel_context_cores_are_bitexact_with_real_positive_chase_roles_and_
         for frame in range(count):
             detections = []
             if not 90 <= frame < 94:
-                for track, delay in ((100, .3), (101, 0.)):
+                for track, delay in ((100, .15), (101, 0.)):
                     time = frame / fps - delay
                     center = np.array([50 + 60 * min(time, 2), 50 + 60 * max(time - 2, 0)])
                     direction = np.array([1., 0.]) if time < 2 else np.array([0., 1.])

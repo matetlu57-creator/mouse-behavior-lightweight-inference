@@ -12,6 +12,34 @@ from .group_heuristic_config import GroupHeuristicConfig
 from .screening_signals import runs
 
 
+def _connected_by_distance(
+    safe_centers: np.ndarray,
+    observed: np.ndarray,
+    edge_limit: float,
+) -> np.ndarray:
+    """Return True per frame where observed members (>=2) form one connected graph."""
+    n_frames, n_members, _ = safe_centers.shape
+    obs_cnt = observed.sum(axis=1)
+    out = np.zeros(n_frames, dtype=bool)
+    sel = np.flatnonzero(obs_cnt >= 2)
+    if not len(sel):
+        return out
+    pts = safe_centers[sel]
+    obs_s = observed[sel]
+    diffs = pts[:, :, None, :] - pts[:, None, :, :]
+    pair_ok = (
+        obs_s[:, :, None] & obs_s[:, None, :]
+        & (np.sum(diffs * diffs, axis=3) <= edge_limit * edge_limit + 1e-9)
+    )
+    reach = pair_ok.astype(np.int8)
+    steps_needed = max(1, int(np.ceil(np.log2(max(n_members, 2)))))
+    for _ in range(steps_needed):
+        reach = ((reach @ reach) > 0).astype(np.int8)
+    first_obs = np.argmax(obs_s, axis=1)
+    out[sel] = (reach[np.arange(len(sel)), first_obs].astype(bool) == obs_s).all(axis=1)
+    return out
+
+
 def _unknown_envelope(state, observed, fps, maximum_gap_s):
     envelope = state.copy()
     for low, high in runs(~state):
@@ -39,7 +67,6 @@ def _occluded_members_verified(
     pile_valid_idx = np.flatnonzero(occ_dense[low:high] & (obs_cnt[low:high] >= 2)) + low
     if not len(pile_valid_idx):
         return False
-    pile_centers = safe_centers[pile_valid_idx].sum(axis=1) / obs_cnt[pile_valid_idx, None]
     search_lo = max(0, low - lookback)
     edge_limit = env_cm + 5.0
     for col in range(observed.shape[1]):
@@ -56,11 +83,13 @@ def _occluded_members_verified(
             others_mask = observed[last_t].copy()
             others_mask[col] = False
             if others_mask.any():
-                ref = safe_centers[last_t, others_mask].mean(axis=0)
+                min_dist = float(np.min(np.linalg.norm(safe_centers[last_t, others_mask] - safe_centers[last_t, col], axis=1)))
             else:
                 nearest_pos = int(np.argmin(np.abs(pile_valid_idx - last_t)))
-                ref = pile_centers[nearest_pos]
-            if float(np.linalg.norm(safe_centers[last_t, col] - ref)) > edge_limit:
+                f_ref = int(pile_valid_idx[nearest_pos])
+                ref_pts = safe_centers[f_ref, observed[f_ref]]
+                min_dist = float(np.min(np.linalg.norm(ref_pts - safe_centers[last_t, col], axis=1))) if len(ref_pts) else float("inf")
+            if min_dist > edge_limit:
                 return False
     return True
 
@@ -87,10 +116,10 @@ def formation_masks(centers, observed, compact, fps, config: GroupHeuristicConfi
     mean_all = safe_centers.sum(axis=1) / np.maximum(obs_cnt[:, None], 1)
     dist_to_mean = np.linalg.norm(safe_centers - mean_all[:, None], axis=2)
     dist_masked = np.where(observed, dist_to_mean, 0.0)
-    radius = dist_masked.max(axis=1)
     obs_rad = np.where(obs_cnt >= 2, dist_masked.max(axis=1), np.inf)
 
-    dense = compact & known & (radius <= env_cm)
+    chain_connected = _connected_by_distance(safe_centers, observed, float(neighbor_cm) * 1.5)
+    dense = compact & known & ((obs_rad <= env_cm) | chain_connected)
     minimum = max(1, int(np.ceil(config.clustering_final_stability_s * fps - 1e-9)))
     state_envelope = _unknown_envelope(dense, known, fps, config.clustering_unknown_gap_s)
     episodes = [(low, high) for low, high in runs(state_envelope)
@@ -99,26 +128,16 @@ def formation_masks(centers, observed, compact, fps, config: GroupHeuristicConfi
 
     output, support = legacy_mask.copy(), legacy_motion.copy()
 
-    # Vectorized bounded occlusion-tolerant dense check (k >= 3): >=2 observed connected & <= env_cm.
+    # Vectorized bounded occlusion-tolerant connected-region check (k >= 3):
+    # >=2 observed members forming one connected region without centroid-circle truncation.
     obs2 = obs_cnt >= 2
     occ_dense = dense.copy()
-    occ_edge_limit = max(neighbor_cm * 1.35, env_cm)
-    partial_sel = np.flatnonzero(obs2 & (obs_rad <= env_cm) & ~known)
+    occ_edge_limit = float(neighbor_cm) * 1.15
+    partial_sel = np.flatnonzero(obs2 & ~known)
     if len(partial_sel):
-        pts = safe_centers[partial_sel]
-        obs_s = observed[partial_sel]
-        diffs = pts[:, :, None, :] - pts[:, None, :, :]
-        pair_ok = (
-            obs_s[:, :, None] & obs_s[:, None, :]
-            & (np.sum(diffs * diffs, axis=3) <= occ_edge_limit * occ_edge_limit + 1e-9)
+        occ_dense[partial_sel] = _connected_by_distance(
+            safe_centers[partial_sel], observed[partial_sel], occ_edge_limit,
         )
-        reach = pair_ok.astype(np.int8)
-        steps_needed = max(1, int(np.ceil(np.log2(max(n_members, 2)))))
-        for _ in range(steps_needed):
-            reach = ((reach @ reach) > 0).astype(np.int8)
-        first_obs = np.argmax(obs_s, axis=1)
-        connected = (reach[np.arange(len(partial_sel)), first_obs].astype(bool) == obs_s).all(axis=1)
-        occ_dense[partial_sel] = connected
 
     occ_env = _unknown_envelope(occ_dense, obs_cnt > 0, fps, config.clustering_unknown_gap_s)
     occ_episodes = [(low, high) for low, high in runs(occ_env)

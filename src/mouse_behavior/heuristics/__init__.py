@@ -55,6 +55,7 @@ __all__ = [
     "refine_huddle_segments",
     "refine_isolation_segments",
     "refine_locomotion_segments",
+    "refine_moving_segments",
     "refine_rearing_segments",
     "refine_social_clustering_segments",
     "refine_static_segments",
@@ -214,6 +215,10 @@ _EXPORT_SOURCES: dict[str, tuple[str, str]] = {
     "refine_static_segments": (
         "mouse_behavior.behavior.segment_clipping_individual",
         "refine_static_segments",
+    ),
+    "refine_moving_segments": (
+        "mouse_behavior.behavior.segment_clipping_individual",
+        "refine_moving_segments",
     ),
     "refine_locomotion_segments": (
         "mouse_behavior.behavior.segment_clipping_individual",

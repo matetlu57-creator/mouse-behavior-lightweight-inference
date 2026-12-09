@@ -720,8 +720,20 @@ def refine_chasing_segments(
     max_jump_speed_cm_s: float = 280.0,
     max_gap_frames: int | None = None,
     max_dropout_fraction: float = 0.35,
+    require_prior_proximity: bool = True,
+    onset_lookback_s: float = 2.0,
+    onset_grace_s: float = 0.30,
+    max_onset_separation_cm: float = 11.5,
+    max_onset_box_gap_cm: float = 1.5,
+    max_onset_endpoint_cm: float = 4.0,
 ) -> list[dict[str, Any]]:
-    """Fine-crop fast (>0.7s) trail-locked, direction-aligned Chasing segments with roles."""
+    """Fine-crop fast (>0.7s) trail-locked, direction-aligned Chasing segments with roles.
+
+    Requires close contact, attack clinch, or tight proximity within
+    ``[-onset_lookback_s, +onset_grace_s]`` of pursuit onset so two distant
+    mice running in the same direction without prior interaction are rejected
+    or trimmed to start after close proximity.
+    """
     fps = _resolve_fps(binding)
     params = _resolve_parameters(binding, parameters)
     policy_req_s = float(resolve_duration_policy("chasing", parameters=params).required_s)
@@ -746,7 +758,9 @@ def refine_chasing_segments(
             continue
 
         mid_a, mid_b = mids[0], mids[1]
-        lookback = int(round(1.5 * fps))
+        onset_lb_frames = max(1, int(round(float(onset_lookback_s) * fps)))
+        onset_gr_frames = max(1, int(round(float(onset_grace_s) * fps)))
+        lookback = max(int(round(1.5 * fps)), onset_lb_frames)
         lookforward = int(round(1.5 * fps))
         scan_s = max(0, start - lookback)
         scan_e = min(int(frame_count), end + lookforward) if frame_count is not None else end + lookforward
@@ -770,6 +784,9 @@ def refine_chasing_segments(
         kp_a: dict[int, np.ndarray | None] = kin["kp_a"]
         kp_b: dict[int, np.ndarray | None] = kin["kp_b"]
         dist_cm: dict[int, float] = kin["dist_cm"]
+        box_gap_cm: dict[int, float] = kin["box_gap_cm"]
+        iou_map: dict[int, float] = kin["iou_map"]
+        single_obs: dict[int, bool] = kin["single_obs"]
         vel_a: dict[int, np.ndarray] = kin["vel_a"]
         vel_b: dict[int, np.ndarray] = kin["vel_b"]
         sm_a: dict[int, float] = kin["sm_a"]
@@ -780,6 +797,52 @@ def refine_chasing_segments(
         intervening_flag: dict[int, bool] = kin["intervening_flag"]
         crowd_flag: dict[int, bool] = kin["crowd_flag"]
         others_map: dict[int, list[np.ndarray]] = kin["others_map"]
+
+        def _frame_min_endpoint_cm(fn: int) -> float:
+            ka = kp_a.get(fn)
+            kb = kp_b.get(fn)
+            if ka is None or kb is None:
+                return float("inf")
+            best_ep = float("inf")
+            for src, dst in ((ka, kb), (kb, ka)):
+                if len(src) < 1 or not np.isfinite(src[0, :2]).all():
+                    continue
+                nose = src[0, :2]
+                for idx_pt in (0, 1, 2, 3, 6):
+                    if idx_pt < len(dst) and np.isfinite(dst[idx_pt, :2]).all():
+                        d_ep = float(math.hypot(float(nose[0] - dst[idx_pt, 0]), float(nose[1] - dst[idx_pt, 1]))) * cm_per_px
+                        if d_ep < best_ep:
+                            best_ep = d_ep
+            return best_ep
+
+        def _prior_proximity_stats(ts: int, te: int) -> tuple[bool, float, float]:
+            pre_lo = max(scan_s, ts - onset_lb_frames)
+            pre_hi = min(te, ts + onset_gr_frames)
+            min_d = float("inf")
+            min_bg = float("inf")
+            prox_ok = False
+            for fn in range(pre_lo, pre_hi):
+                if single_obs.get(fn, False):
+                    prox_ok = True
+                if not co_obs.get(fn, False):
+                    continue
+                d_fn = dist_cm.get(fn)
+                if d_fn is not None:
+                    if d_fn < min_d:
+                        min_d = float(d_fn)
+                    if d_fn <= float(max_onset_separation_cm) + 1e-9:
+                        prox_ok = True
+                bg_fn = box_gap_cm.get(fn)
+                if bg_fn is not None:
+                    if bg_fn < min_bg:
+                        min_bg = float(bg_fn)
+                    if bg_fn <= float(max_onset_box_gap_cm) + 1e-9:
+                        prox_ok = True
+                if iou_map.get(fn, 0.0) > 0.0:
+                    prox_ok = True
+                if not prox_ok and _frame_min_endpoint_cm(fn) <= float(max_onset_endpoint_cm) + 1e-9:
+                    prox_ok = True
+            return prox_ok, min_d, min_bg
 
         def _trail_error_med(
             fol_map: Mapping[int, np.ndarray | None],
@@ -981,6 +1044,9 @@ def refine_chasing_segments(
             vel_aligned_frac = sum(1 for v in cvs if v >= vel_aligned_frame_cos) / max(1, len(cvs))
             mean_cp = float(np.mean(cps))
             p25_cp = float(np.percentile(cps, 25))
+            onset_prox_ok, onset_min_d, onset_min_bg = _prior_proximity_stats(ts, te)
+            if require_prior_proximity and not onset_prox_ok:
+                return None
             if not (
                 max_d <= max_separation_cm
                 and med_d <= max_median_separation_cm
@@ -1106,10 +1172,15 @@ def refine_chasing_segments(
                 "p25_cp": p25_cp,
                 "body_heading_cos": body_heading_cos,
                 "min_net": min_net,
+                "onset_prox_ok": onset_prox_ok,
+                "onset_min_d": onset_min_d,
+                "onset_min_bg": onset_min_bg,
             }
 
         def _passes_chase(m: Mapping[str, Any] | None) -> bool:
             if m is None:
+                return False
+            if require_prior_proximity and not bool(m.get("onset_prox_ok", False)):
                 return False
             bcos = m.get("body_heading_cos")
             return bool(
@@ -1139,7 +1210,8 @@ def refine_chasing_segments(
             fol_run = _determine_follower(range(cs, ce))
             while ce - cs > req_frames:
                 _, spf, spl, cv, cp, jump_ok = _frame_kin(cs, fol_a=fol_run)
-                if not jump_ok or not co_obs.get(cs, False) or spf < 28.0 or spl < 28.0 or cv < 0.72 or cp < 0.65:
+                prox_at_cs = (not require_prior_proximity) or _prior_proximity_stats(cs, ce)[0]
+                if not jump_ok or not co_obs.get(cs, False) or spf < 28.0 or spl < 28.0 or cv < 0.72 or cp < 0.65 or not prox_at_cs:
                     cs += 1
                 else:
                     break
@@ -1244,6 +1316,10 @@ def refine_chasing_segments(
             bcos = m.get("body_heading_cos")
             cropped["chase_body_heading_cos"] = round(float(bcos), 3) if bcos is not None else None
             cropped["chase_min_net_disp_cm"] = round(float(m["min_net"]), 2)
+            onset_md = m.get("onset_min_d")
+            onset_mbg = m.get("onset_min_bg")
+            cropped["chase_onset_min_dist_cm"] = round(float(onset_md), 2) if onset_md is not None and math.isfinite(float(onset_md)) else None
+            cropped["chase_onset_min_box_gap_cm"] = round(float(onset_mbg), 2) if onset_mbg is not None and math.isfinite(float(onset_mbg)) else None
             return True
 
         finalized = _finalize_pair_candidate(
@@ -1588,6 +1664,11 @@ def discover_id_switch_chasing_candidates(
     min_pursuit_cos: float = 0.78,
     min_pursuit_p25_cos: float = 0.65,
     max_trailing_bystander_fraction: float = 0.35,
+    require_prior_proximity: bool = True,
+    onset_lookback_s: float = 2.0,
+    onset_grace_s: float = 0.30,
+    max_onset_separation_cm: float = 11.5,
+    max_onset_box_gap_cm: float = 1.5,
     _index: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Discover >0.7s fast aligned pursuit bouts spanning YOLO ID switches without relabeling raw IDs."""
@@ -1730,7 +1811,59 @@ def discover_id_switch_chasing_candidates(
 
     out: list[dict[str, Any]] = []
     min_req_frames = max(2, int(np.floor(eff_req_s * fps + 1e-9)) + 1)
+    onset_lb_frames = max(1, int(round(float(onset_lookback_s) * fps)))
+    onset_gr_frames = max(1, int(round(float(onset_grace_s) * fps)))
+
+    def _idsw_prior_proximity_ok(chain_slice: Sequence[HitTuple]) -> bool:
+        if not require_prior_proximity or not chain_slice:
+            return True
+        ts_c = int(chain_slice[0][0])
+        te_c = int(chain_slice[-1][0]) + 1
+        och, old = int(chain_slice[0][1]), int(chain_slice[0][2])
+        ox, oy = float(chain_slice[0][3]), float(chain_slice[0][4])
+        pre_lo = max(all_frames[0], ts_c - onset_lb_frames)
+        pre_hi = min(te_c, ts_c + onset_gr_frames)
+        # Check direct onset pair or close pair / merged clinch box near onset site
+        for fn in range(pre_lo, pre_hi):
+            fd = fmap.get(fn)
+            if not fd:
+                continue
+            if och in fd and old in fd:
+                p1, p2 = fd[och], fd[old]
+                if math.hypot(p1[0] - p2[0], p1[1] - p2[1]) * cm_per_px <= float(max_onset_separation_cm) + 1e-9:
+                    return True
+                dx = max(0.0, p1[2] - p2[4], p2[2] - p1[4])
+                dy = max(0.0, p1[3] - p2[5], p2[3] - p1[5])
+                if math.hypot(dx, dy) * cm_per_px <= float(max_onset_box_gap_cm) + 1e-9:
+                    return True
+            # Also check clinch/merged box or tight pair near the onset position (for ID-switched attack breakout)
+            near_ids = [
+                (tid, pv) for tid, pv in fd.items()
+                if math.hypot(pv[0] - ox, pv[1] - oy) * cm_per_px <= 15.0
+            ]
+            for _, pv in near_ids:
+                if pv[6] >= 2.0 * med_area:
+                    return True
+            for ii in range(len(near_ids)):
+                p1 = near_ids[ii][1]
+                for jj in range(ii + 1, len(near_ids)):
+                    p2 = near_ids[jj][1]
+                    if math.hypot(p1[0] - p2[0], p1[1] - p2[1]) * cm_per_px <= float(max_onset_separation_cm) + 1e-9:
+                        return True
+                    dx = max(0.0, p1[2] - p2[4], p2[2] - p1[4])
+                    dy = max(0.0, p1[3] - p2[5], p2[3] - p1[5])
+                    if math.hypot(dx, dy) * cm_per_px <= float(max_onset_box_gap_cm) + 1e-9:
+                        return True
+        return False
+
     for chain in finished_chains:
+        if require_prior_proximity:
+            start_idx = 0
+            while start_idx < len(chain) and not _idsw_prior_proximity_ok(chain[start_idx:]):
+                start_idx += 1
+            if start_idx >= len(chain):
+                continue
+            chain = chain[start_idx:]
         ts = int(chain[0][0])
         te = int(chain[-1][0]) + 1
         span = te - ts

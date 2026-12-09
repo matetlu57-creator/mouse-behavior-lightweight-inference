@@ -92,7 +92,7 @@ python -m pytest -q tests/unit/test_segment_clipping_upgrade.py tests/unit/test_
 | 层级 | 中文名 | 展示名 (`behavior`) | 规范名 (`canonical_behavior`) | 最少参与鼠数 | 最短时长门控 | 最长时长上限 | 有向角色 (`initiator_role -> target_role`) | 默认数量限制 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 个体 | 静止 | `Static` | `stationary` | 1 | `>= 1.0 s` | 无上限 | 无 (N/A) | 无上限 (`None`) |
-| 个体 | 移动 | `Locomotion` | `locomotion` | 1 | `>= 0.5 s` | 无上限 | 无 (N/A) | 无上限 (`None`) |
+| 个体 | 移动 | `Moving` | `moving` | 1 | `>= 0.5 s` | 无上限 | 无 (N/A) | 无上限 (`None`) |
 | 个体 | 理毛 | `Grooming` | `grooming` | 1 | `>= 0.3 s` | 无上限 | 无 (N/A) | 无上限 (`None`) |
 | 个体 | 站立 | `Rearing` | `rearing` | 1 | `>= 0.5 s` | 无上限 | 无 (N/A) | 无上限 (`None`) |
 | 社交 | 接近 | `Approach` | `approach` | 2 | `>= 1.0 s` | 无上限 | `Approaching -> Approached` | 无上限 (`None`) |
@@ -240,7 +240,7 @@ from mouse_behavior.heuristics import (
 ```
 
 各层核心函数签名与职责：
-- **个体层（4 类）**：`individual_rule_masks(centers_cm, valid, fps, keypoints_cm=..., boxes_cm=..., reference_body_cm=7.918, config=DEFAULT_INDIVIDUAL_HEURISTIC_CONFIG)` 返回包含 `locomotion`、`static`、`grooming`、`rearing` 布尔掩码与诊断的结果对象。
+- **个体层（4 类）**：`individual_rule_masks(centers_cm, valid, fps, keypoints_cm=..., boxes_cm=..., reference_body_cm=7.918, config=DEFAULT_INDIVIDUAL_HEURISTIC_CONFIG)` 返回包含 `moving`、`stationary`、`grooming`、`rearing` 布尔掩码与诊断的结果对象。
 - **社交/双鼠层（6 类）**：`pair_rule_masks(features, params, social_config=DEFAULT_SOCIAL_HEURISTIC_CONFIG, roles=role_dict)` 返回 `approach`、`attack`、`chase`、`nose_head_contact`、`nose_tail_contact`、`together` 的帧边掩码，并向 `roles` 写入有向 `*_actor` / `*_target` 数组。
 - **群体层（5 类）**：
   - `group_rule_candidates(features, params, proposals=(), config=DEFAULT_GROUP_HEURISTIC_CONFIG)` 返回 `huddle`、`social_clustering`、`group_locomotion`、`dispersal` 候选过程。
@@ -256,7 +256,7 @@ from mouse_behavior.heuristics import (
 裁剪模块以 [`mouse_behavior.behavior.segment_clipping`](../src/mouse_behavior/behavior/segment_clipping.py) 和统一门面 [`mouse_behavior.heuristics`](../src/mouse_behavior/heuristics/__init__.py) 对外暴露，内部按职责分为：
 
 - 公共基础设施与策略表：[`segment_clipping_common.py`](../src/mouse_behavior/behavior/segment_clipping_common.py)（`InMemoryTrackStore`、`MIN_CLIP_DURATION_S_BY_BEHAVIOR`、`MAX_DURATION_S_BY_BEHAVIOR`、`qualify_clip_duration`、`endpoints_fully_observed`）
-- 个体行为精修裁剪：[`segment_clipping_individual.py`](../src/mouse_behavior/behavior/segment_clipping_individual.py)（`refine_static_segments`、`refine_locomotion_segments`、`refine_grooming_segments`、`refine_rearing_segments`）
+- 个体行为精修裁剪：[`segment_clipping_individual.py`](../src/mouse_behavior/behavior/segment_clipping_individual.py)（`refine_static_segments`、`refine_moving_segments`、`refine_grooming_segments`、`refine_rearing_segments`）
 - 社交行为精修裁剪（三子模块 + 兼容门面 [`segment_clipping_social.py`](../src/mouse_behavior/behavior/segment_clipping_social.py)）：
   - [`segment_clipping_social_approach.py`](../src/mouse_behavior/behavior/segment_clipping_social_approach.py)：`refine_approach_segments`（远距离接近至包框初触补全、群聚剔除、方向性终验、角色归因）
   - [`segment_clipping_social_attack_chasing.py`](../src/mouse_behavior/behavior/segment_clipping_social_attack_chasing.py)：`refine_attack_segments`、`discover_fight_ball_attack_episodes`、`refine_chasing_segments`、`discover_fast_chasing_candidates`、`discover_id_switch_chasing_candidates`（滚球打斗/高速直线及折返追逐/ID 跳变追逐恢复）

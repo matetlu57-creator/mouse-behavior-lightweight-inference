@@ -167,9 +167,9 @@ def screen_record(record: SampleRecord, features: ExportedFeatures, params: Heur
     slots = [lookup[track] for track in ids]
     if record.behavior in {"Following", "Avoiding"}:
         return [], "behavior_suspended_by_current_rules"
-    unchanged = {"Walking", "Running", "Group locomotion", "Dispersal", "Isolation", "Huddling"}
+    unchanged = {"Walking", "Running", "Locomotion", "Moving", "Group locomotion", "Dispersal", "Isolation", "Huddling"}
     if record.behavior in unchanged:
-        label = "Locomotion" if record.behavior in {"Walking", "Running"} else record.behavior
+        label = "Moving" if record.behavior in {"Walking", "Running", "Locomotion", "Moving"} else record.behavior
         return [SegmentCandidate(label, ids, 0, record.frame_count,
                                  "unchanged_semantics_full_clip", "original_label_preserved")], "preserved"
     evidence = predict_features(features, params, temporal_only=True)
@@ -182,7 +182,7 @@ def screen_record(record: SampleRecord, features: ExportedFeatures, params: Heur
         mask = individual["stationary"][:, slots[0]].copy()
         for reviewed in audit_rows:
             if (int(reviewed["track_id"]) == ids[0] and reviewed.get("decision") == "confirmed"
-                    and reviewed.get("observed_behavior") in {"grooming", "rearing", "locomotion"}):
+                    and reviewed.get("observed_behavior") in {"grooming", "rearing", "moving", "locomotion"}):
                 mask[int(reviewed["start_frame"]):int(reviewed["end_frame"])] = False
         minimum = params.stationary_min_duration_s
         extras = _posture_candidates(features, evidence,

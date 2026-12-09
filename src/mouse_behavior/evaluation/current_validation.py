@@ -119,7 +119,7 @@ def prepare_individual_rows(
     checked_files = 0
     scale_drift: dict[str, list[str]] = {}
     for entry in entries:
-        if entry.get("behavior") not in {"Locomotion", "Static", "Grooming", "Rearing"}:
+        if entry.get("behavior") not in {"Moving", "Locomotion", "Static", "Grooming", "Rearing"}:
             continue
         canonical = LABEL_TO_CANONICAL.get(entry["behavior"])
         if canonical not in INDIVIDUAL_BEHAVIORS:

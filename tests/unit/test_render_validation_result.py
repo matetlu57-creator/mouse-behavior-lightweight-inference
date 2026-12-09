@@ -129,8 +129,8 @@ def test_auxiliary_events_cover_non_target_tracks_without_labels() -> None:
     events, summaries = _auxiliary_events_from_evidence(
         {
             "identity_scores": {
-                "5": {"stationary": 0.4, "locomotion": 0.0, "isolation": 0.0},
-                "6": {"stationary": 0.0, "locomotion": 1.2, "isolation": 0.0},
+                "5": {"stationary": 0.4, "moving": 0.0, "isolation": 0.0},
+                "6": {"stationary": 0.0, "moving": 1.2, "isolation": 0.0},
             },
             "pair_scores": {"6,7": {"together": 0.8}},
             "group_scores": {"6,7,8": {"huddle": 2.0, "social_clustering": 0.0}},
@@ -140,7 +140,7 @@ def test_auxiliary_events_cover_non_target_tracks_without_labels() -> None:
     )
 
     assert any(
-        event.get("actor_id") == 6 and event["behavior"] == "locomotion" for event in events
+        event.get("actor_id") == 6 and event["behavior"] == "moving" for event in events
     )
     assert any(
         event.get("pair_key") == "6,7" and event["behavior"] == "together" for event in events
@@ -148,7 +148,7 @@ def test_auxiliary_events_cover_non_target_tracks_without_labels() -> None:
     assert any(
         event.get("member_ids") == "6,7,8" and event["behavior"] == "huddle" for event in events
     )
-    assert any(item["ids"] == [6] and item["behavior"] == "locomotion" for item in summaries)
+    assert any(item["ids"] == [6] and item["behavior"] == "moving" for item in summaries)
 
 
 def test_frozen_trajectory_evidence_renders_auxiliary_events_without_parameter_file() -> None:
@@ -169,24 +169,24 @@ def test_frozen_trajectory_evidence_renders_auxiliary_events_without_parameter_f
     )
 
     assert any(
-        event.get("actor_id") == 6 and event["behavior"] == "locomotion" for event in events
+        event.get("actor_id") == 6 and event["behavior"] == "moving" for event in events
     )
     assert summaries[0]["ids"] == [6]
 
 
 def test_auxiliary_individual_events_use_the_four_merged_identity_score_keys() -> None:
-    # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion
+    # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Moving
     # The renderer reads every individual identity-score key, so the merged
-    # locomotion slot replaces walking/running and the disabled grooming/rearing
+    # moving slot replaces walking/running and the disabled grooming/rearing
     # slots stay renderable the moment their detectors are switched on.
     events, summaries = _auxiliary_events_from_evidence(
         {
             "identity_scores": {
-                "6": {"locomotion": 1.2, "stationary": 0.0,
+                "6": {"moving": 1.2, "stationary": 0.0,
                       "grooming": 0.0, "rearing": 0.0, "isolation": 0.0},
-                "7": {"locomotion": 0.0, "stationary": 0.0,
+                "7": {"moving": 0.0, "stationary": 0.0,
                       "grooming": 0.9, "rearing": 0.0, "isolation": 0.0},
-                "8": {"locomotion": 0.0, "stationary": 0.0,
+                "8": {"moving": 0.0, "stationary": 0.0,
                       "grooming": 0.0, "rearing": 1.1, "isolation": 0.0},
             },
             "pair_scores": {},
@@ -197,8 +197,8 @@ def test_auxiliary_individual_events_use_the_four_merged_identity_score_keys() -
     )
 
     individual = {(event.get("actor_id"), event["behavior"]) for event in events}
-    assert individual == {(6, "locomotion"), (7, "grooming"), (8, "rearing")}
-    assert {item["behavior"] for item in summaries} == {"locomotion", "grooming", "rearing"}
+    assert individual == {(6, "moving"), (7, "grooming"), (8, "rearing")}
+    assert {item["behavior"] for item in summaries} == {"moving", "grooming", "rearing"}
     # Zero-scored slots never become events, which keeps the disabled detectors silent.
     assert not any(event["behavior"] == "stationary" for event in events)
 

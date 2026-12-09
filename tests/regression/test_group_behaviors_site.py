@@ -275,11 +275,13 @@ def test_live_group_behaviors_report_and_videos() -> None:
             )
             cid = sample["clip_id"]
             enc_beh = urllib.parse.quote(beh)
-            for url in (
+            urls = [
                 f"http://127.0.0.1:{port}/api/video/cropped/{cid}",
                 f"http://127.0.0.1:{port}/api/video/original/{enc_beh}/{cid}?annotated=1",
-                f"http://127.0.0.1:{port}/api/video/original/{enc_beh}/{cid}?raw=1",
-            ):
+            ]
+            if DEFAULT_DATASET_DIR.is_dir():
+                urls.append(f"http://127.0.0.1:{port}/api/video/original/{enc_beh}/{cid}?raw=1")
+            for url in urls:
                 req = urllib.request.Request(url, headers={"Range": "bytes=0-255"})
                 with urllib.request.urlopen(req) as resp:
                     assert resp.status == 206

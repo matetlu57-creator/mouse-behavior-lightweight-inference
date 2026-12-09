@@ -3,7 +3,7 @@
 Hierarchy (Top-Down Containment):
   Layer 1 (group)      : Huddling, Social clustering, Dispersal, Group locomotion, Isolation (single-mouse target)
   Layer 2 (social)     : Attack > Chasing > Snout-head_contact > Snout-rear_contact > Approach > Together
-  Layer 3 (individual) : Grooming, Rearing, Locomotion, Static
+  Layer 3 (individual) : Grooming, Rearing, Moving, Static
 
 Rules:
 - Intra-layer mutual exclusivity:
@@ -44,7 +44,7 @@ SOCIAL_PRIORITY_ORDER: tuple[str, ...] = (
 INDIVIDUAL_PRIORITY_ORDER: tuple[str, ...] = (
     "grooming",
     "rearing",
-    "locomotion",
+    "moving",
     "stationary",
 )
 
@@ -64,7 +64,7 @@ DIRECTED_SOCIAL_BEHAVIORS: frozenset[str] = frozenset(
 )
 INDIVIDUAL_BEHAVIORS: frozenset[str] = frozenset(INDIVIDUAL_PRIORITY_ORDER)
 POSTURE_INDIVIDUAL_BEHAVIORS: frozenset[str] = frozenset({"grooming", "rearing"})
-BASE_MOTION_INDIVIDUAL_BEHAVIORS: frozenset[str] = frozenset({"locomotion", "stationary"})
+BASE_MOTION_INDIVIDUAL_BEHAVIORS: frozenset[str] = frozenset({"moving", "stationary"})
 
 BEHAVIOR_TO_LAYER: dict[str, str] = {
     **{b: LAYER_GROUP for b in GROUP_PRIORITY_ORDER},
@@ -98,7 +98,7 @@ CANONICAL_TO_DISPLAY_NAME: dict[str, str] = {
     "together": "Together",
     "grooming": "Grooming",
     "rearing": "Rearing",
-    "locomotion": "Locomotion",
+    "moving": "Moving",
     "stationary": "Static",
 }
 
@@ -150,9 +150,9 @@ _ALIAS_MAP: dict[str, str] = {
     "rearing": "rearing",
     "站立": "rearing",
     "爬墙": "rearing",
-    "locomotion": "locomotion",
-    "moving": "locomotion",
-    "移动": "locomotion",
+    "moving": "moving",
+    "locomotion": "moving",
+    "移动": "moving",
     "stationary": "stationary",
     "static": "stationary",
     "静止": "stationary",

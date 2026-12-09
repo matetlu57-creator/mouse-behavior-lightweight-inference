@@ -15,7 +15,7 @@ from mouse_behavior.visualization import behavior_packages as packages
 
 PARAMETERIZED_DURATIONS = [
     ("stationary", "stationary_min_duration_s"),
-    ("locomotion", "locomotion_min_duration_s"),
+    ("moving", "moving_min_duration_s"),
     ("huddle", "huddle_min_duration_s"),
     ("isolation", "isolation_min_duration_s"),
     ("dispersal", "dispersal_min_duration_s"),
@@ -29,7 +29,7 @@ def event(behavior, count, start=0, **extra):
 
 
 @pytest.mark.parametrize("behavior,minimum,comparator", [
-    ("stationary", 1., ">="), ("locomotion", .5, ">="), ("approach", .3, ">"),
+    ("stationary", 1., ">="), ("moving", .5, ">="), ("approach", .3, ">"),
     ("together", 1., ">="), ("attack", .15, ">="), ("chase", 1., ">="),
     ("nose_head_contact", .1, ">="), ("nose_tail_contact", .15, ">="),
     ("huddle", 5., ">="), ("social_clustering", .5, ">="),
@@ -275,7 +275,7 @@ def test_real_export_duration_payloads_and_numbered_frames(tmp_path):
     info = dict(path=str(source), sha256=packages._sha256(source), fps=fps,
                 frame_count=count, width=160, height=96)
     binding = dict(source_video=info, cache_status_sha256="synthetic", chunk_sha256={})
-    row = event("locomotion", 10, start=17)
+    row = event("moving", 10, start=17)
     full = packages.render_full_package(source, tmp_path / "full", Store(), [row], binding, {})
     rows = packages.export_packages(tmp_path / "clips", Path(full["video_path"]), Store(), [row], binding, {})
     package = Path(rows[0]["path"])

@@ -138,9 +138,15 @@ def test_combined_server_all_behaviors_streaming(combined_server: str, combined_
             assert c_resp.headers.get("Accept-Ranges") == "bytes"
             assert len(c_resp.read()) == 512
 
-        # Stream original annotated video and raw source video
+        # Stream original annotated video and (when source dataset is mounted) raw source video
         encoded_b = urllib.parse.quote(b)
-        for query in ("?annotated=1", "?raw=1"):
+        raw_available = (
+            DEFAULT_ATTACK_DIR.is_dir()
+            if b in {"Attack", "Chasing"}
+            else DEFAULT_DATASET_DIR.is_dir()
+        )
+        queries = ("?annotated=1", "?raw=1") if raw_available else ("?annotated=1",)
+        for query in queries:
             orig_url = f"{base_url}/api/video/original/{encoded_b}/{cid}{query}"
             req_orig = urllib.request.Request(orig_url, headers={"Range": "bytes=0-511"})
             with urllib.request.urlopen(req_orig) as o_resp:

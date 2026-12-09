@@ -24,7 +24,7 @@ from mouse_behavior.evaluation.review_lock import ReviewOwnershipLock
 
 
 LABELS = ('Approach', 'Attack', 'Chasing', 'Dispersal', 'Grooming', 'Rearing',
-          'Group locomotion', 'Huddling', 'Isolation', 'Locomotion', 'Snout-head_contact',
+          'Group locomotion', 'Huddling', 'Isolation', 'Moving', 'Snout-head_contact',
           'Snout-rear_contact', 'Social clustering', 'Static', 'Together')
 PAYLOADS = ('clip.mp4', 'tracks.json', 'annotation.json', 'metadata.json')
 DECISIONS = ('pending', 'approved', 'rejected', 'uncertain')
@@ -47,7 +47,7 @@ def review_catalog(rows):
                 k: window[k] for k in ('behavior', 'mouse_ids', 'start_frame', 'end_frame')}}
             review_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
             label = window['behavior'] if window else raw['behavior']
-            label = 'Locomotion' if label in {'Walking', 'Running'} else label
+            label = 'Moving' if label in {'Walking', 'Running', 'Locomotion'} else label
             cards.append({'review_id': review_id, 'source_key': source_key(raw['sample_id']),
                           'sample_id': raw['sample_id'], 'behavior': label,
                           'mouse_ids': list(window['mouse_ids'] if window else raw['mouse_ids']),
@@ -592,7 +592,7 @@ class ReviewStore:
             raise ValueError('choose actual nonnegative visual track IDs')
         if len(set(ids)) != len(ids):
             raise ValueError('target IDs must be unique')
-        single = {'Static', 'Grooming', 'Rearing', 'Locomotion', 'Isolation'}
+        single = {'Static', 'Grooming', 'Rearing', 'Moving', 'Locomotion', 'Isolation'}
         pairs = {'Approach', 'Attack', 'Chasing', 'Together', 'Snout-head_contact', 'Snout-rear_contact'}
         if (label in single and len(ids) != 1) or (label in pairs and len(ids) != 2):
             raise ValueError('individual behavior needs one ID; pair behavior needs exactly two IDs')

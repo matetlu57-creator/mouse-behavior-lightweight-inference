@@ -363,7 +363,7 @@ def test_lock_locomotion_bridges_a_pure_stationary_pause_under_one_second():
     frames = 150
     centers, valid = _locomotion_track(frames, FPS, pause=(60, 84), missing=(70, 72))
     result = individual_rule_masks(centers, valid, FPS)
-    bouts = _runs_of(result.masks["locomotion"][:, 0])
+    bouts = _runs_of(result.masks["moving"][:, 0])
     assert len(bouts) == 1, f"expected one connected bout, got {bouts}"
     assert bouts[0][0] < 60 and bouts[0][1] > 84
 
@@ -373,7 +373,7 @@ def test_lock_locomotion_pause_bridge_respects_the_one_second_ceiling():
     frames = 180
     centers, valid = _locomotion_track(frames, FPS, pause=(60, 96))
     result = individual_rule_masks(centers, valid, FPS)
-    bouts = _runs_of(result.masks["locomotion"][:, 0])
+    bouts = _runs_of(result.masks["moving"][:, 0])
     assert len(bouts) == 2, f"a 1.2 s pause was bridged: {bouts}"
 
 
@@ -392,7 +392,7 @@ def test_lock_shortened_body_length_does_not_veto_stationary():
     result = individual_rule_masks(centers, valid, FPS, keypoints_cm=keypoints)
     assert result.masks["stationary"][:, 0].any()
     assert result.masks["stationary"][40:43, 0].all(), "dropout frames not held"
-    assert not result.masks["locomotion"][:, 0].any()
+    assert not result.masks["moving"][:, 0].any()
 
 
 def test_lock_bounded_stationary_bridges_a_one_second_detection_gap():
@@ -454,7 +454,7 @@ def test_defect_ind_2_minimum_stationary_bout_survives_a_flanking_walk():
     assert result.masks["stationary"][45:75, 0].all(), (
         "a 1.0 s stationary bout between two walks was erased; "
         f"stationary={result.masks['stationary'][:, 0].sum()} "
-        f"locomotion={result.masks['locomotion'][:, 0].sum()}"
+        f"moving={result.masks['moving'][:, 0].sum()}"
     )
 
 # NOTE: an earlier draft of this module carried a DEFECT IND-4 test claiming
@@ -1262,10 +1262,10 @@ def test_defect_pol_2_parameter_defaults_match_the_shipped_config():
                     return hit
         return None
 
-    shipped = find(raw, "locomotion_stop_gap_seconds")
-    assert shipped is not None, "locomotion_stop_gap_seconds missing from default.yaml"
-    assert HeuristicParameters().locomotion_stop_gap_s == pytest.approx(float(shipped))
-    assert DEFAULT_INDIVIDUAL_CONFIG.locomotion_pause_max_s == pytest.approx(float(shipped))
+    shipped = find(raw, "moving_stop_gap_seconds")
+    assert shipped is not None, "moving_stop_gap_seconds missing from default.yaml"
+    assert HeuristicParameters().moving_stop_gap_s == pytest.approx(float(shipped))
+    assert DEFAULT_INDIVIDUAL_CONFIG.moving_pause_max_s == pytest.approx(float(shipped))
 
 
 @xfail_defect(reason="DEFECT POL-1 calibrated_rule_ranker.py:671-675 - the comment on "
@@ -1520,8 +1520,8 @@ def test_lock_individual_exclusion_order_is_grooming_rearing_locomotion_stationa
     silently reorder the waterfall."""
     source = (SRC / "behavior" / "individual_rules.py").read_text(encoding="utf-8")
     assert "& ~grooming" in source, "rearing must exclude grooming (Step 2 on ~grooming)"
-    assert "locomotion &= ~posture" in source, "locomotion must exclude posture (Step 3)"
-    assert "stationary &= ~locomotion" in source, "stationary must exclude locomotion (Step 4)"
+    assert "moving &= ~posture" in source, "moving must exclude posture (Step 3)"
+    assert "stationary &= ~moving" in source, "stationary must exclude moving (Step 4)"
     assert '_qualify(stationary & ~posture' in source, "stationary must exclude posture"
 
 

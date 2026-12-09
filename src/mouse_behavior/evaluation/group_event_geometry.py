@@ -110,15 +110,133 @@ def _geometry(f: ExportedFeatures, members: tuple[int, ...], near: np.ndarray):
     return compact, enough, observed
 
 
+def _pile_convex_hull(points: np.ndarray) -> np.ndarray:
+    """Andrew's monotone-chain CCW convex hull; returns (V, 2) including V=2 for collinear 1D chains."""
+    pts = np.asarray(points, dtype=float)
+    if pts.ndim != 2 or pts.shape[1] != 2 or len(pts) == 0:
+        return np.empty((0, 2), dtype=float)
+    finite = np.isfinite(pts).all(axis=1)
+    pts = pts[finite]
+    if len(pts) <= 2:
+        return pts.copy()
+    order = np.lexsort((pts[:, 1], pts[:, 0]))
+    pts = pts[order]
+    uniq = [pts[0]]
+    for pt in pts[1:]:
+        if abs(pt[0] - uniq[-1][0]) > 1e-9 or abs(pt[1] - uniq[-1][1]) > 1e-9:
+            uniq.append(pt)
+    if len(uniq) <= 2:
+        return np.asarray(uniq, dtype=float)
+
+    def _cross(o: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+        return float((a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]))
+
+    lower: list[np.ndarray] = []
+    for pt in uniq:
+        while len(lower) >= 2 and _cross(lower[-2], lower[-1], pt) <= 1e-12:
+            lower.pop()
+        lower.append(pt)
+    upper: list[np.ndarray] = []
+    for pt in reversed(uniq):
+        while len(upper) >= 2 and _cross(upper[-2], upper[-1], pt) <= 1e-12:
+            upper.pop()
+        upper.append(pt)
+    hull = lower[:-1] + upper[:-1]
+    if len(hull) < 2:
+        return np.asarray([uniq[0], uniq[-1]], dtype=float)
+    return np.asarray(hull, dtype=float)
+
+
+def _point_to_pile_region(
+    queries: np.ndarray,
+    origin_points: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized distance and closest boundary point from ``queries`` to a 2D/1D pile region hull.
+
+    Handles compact 2D clumps, L-shaped corner piles, and collinear 1D elongated piles
+    ("string-of-pearls" / wall-hugging strips) without reducing the pile to a single centroid.
+    Returns ``(dist_outside, inside_depth, nearest_points)`` aligned with ``queries.shape[:-1]``.
+    """
+    q = np.asarray(queries, dtype=float)
+    orig_shape = q.shape[:-1]
+    qf = q.reshape(-1, 2)
+    finite = np.isfinite(qf).all(axis=1)
+    n_q = len(qf)
+    dist_out = np.full(n_q, np.nan, dtype=float)
+    in_depth = np.full(n_q, np.nan, dtype=float)
+    nearest = np.full((n_q, 2), np.nan, dtype=float)
+
+    hull = _pile_convex_hull(origin_points)
+    v = len(hull)
+    if v == 0 or not finite.any():
+        return (
+            dist_out.reshape(orig_shape),
+            in_depth.reshape(orig_shape),
+            nearest.reshape(orig_shape + (2,)),
+        )
+
+    qv = qf[finite]
+    if v == 1:
+        d = np.linalg.norm(qv - hull[0], axis=1)
+        dist_out[finite] = d
+        in_depth[finite] = 0.0
+        nearest[finite] = hull[0]
+        return (
+            dist_out.reshape(orig_shape),
+            in_depth.reshape(orig_shape),
+            nearest.reshape(orig_shape + (2,)),
+        )
+
+    if v == 2:
+        a = hull[0:1]
+        b = hull[1:2]
+        is_2d = False
+    else:
+        a = hull
+        b = np.roll(hull, -1, axis=0)
+        area2 = float(np.sum(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]))
+        is_2d = abs(area2) > 1e-6
+
+    ab = b - a
+    ab_len2 = np.sum(ab * ab, axis=1)
+    qa = qv[:, None, :] - a[None, :, :]
+    t = np.divide(
+        np.sum(qa * ab[None, :, :], axis=2),
+        ab_len2[None, :],
+        out=np.zeros((len(qv), len(a)), dtype=float),
+        where=ab_len2[None, :] > 1e-12,
+    )
+    t = np.clip(t, 0.0, 1.0)
+    proj = a[None, :, :] + t[:, :, None] * ab[None, :, :]
+    d2 = np.sum((qv[:, None, :] - proj) ** 2, axis=2)
+    best_e = np.argmin(d2, axis=1)
+    idx_n = np.arange(len(qv))
+    min_d = np.sqrt(np.maximum(d2[idx_n, best_e], 0.0))
+    best_pt = proj[idx_n, best_e]
+
+    if is_2d:
+        crosses = ab[None, :, 0] * qa[:, :, 1] - ab[None, :, 1] * qa[:, :, 0]
+        inside = np.all(crosses >= -1e-9, axis=1)
+        dist_out[finite] = np.where(inside, 0.0, min_d)
+        in_depth[finite] = np.where(inside, min_d, 0.0)
+    else:
+        dist_out[finite] = min_d
+        in_depth[finite] = 0.0
+    nearest[finite] = best_pt
+    return (
+        dist_out.reshape(orig_shape),
+        in_depth.reshape(orig_shape),
+        nearest.reshape(orig_shape + (2,)),
+    )
+
+
 def _inside_pile_envelope(centers: np.ndarray, observed: np.ndarray, frame: int,
                           column: int, neighbor_cm: float) -> bool:
-    """True when this member sits inside the envelope of the pile it claims.
+    """True when this member is adjacent to the connected pile region it claims.
 
-    The envelope is the centroid of the members observed in that same frame,
-    with the neighbour radius as tolerance. A dropout may only be bridged for a
-    mouse that was inside the pile when it vanished AND is inside the pile when
-    it reappears; the member's own displacement across the gap cannot show
-    either, which is what let a mouse 25 cm outside the pile stay a member.
+    Uses nearest-member distance to the observed pile region rather than a single
+    global centroid circle, so edge members of larger or elongated wall-hugging
+    piles remain eligible for dropout holds while distant non-pile mice stay rejected.
     """
     others = [slot for slot in range(centers.shape[1])
               if slot != column and observed[frame, slot]]
@@ -127,8 +245,11 @@ def _inside_pile_envelope(centers: np.ndarray, observed: np.ndarray, frame: int,
     position = centers[frame, column]
     if not np.isfinite(position).all():
         return False
-    centroid = np.mean(centers[frame, others], axis=0)
-    return bool(np.linalg.norm(position - centroid) <= neighbor_cm)
+    other_pts = centers[frame, others]
+    finite_other = np.isfinite(other_pts).all(axis=1)
+    if not finite_other.any():
+        return False
+    return bool(float(np.min(np.linalg.norm(other_pts[finite_other] - position, axis=1))) <= neighbor_cm)
 
 
 def _quiet_at(speed: np.ndarray | None, frame: int, column: int,
@@ -180,8 +301,8 @@ def _huddle_geometry(
                     other = observed[frame].copy()
                     other[column] = False
                     if other.sum() >= 2:
-                        anchor = np.median(centers[frame, other], axis=0)
-                        if np.linalg.norm(position - anchor) > neighbor_cm:
+                        min_d = float(np.min(np.linalg.norm(centers[frame, other] - position, axis=1)))
+                        if min_d > neighbor_cm:
                             break
                     held_centers[frame, column] = position
                     held[frame, column] = True

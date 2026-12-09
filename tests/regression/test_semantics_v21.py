@@ -157,7 +157,7 @@ def test_heavy_target_box_cycles_allow_actor_occlusion_inside_same_id_observed_a
 def test_chase_counts_only_jointly_visible_motion_and_no_cross_gap_travel():
     f = audit.features(150, 2)
     for slot in range(2):
-        f.centers_cm[:, slot, 0] = 60. * np.arange(150) / f.fps + slot * 20.
+        f.centers_cm[:, slot, 0] = 60. * np.arange(150) / f.fps + slot * 10.
     audit.sync(f)
     audit.resync_kinematics(f)
     f.valid[40:46] = False
@@ -170,8 +170,8 @@ def test_chase_counts_only_jointly_visible_motion_and_no_cross_gap_travel():
     assert not social._chase_mask(f, 0).any()
     # Two one-second runs, but all 40cm travel is inside the missing interval.
     for slot in range(2):
-        f.centers_cm[:40, slot, 0] = slot * 20.
-        f.centers_cm[46:, slot, 0] = slot * 20. + 40.
+        f.centers_cm[:40, slot, 0] = slot * 10.
+        f.centers_cm[46:, slot, 0] = slot * 10. + 40.
     f.valid[:] = True
     f.valid[40:46] = False
     assert not social._chase_mask(f, 0).any()
@@ -180,7 +180,7 @@ def test_chase_counts_only_jointly_visible_motion_and_no_cross_gap_travel():
 def test_chase_visible_fragments_can_sum_support_without_labeling_unknowns():
     f = audit.features(90, 2)
     for slot in range(2):
-        f.centers_cm[:, slot, 0] = 60. * np.arange(90) / f.fps + slot * 20.
+        f.centers_cm[:, slot, 0] = 60. * np.arange(90) / f.fps + slot * 10.
     audit.sync(f)
     audit.resync_kinematics(f)
     f.valid[12:21] = False

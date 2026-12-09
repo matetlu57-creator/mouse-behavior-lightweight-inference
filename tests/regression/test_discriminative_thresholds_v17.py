@@ -142,8 +142,15 @@ def test_social_heuristic_config_resolved_values_are_unchanged():
         "approach_head_facing_max_deg", "approach_body_facing_max_deg",
         "chasing_head_facing_max_deg", "chasing_body_facing_max_deg",
         "chasing_role_turn_grace_s", "chasing_min_mean_speed_cm_s",
+        "chasing_require_prior_proximity", "chasing_onset_lookback_s",
+        "chasing_onset_grace_s", "chasing_onset_max_center_cm",
+        "chasing_onset_max_box_gap_cm", "chasing_onset_max_endpoint_cm",
+        "chasing_max_median_distance_cm",
         "nose_tail_min_duration_s", "contact_tail_bridge_max_gap_s",
         "contact_head_onset_distance_cm", "contact_tail_onset_distance_cm",
+        "together_contact_tight_arbitration", "together_contact_tight_head_cm",
+        "together_contact_tight_tail_cm", "together_contact_tight_min_duration_s",
+        "together_contact_tight_min_fraction",
     }
     assert current["attack_deceleration_max_s"] == .75
     assert current["attack_new_action_target_surface_max_gap_cm"] == 1.9986556302093281

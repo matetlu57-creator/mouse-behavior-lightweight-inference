@@ -259,7 +259,9 @@ def _auxiliary_events_from_evidence(
         except (TypeError, ValueError):
             continue
         scores = dict(raw_scores)
-        # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion
+        if "locomotion" in scores and "moving" not in scores:
+            scores["moving"] = scores["locomotion"]
+        # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Moving (legacy alias: Locomotion)
         best = _best_positive_score(scores, INDIVIDUAL_BEHAVIORS)
         if best is not None:
             add_event(best[0], (track_id,), best[1], "individual", actor_id=track_id)

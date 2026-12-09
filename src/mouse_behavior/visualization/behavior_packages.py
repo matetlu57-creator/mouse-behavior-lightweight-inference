@@ -762,16 +762,29 @@ def huddle_output_events(
                     box = np.asarray(detection.get("box", []), float)
                     if box.shape == (4,) and np.isfinite(box).all() and (box[2:] > box[:2]).all():
                         centers[column] = (box[:2]+box[2:])/2
-            # Visible body-box contact confirms only the two displayed
-            # boundaries. It is not a five-second all-visible support gate.
-            if all(track in detections for track in ids) and len(ids) >= 3:
-                boxes = np.asarray([detections[track]["box"] for track in ids], float)
-                if boxes.shape == (len(ids), 4) and np.isfinite(boxes).all():
-                    contact = ((boxes[:, None, 0] <= boxes[None, :, 2])
-                               & (boxes[None, :, 0] <= boxes[:, None, 2])
-                               & (boxes[:, None, 1] <= boxes[None, :, 3])
-                               & (boxes[None, :, 1] <= boxes[:, None, 3]))
-                    touching_endpoints[row["frame"]-low] = len(_components(contact, np.ones(len(ids), bool))) == 1
+            # Visible body-box contact confirms the displayed endpoints and also
+            # connects stretched mice whose boxes touch in an elongated pile.
+            box_contact = np.zeros((len(ids), len(ids)), bool)
+            box_present = np.zeros(len(ids), bool)
+            boxes = np.full((len(ids), 4), np.nan, float)
+            for column, track in enumerate(ids):
+                if track in detections:
+                    raw_b = detections[track].get("box")
+                    if raw_b is not None and len(raw_b) == 4:
+                        arr_b = np.asarray(raw_b, float)
+                        if np.isfinite(arr_b).all():
+                            boxes[column] = arr_b
+                            box_present[column] = True
+            if box_present.sum() >= 2:
+                box_contact = (
+                    box_present[:, None] & box_present[None, :]
+                    & (boxes[:, None, 0] <= boxes[None, :, 2])
+                    & (boxes[None, :, 0] <= boxes[:, None, 2])
+                    & (boxes[:, None, 1] <= boxes[None, :, 3])
+                    & (boxes[None, :, 1] <= boxes[:, None, 3])
+                )
+            if box_present.all() and len(ids) >= 3:
+                touching_endpoints[row["frame"]-low] = len(_components(box_contact, np.ones(len(ids), bool))) == 1
             centers *= scale["cm_per_pixel"]
             valid = np.isfinite(centers).all(axis=1)
             offset = row["frame"]-low
@@ -779,9 +792,8 @@ def huddle_output_events(
             if valid.sum() < 2:
                 continue
             distances = np.linalg.norm(centers[:, None]-centers[None, :], axis=2)
-            compact = len(_components(distances <= neighbor_cm, valid)) == 1
-            if compact:
-                compact = bool((np.linalg.norm(centers[valid]-centers[valid].mean(axis=0), axis=1) <= neighbor_cm).all())
+            # Connected pile region (supports compact clumps and elongated wall-hugging chains).
+            compact = len(_components((distances <= neighbor_cm) | box_contact, valid)) == 1
             states[offset] = (1 if valid.all() and len(ids) >= 3 else 2) if compact else 0
         # Confirmation suppresses one-frame pose jitter. The confirmed interval
         # itself is excluded; confirmation time is never appended to the crop.

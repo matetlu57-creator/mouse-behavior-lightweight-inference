@@ -81,15 +81,29 @@ def test_static_configuration_and_one_second_excursion():
     valid = np.ones((150, 1), bool)
     masks = individual_rule_masks(centers, valid, 30.0).masks
     assert masks["stationary"][45:105].all()
-    assert not masks["locomotion"][45:105].any()
+    assert not masks["moving"][45:105].any()
 
 
 def test_chase_has_no_ten_cm_candidate_or_reacquisition_distance_gate():
-    f = _pair(speed=40.0, distance=20.0, frames=90)
-    f.heading_unit = np.zeros((90, 2, 2))
-    f.heading_unit[..., 0] = 1.0
+    """Far-apart pursuit with zero prior contact is rejected; post-contact sprint at 20 cm is accepted."""
     template = np.array([[3.959, 0], [2.5, .8], [2.5, -.8], [1, 0],
                          [-2, 1], [-2, -1], [-3.959, 0]])
+    # 1. Constant 20 cm separation with zero prior contact/proximity -> rejected.
+    far_only = _pair(speed=40.0, distance=20.0, frames=90)
+    far_only.heading_unit = np.zeros((90, 2, 2))
+    far_only.heading_unit[..., 0] = 1.0
+    far_only.collective_keypoints_cm = far_only.centers_cm[:, :, None, :] + template
+    assert not social._chase_mask(far_only, 0).any()
+
+    # 2. Close contact at onset (6 cm) followed by fast fleeing out to 20 cm -> accepted (no 10 cm sprint cap).
+    f = audit.features(100, 2, reference_body_cm=7.918)
+    time = np.arange(100) / f.fps
+    f.centers_cm[:, 0, 0] = 40.0 * time
+    f.centers_cm[:, 1, 0] = 40.0 * time + np.minimum(6.0 + 14.0 * (time / 0.3), 20.0)
+    audit.sync(f)
+    audit.resync_kinematics(f)
+    f.heading_unit = np.zeros((100, 2, 2))
+    f.heading_unit[..., 0] = 1.0
     f.collective_keypoints_cm = f.centers_cm[:, :, None, :] + template
     assert social._chase_mask(f, 0).any()
 

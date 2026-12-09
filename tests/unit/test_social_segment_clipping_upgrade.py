@@ -673,6 +673,69 @@ def test_approach_zero_contact_outside_crowd_and_fast_chase() -> None:
     assert disc[0]["chase_min_duration_policy_s"] == 0.7
     assert disc[0]["roles"]["summary_zh"] == "V7(追逐者) → V8(被追逐者)"
 
+    # Far-apart same-direction fast running (14 cm apart, no prior contact/proximity) -> REJECTED
+    far_parallel_rows = [
+        _row(
+            f,
+            fps30,
+            [
+                _det(7, (100.0 + f * 15.0, 200.0)),
+                _det(8, (240.0 + f * 15.0, 200.0)),
+            ],
+        )
+        for f in range(35)
+    ]
+    assert (
+        segment_clipping_social_attack_chasing.refine_chasing_segments(
+            [{"event_id": "chase_far_no_contact", "canonical_behavior": "chase", "mouse_ids": [7, 8], "start_frame": 0, "end_frame": 35}],
+            InMemoryTrackStore(far_parallel_rows),
+            {"source_video": {"fps": fps30, "frame_count": 35}},
+            scale=scale,
+        )
+        == []
+    )
+    assert (
+        segment_clipping_social_attack_chasing.discover_fast_chasing_candidates(
+            InMemoryTrackStore(far_parallel_rows),
+            {"source_video": {"fps": fps30, "frame_count": 35}},
+            scale=scale,
+        )
+        == []
+    )
+
+    # Prior close contact (7 cm) before fleeing out to 14 cm separation -> ACCEPTED in clipping
+    post_contact_rows = []
+    for f in range(45):
+        sep_px = 70.0 if f < 10 else min(140.0, 70.0 + (f - 10) * 10.0)
+        x1 = 100.0 + f * 15.0
+        post_contact_rows.append(
+            _row(f, fps30, [_det(7, (x1, 200.0)), _det(8, (x1 + sep_px, 200.0))])
+        )
+    res_post_contact = segment_clipping_social_attack_chasing.refine_chasing_segments(
+        [{"event_id": "chase_post_contact", "canonical_behavior": "chase", "mouse_ids": [7, 8], "start_frame": 10, "end_frame": 45}],
+        InMemoryTrackStore(post_contact_rows),
+        {"source_video": {"fps": fps30, "frame_count": 45}},
+        scale=scale,
+    )
+    assert len(res_post_contact) == 1
+    assert res_post_contact[0]["chase_onset_min_dist_cm"] is not None
+    assert res_post_contact[0]["chase_onset_min_dist_cm"] <= 11.5
+
+    # Far-apart ID-switch same-direction running (14 cm apart, zero prior contact) -> REJECTED
+    far_idsw_rows = []
+    for f in range(45):
+        dets = [_det(10, (80.0 + f * 15.0, 200.0))] if f < 22 else [_det(11, (80.0 + f * 15.0, 200.0))]
+        dets.append(_det(20, (220.0 + f * 15.0, 200.0)) if f < 30 else _det(21, (220.0 + f * 15.0, 200.0)))
+        far_idsw_rows.append(_row(f, fps30, dets))
+    assert (
+        segment_clipping_social_attack_chasing.discover_id_switch_chasing_candidates(
+            InMemoryTrackStore(far_idsw_rows),
+            {"source_video": {"fps": fps30, "frame_count": 45}},
+            scale=scale,
+        )
+        == []
+    )
+
 
 def _det_angled_head(
     track_id: int,

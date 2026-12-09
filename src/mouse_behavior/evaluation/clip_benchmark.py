@@ -47,7 +47,7 @@ BEHAVIOR_ORDER: tuple[str, ...] = (
     "Isolation",
     "Group locomotion",
     "Static",
-    "Locomotion",
+    "Moving",
 )
 
 __all__ = [
@@ -62,12 +62,12 @@ __all__ = [
 
 
 def _normalize_moving_behavior(behavior: str | None) -> str | None:
-    """Normalize legacy/alias display label ``Moving`` (any case) to ``Locomotion``."""
+    """Normalize display label ``Moving`` and legacy ``Locomotion`` (any case) to ``Moving``."""
     if behavior is None:
         return None
     cleaned = str(behavior).strip()
-    if cleaned.casefold() == "moving":
-        return "Locomotion"
+    if cleaned.casefold() in {"moving", "locomotion"}:
+        return "Moving"
     return cleaned
 
 
@@ -733,32 +733,32 @@ def evaluate_static_loco_clip(
             params,
         )
 
-        cand_loco = {
-            "canonical_behavior": "locomotion",
-            "behavior": "Locomotion",
+        cand_moving = {
+            "canonical_behavior": "moving",
+            "behavior": "Moving",
             "start_frame": 0,
             "end_frame": total_frames,
             "mouse_ids": [target_id],
             "target_mouse_id": target_id,
         }
-        res_loco = _filter_duration_qualified(
-            segment_clipping.refine_locomotion_segments([cand_loco], store, binding, parameters=params),
+        res_moving = _filter_duration_qualified(
+            segment_clipping.refine_moving_segments([cand_moving], store, binding, parameters=params),
             fps,
             params,
         )
 
-        if res_static and not res_loco:
+        if res_static and not res_moving:
             pred_behavior = "Static"
             refined_events = res_static
-        elif res_loco and not res_static:
-            pred_behavior = "Locomotion"
-            refined_events = res_loco
-        elif res_static and res_loco:
+        elif res_moving and not res_static:
+            pred_behavior = "Moving"
+            refined_events = res_moving
+        elif res_static and res_moving:
             static_frames = sum(int(e["end_frame"]) - int(e["start_frame"]) for e in res_static)
-            loco_frames = sum(int(e["end_frame"]) - int(e["start_frame"]) for e in res_loco)
-            if loco_frames > static_frames:
-                pred_behavior = "Locomotion"
-                refined_events = res_loco
+            moving_frames = sum(int(e["end_frame"]) - int(e["start_frame"]) for e in res_moving)
+            if moving_frames > static_frames:
+                pred_behavior = "Moving"
+                refined_events = res_moving
             else:
                 pred_behavior = "Static"
                 refined_events = res_static
@@ -888,7 +888,7 @@ def evaluate_six_behavior_clip(
             render_videos=render_videos,
             overwrite_videos=overwrite_videos,
         )
-    if normalized in {"static", "stationary", "locomotion"}:
+    if normalized in {"static", "stationary", "moving", "locomotion"}:
         return evaluate_static_loco_clip(
             clip_dir,
             expected_behavior=normalized_expected,

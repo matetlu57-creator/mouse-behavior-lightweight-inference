@@ -90,7 +90,7 @@ def _individual(f: ExportedFeatures, behavior: str, slot: int) -> dict[str, floa
         "longest_missing_s": _longest_missing_seconds(visible, f.fps),
     }
     # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）：原 running/walking 特征合并为 locomotion 联合特征。
-    if behavior in {"locomotion", "grooming", "rearing"}:
+    if behavior in {"moving", "locomotion", "grooming", "rearing"}:
         return {
             **common,
             "speed_p25_cm_s": _quantile(speeds, 0.25),

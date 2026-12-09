@@ -62,7 +62,7 @@ hierarchical_heuristic_core:
     running_min_speed_cm_s: 53.5  # 保留：Chasing 高速移动下限
     moving_min_speed_cm_s: 0.66875
     static_max_speed_cm_s: 0.66875
-    locomotion_min_duration_s: 0.5
+    moving_min_duration_s: 0.5
     static_min_duration_s: 1.0
     static_max_center_radius_cm: 1.3375
     static_max_transient_duration_s: 0.2
@@ -563,14 +563,14 @@ extended_behavior:
     # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
     # walking_max_speed_cm_s: 85.0
     running_min_speed_cm_s: 113.6875  # 保留：评分归一/高速下限
-    locomotion_min_duration_seconds: 0.5
+    moving_min_duration_seconds: 0.5
     stationary_min_duration_seconds: 1.0
     stationary_transient_max_duration_seconds: 1.0
     stationary_detection_gap_max_seconds: 1.0
     stationary_transient_max_displacement_cm: 4.0
     stationary_max_center_radius_cm: 4.0
     stationary_min_projected_body_length_ratio: 0.55
-    locomotion_stop_gap_seconds: 1.0
+    moving_stop_gap_seconds: 1.0
     # walking_min_duration_seconds: 1.0
     # running_min_duration_seconds: 0.5
     confirm_seconds: 0.3

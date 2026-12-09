@@ -116,9 +116,11 @@ def plan(args):
                           ("tracks_path", "clip_path", "annotation_path", "metadata_path")}
                 if record.behavior in {"Following", "Avoiding"}:
                     windows, reason = [], "behavior_suspended_by_current_rules"
-                elif record.behavior in {"Walking", "Running", "Dispersal", "Group locomotion", "Isolation", "Huddling"}:
-                    minimum = {"Walking": params.locomotion_min_duration_s,
-                               "Running": params.locomotion_min_duration_s,
+                elif record.behavior in {"Walking", "Running", "Locomotion", "Moving", "Dispersal", "Group locomotion", "Isolation", "Huddling"}:
+                    minimum = {"Walking": params.moving_min_duration_s,
+                               "Running": params.moving_min_duration_s,
+                               "Locomotion": params.moving_min_duration_s,
+                               "Moving": params.moving_min_duration_s,
                                "Dispersal": params.dispersal_min_duration_s,
                                "Group locomotion": params.group_locomotion_min_duration_s,
                                "Isolation": params.isolation_min_duration_s,
@@ -126,7 +128,7 @@ def plan(args):
                     if record.frame_count / record.fps + 1e-9 < minimum:
                         windows, reason = [], "original_duration_below_current_minimum_needs_review"
                     else:
-                        label = "Locomotion" if record.behavior in {"Walking", "Running"} else record.behavior
+                        label = "Moving" if record.behavior in {"Walking", "Running", "Locomotion", "Moving"} else record.behavior
                         windows = [SegmentCandidate(label, tuple(record.mouse_ids), 0, record.frame_count,
                                                     "unchanged_semantics_full_clip", "original_label_preserved")]
                         reason = "preserved"

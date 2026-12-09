@@ -21,7 +21,8 @@ ROLE_COLORS: dict[str, tuple[int, int, int]] = {
     "Chaser": (20, 140, 255),        # Bright Orange
     "Chased": (50, 220, 50),         # Bright Green
     "Static": (250, 180, 50),        # Sky Blue
-    "Locomotion": (60, 210, 100),    # Emerald
+    "Moving": (60, 210, 100),        # Emerald
+    "Locomotion": (60, 210, 100),    # Emerald (legacy alias)
     "Isolation": (255, 180, 20),     # Cyan-Amber
     "Isolated": (255, 180, 20),      # Cyan-Amber
     "Group locomotion": (20, 140, 255),   # Bright Orange
@@ -286,6 +287,7 @@ def render_cropped_comparison_video(
                                 "Dispersal",
                                 "Social clustering",
                                 "Static",
+                                "Moving",
                                 "Locomotion",
                             }
                             else None,

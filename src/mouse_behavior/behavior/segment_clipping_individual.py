@@ -1,4 +1,4 @@
-"""Individual-layer behavior segment clipping (Static, Locomotion, Rearing, Grooming)."""
+"""Individual-layer behavior segment clipping (Static, Moving, Rearing, Grooming)."""
 from __future__ import annotations
 
 import copy
@@ -24,6 +24,7 @@ from mouse_behavior.evaluation.exported_dataset_models import HeuristicParameter
 
 __all__ = [
     "refine_grooming_segments",
+    "refine_moving_segments",
     "refine_locomotion_segments",
     "refine_rearing_segments",
     "refine_static_segments",
@@ -356,7 +357,7 @@ def refine_static_segments(
     return refined
 
 
-def refine_locomotion_segments(
+def refine_moving_segments(
     events: Sequence[Mapping[str, Any]],
     store: Any,
     binding: Mapping[str, Any] | None = None,
@@ -368,9 +369,9 @@ def refine_locomotion_segments(
     min_speed_cm_s: float = 3.0,
     snap_head_tail_s: float = 2.0,
 ) -> list[dict[str, Any]]:
-    """Fine-crop and validate locomotion sub-segments for moving mice.
+    """Fine-crop and validate moving sub-segments for moving mice.
 
-    Uses physical-unit frame-level locomotion detection (``individual_rule_masks``)
+    Uses physical-unit frame-level moving detection (``individual_rule_masks``)
     and smoothed center kinematics to trim leading/trailing stationary segments
     and reject static jitter, snapping only unobserved leading/trailing detection
     dropouts within ``snap_head_tail_s``.
@@ -388,14 +389,14 @@ def refine_locomotion_segments(
     req_dur = (
         float(min_duration_s)
         if min_duration_s != 0.5
-        else float(getattr(params, "locomotion_min_duration_s", min_duration_s))
+        else float(getattr(params, "moving_min_duration_s", min_duration_s))
     )
     static_min_dur = float(getattr(params, "stationary_min_duration_s", 1.0))
     snap_frames = max(0, int(round(snap_head_tail_s * fps)))
 
     for event in events:
         c_beh = normalize_behavior_key(str(event.get("canonical_behavior") or event.get("behavior") or ""))
-        if c_beh != "locomotion":
+        if c_beh != "moving":
             refined.append(copy.deepcopy(dict(event)))
             continue
         start = int(event["start_frame"])
@@ -417,14 +418,14 @@ def refine_locomotion_segments(
             continue
 
         cfg = IndividualHeuristicConfig(
-            locomotion_min_duration_s=req_dur,
+            moving_min_duration_s=req_dur,
             static_min_duration_s=static_min_dur,
             static_max_radius_cm=2.5,
             static_transient_max_displacement_cm=2.5,
         )
         res = individual_rule_masks(centers_cm, observed, fps, config=cfg)
-        loco_mask = res.masks["locomotion"][:, 0]
-        if not loco_mask.any():
+        moving_mask = res.masks["moving"][:, 0]
+        if not moving_mask.any():
             continue
 
         smoothed = _median(centers_cm, max(1, round(cfg.smooth_window_s * fps)))
@@ -432,7 +433,7 @@ def refine_locomotion_segments(
         span = end - start
         spd_diag = res.diagnostics.get("body_speed_cm_s", np.full((span, 1), np.nan))[:, 0]
 
-        changes = np.diff(np.r_[False, loco_mask, False].astype(np.int8))
+        changes = np.diff(np.r_[False, moving_mask, False].astype(np.int8))
         bout_runs = list(zip(np.flatnonzero(changes == 1).tolist(), np.flatnonzero(changes == -1).tolist()))
 
         for run_idx, (rel_s, rel_e) in enumerate(bout_runs):
@@ -497,7 +498,7 @@ def refine_locomotion_segments(
             if dur_s < req_dur - 1e-9:
                 continue
 
-            cropped = update_segment_bounds(event, true_s, true_e, fps, suffix="locomotion_crop")
+            cropped = update_segment_bounds(event, true_s, true_e, fps, suffix="moving_crop")
             supp_intervals = _observed_support_intervals(observed[true_s - start : true_e - start, 0], true_s)
             cropped["canonical_support_frame_intervals"] = supp_intervals
             cropped["canonical_support_frame_count"] = sum(e - s for s, e in supp_intervals)
@@ -506,6 +507,9 @@ def refine_locomotion_segments(
                 refined.append(cropped)
 
     return refined
+
+
+refine_locomotion_segments = refine_moving_segments
 
 
 def refine_grooming_segments(
@@ -594,9 +598,9 @@ def refine_grooming_segments(
             config=cfg,
         )
         groom_mask = res.masks["grooming"][:, 0]
-        loco_mask = res.masks["locomotion"][:, 0]
+        moving_mask = res.masks["moving"][:, 0]
         spd = res.diagnostics.get("body_speed_cm_s", np.full((span, 1), np.nan))[:, 0]
-        low_motion = observed[:, 0] & (~loco_mask) & (~np.isfinite(spd) | (spd <= max_center_speed_cm_s))
+        low_motion = observed[:, 0] & (~moving_mask) & (~np.isfinite(spd) | (spd <= max_center_speed_cm_s))
 
         if groom_mask.any():
             support_mask = groom_mask.copy()

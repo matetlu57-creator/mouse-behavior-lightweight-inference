@@ -45,6 +45,8 @@ def resolve_duration_policy(behavior: str, *, parameters: HeuristicParameters | 
     canonical = LABEL_TO_CANONICAL.get(behavior, behavior.strip().lower().replace(" ", "_"))
     canonical = {
         "static": "stationary",
+        "locomotion": "moving",
+        "移动": "moving",
         "chasing": "chase",
         "huddling": "huddle",
         "head_contact": "nose_head_contact",
@@ -64,7 +66,7 @@ def resolve_duration_policy(behavior: str, *, parameters: HeuristicParameters | 
         "attack_review": (social.attack_min_duration_s, ">=", "social.attack_min_duration_s"),
         "dispersal_review": (defaults.dispersal_min_duration_s, ">", "parameters.dispersal_min_duration_s"),
         "stationary": (individual.static_min_duration_s, ">=", "individual.static_min_duration_s"),
-        "locomotion": (individual.locomotion_min_duration_s, ">=", "individual.locomotion_min_duration_s"),
+        "moving": (individual.moving_min_duration_s, ">=", "individual.moving_min_duration_s"),
         "grooming": (individual.grooming_min_duration_s, ">=", "individual.grooming_min_duration_s"),
         "rearing": (individual.rearing_min_duration_s, ">=", "individual.rearing_min_duration_s"),
         "approach": (social.approach_min_duration_s, ">", "social.approach_min_duration_s"),
@@ -86,7 +88,7 @@ def resolve_duration_policy(behavior: str, *, parameters: HeuristicParameters | 
         if not isinstance(parameters, HeuristicParameters):
             raise ValueError("parameters must be a trusted HeuristicParameters instance")
         fields = {
-            "stationary": "stationary_min_duration_s", "locomotion": "locomotion_min_duration_s",
+            "stationary": "stationary_min_duration_s", "moving": "moving_min_duration_s",
             "huddle": "huddle_min_duration_s", "isolation": "isolation_min_duration_s",
             "dispersal": "dispersal_min_duration_s", "dispersal_review": "dispersal_min_duration_s", "group_locomotion": "group_locomotion_min_duration_s",
         }

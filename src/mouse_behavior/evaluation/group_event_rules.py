@@ -29,6 +29,7 @@ from .group_event_clustering import (
     _synchronous_process as _synchronous_process,
 )
 from .group_event_dispersal import (
+    DISPERSAL_BOX_GAP_CM as DISPERSAL_BOX_GAP_CM,
     _compact_origin_episodes as _compact_origin_episodes,
     _departing_member_slots as _departing_member_slots,
     _departure_origins as _departure_origins,
@@ -92,6 +93,11 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
     near = np.isfinite(f.pair_distance_cm) & (f.pair_distance_cm <= neighbor)
     if f.pair_nose_distance_cm is not None:
         near |= np.isfinite(f.pair_nose_distance_cm) & (f.pair_nose_distance_cm <= p.huddle_nose_distance_cm)
+    if f.pair_box_gap_cm is not None:
+        if behavior == "dispersal":
+            near |= np.isfinite(f.pair_box_gap_cm) & (f.pair_box_gap_cm <= DISPERSAL_BOX_GAP_CM)
+        elif behavior == "huddle":
+            near |= np.isfinite(f.pair_box_gap_cm) & (f.pair_box_gap_cm <= 0.0)
     near &= f.valid[:, f.pair_i] & f.valid[:, f.pair_j]
     _, velocity, speed = screening_signals.body_motion(f, ScreenPolicy())
     if behavior == "dispersal":
@@ -185,8 +191,10 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                 "huddle",
                 tuple(sorted(int(f.track_ids[members[position]]) for position in huddle_positions)),
                 support_count / f.fps, ((first, last),), mask_intervals(support_mask)))
+    boxes_all = f.collective_boxes_cm
+    tracks_total = len(f.track_ids)
     for start, stop, members in (_compact_origin_episodes(
-            f, near, neighbor, velocity_cm_s=velocity, config=config)
+            f, near, neighbor, velocity_cm_s=velocity, config=config, box_gap_cm=DISPERSAL_BOX_GAP_CM)
                     if behavior == "dispersal" else ()):
         key = "dispersal", members, neighbor
         if key not in geometry_cache:
@@ -195,6 +203,13 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
         internal = np.isin(f.pair_i, members) & np.isin(f.pair_j, members)
         pair_observed = f.valid[start:stop, f.pair_i[internal]] & f.valid[start:stop, f.pair_j[internal]]
         distances = np.where(pair_observed, f.pair_distance_cm[start:stop, internal], np.nan)
+        edges_start = np.flatnonzero(near[start])
+        adj_start = np.zeros((tracks_total, tracks_total), bool)
+        if edges_start.size:
+            adj_start[f.pair_i[edges_start], f.pair_j[edges_start]] = True
+            adj_start |= adj_start.T
+        pair_near_start = adj_start[np.ix_(members, members)]
+        boxes_slice = boxes_all[start:stop, members] if boxes_all is not None else None
         confirmations = []
         _dispersal_process(
             distances, enough[start:stop], compact[start:stop], p, f.fps,
@@ -206,6 +221,9 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
             pause_max_s=config.dispersal_pause_max_s,
             member_velocity_cm_s=velocity[start:stop, members],
             confirmations=confirmations, origin_start=0,
+            pair_near_at_start=pair_near_start,
+            boxes_cm=boxes_slice,
+            box_gap_cm=DISPERSAL_BOX_GAP_CM,
         )
         for phase, leaving, checkpoint in confirmations:
             endpoints = np.flatnonzero(phase)
@@ -218,35 +236,46 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                 leaving_subset = tuple(sorted(int(f.track_ids[members[slot]]) for slot in leaving))
                 if not any(c.target_ids == leaving_subset and c.frame_intervals == intervals for c in result):
                     result.append(Candidate("dispersal", leaving_subset, duration, intervals))
-                # Only admit members whose first observation actually lay inside the compact
-                # origin radius; never include distant non-cluster mice in full_group.
+                # Only admit members whose first observation actually lay inside the
+                # connected pile region; measure each member's displacement from its
+                # own first in-origin observation so occluded-at-start pile members
+                # are preserved while stationary bystanders and late fragments stay out.
                 origin_joins, origin_pts = _departure_origins(
                     f.centers_cm[start:stop, members],
                     observed[start:stop],
                     0,
                     neighbor,
+                    pair_near_at_start=pair_near_start,
+                    boxes_cm=boxes_slice,
+                    box_gap_cm=DISPERSAL_BOX_GAP_CM,
                 )
-                last_rel = int(endpoints[-1])
-                admitted_members = tuple(
-                    m
-                    for idx, m in enumerate(members)
-                    if int(origin_joins[idx]) <= last_rel and np.isfinite(origin_pts[idx]).all()
+                first_rel, last_rel = int(endpoints[0]), int(endpoints[-1])
+                ref_body = (
+                    float(f.reference_body_cm)
+                    if f.reference_body_cm is not None and f.reference_body_cm > 0
+                    else 7.918
                 )
-                full_group = tuple(sorted(int(f.track_ids[m]) for m in admitted_members))
+                min_disp = 0.18 * ref_body
+                leaving_set = set(leaving)
+                onset_limit = first_rel + int(round(2.0 * f.fps))
+                active_members = []
+                for idx, m in enumerate(members):
+                    join_rel = int(origin_joins[idx])
+                    if join_rel > last_rel or not np.isfinite(origin_pts[idx]).all():
+                        continue
+                    if idx not in leaving_set and join_rel > onset_limit:
+                        continue
+                    ob_slice = f.valid[start + join_rel:stop, m]
+                    if not ob_slice.any():
+                        continue
+                    pts_m = f.centers_cm[start + join_rel:stop, m][ob_slice]
+                    max_disp = float(np.nanmax(np.linalg.norm(pts_m - origin_pts[idx], axis=1)))
+                    if idx in leaving_set or max_disp >= min_disp:
+                        active_members.append(m)
+                full_group = tuple(sorted(int(f.track_ids[m]) for m in active_members))
                 if len(full_group) >= 3 and full_group != leaving_subset:
-                    displacements = [
-                        float(np.nanmax(np.linalg.norm(f.centers_cm[start:stop, m] - f.centers_cm[start, m], axis=1)))
-                        for m in admitted_members if f.valid[start, m]
-                    ]
-                    ref_body = (
-                        float(f.reference_body_cm)
-                        if f.reference_body_cm is not None and f.reference_body_cm > 0
-                        else 7.918
-                    )
-                    min_disp = 0.18 * ref_body
-                    if len(displacements) == len(admitted_members) and all(d >= min_disp for d in displacements):
-                        if not any(c.target_ids == full_group and c.frame_intervals == intervals for c in result):
-                            result.append(Candidate("dispersal", full_group, duration, intervals))
+                    if not any(c.target_ids == full_group and c.frame_intervals == intervals for c in result):
+                        result.append(Candidate("dispersal", full_group, duration, intervals))
     if behavior == "social_clustering" and len(result) > 1:
         cand_masks = []
         for cand in result:

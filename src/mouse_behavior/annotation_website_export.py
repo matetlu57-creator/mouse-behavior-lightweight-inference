@@ -51,6 +51,7 @@ WEBSITE_BEHAVIOR_NAMES = {
     "dispersal": "群体分散",
     "isolation": "孤立行为",
     # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
+    "moving": "移动",
     "locomotion": "移动",
     "grooming": "理毛",
     "rearing": "站立攀爬",
@@ -78,7 +79,7 @@ GROUP_BEHAVIORS = {
     "dispersal",
     "isolation",
 }
-INDIVIDUAL_BEHAVIORS = {"locomotion", "stationary", "grooming", "rearing"}  # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
+INDIVIDUAL_BEHAVIORS = {"moving", "stationary", "grooming", "rearing"}
 
 
 def _json_number(value: Any, *, default: float = 0.0) -> float:
@@ -289,7 +290,7 @@ def _event_mouse_ids(
             return [track_id for track_id in peak_members if track_id in visible]
         explicit_members = _member_ids(event.get("member_ids"))
         return [track_id for track_id in explicit_members if track_id in visible]
-    if behavior in {"locomotion", "stationary", "grooming", "rearing"}:  # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
+    if behavior in {"moving", "locomotion", "stationary", "grooming", "rearing"}:
         actor = _json_int(event.get("actor_id"), default=-1)
         return [actor] if actor >= 0 and actor in visible else []
 

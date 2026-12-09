@@ -758,8 +758,8 @@ def _extended_behavior_config(config: Mapping[str, Any]) -> dict[str, Any]:
             # "walking_max_speed_cm_s": 85.0,
             "running_min_speed_cm_s": 113.6875,
             "stationary_min_duration_seconds": 1.0,
-            "locomotion_min_duration_seconds": 0.5,
-            "locomotion_stop_gap_seconds": 1.0,
+            "moving_min_duration_seconds": 0.5,
+            "moving_stop_gap_seconds": 1.0,
             # "walking_min_duration_seconds": 1.0,
             # "running_min_duration_seconds": 0.5,
             "confirm_seconds": 0.30,
@@ -1240,6 +1240,29 @@ def _extended_short_clip_pair_events(
             & (escape >= float(chase_cfg.get("min_target_escape_alignment", 0.30)))
             & (direction_similarity >= float(chase_cfg.get("min_direction_similarity", 0.55)))
         )
+        if bool(chase_cfg.get("require_prior_proximity", True)) and np.any(chase_mask):
+            onset_dist_cm = float(chase_cfg.get("onset_max_distance_cm", 11.5))
+            onset_lb = max(1, int(round(float(chase_cfg.get("onset_lookback_seconds", 2.0)) * analysis_fps)))
+            onset_gr = max(1, int(round(float(chase_cfg.get("onset_grace_seconds", 0.30)) * analysis_fps)))
+            prior_close = valid & (
+                contact
+                | (np.isfinite(distance) & (distance <= onset_dist_cm + 1e-9))
+            )
+            gated_chase = np.zeros_like(chase_mask)
+            idx_c = np.flatnonzero(chase_mask)
+            splits = np.flatnonzero(np.diff(idx_c) > 1) + 1
+            for seg in np.split(idx_c, splits):
+                lo, hi = int(seg[0]), int(seg[-1]) + 1
+                pre_lo = max(0, lo - onset_lb)
+                pre_hi = min(n, lo + onset_gr)
+                if np.any(prior_close[pre_lo:pre_hi]):
+                    gated_chase[lo:hi] = chase_mask[lo:hi]
+                else:
+                    in_close = np.flatnonzero(prior_close[lo:hi])
+                    if in_close.size > 0:
+                        ep_lo = lo + int(in_close[0])
+                        gated_chase[ep_lo:hi] = chase_mask[ep_lo:hi]
+            chase_mask = gated_chase
         events.extend(
             _event_rows_from_mask(
                 chase_mask,
@@ -2348,19 +2371,21 @@ def _extended_individual_and_group_events(
         motion_speed_threshold_cm_s=float(individual_cfg.get(
             'motion_speed_threshold_cm_s', individual_cfg['stationary_max_speed_cm_s'])),
         static_min_duration_s=float(individual_cfg['stationary_min_duration_seconds']),
-        locomotion_min_duration_s=float(individual_cfg['locomotion_min_duration_seconds']),
+        moving_min_duration_s=float(individual_cfg.get(
+            'moving_min_duration_seconds', individual_cfg.get('locomotion_min_duration_seconds', 0.5))),
         static_max_radius_cm=float(individual_cfg['stationary_max_center_radius_cm']),
         static_transient_max_s=float(individual_cfg['stationary_transient_max_duration_seconds']),
         static_detection_gap_max_s=float(individual_cfg.get('stationary_detection_gap_max_seconds', 1.0)),
         static_transient_max_displacement_cm=float(individual_cfg['stationary_transient_max_displacement_cm']),
-        locomotion_pause_max_s=float(individual_cfg.get('locomotion_stop_gap_seconds', 1.0)),
+        moving_pause_max_s=float(individual_cfg.get(
+            'moving_stop_gap_seconds', individual_cfg.get('locomotion_stop_gap_seconds', 1.0))),
         enable_posture_screen=bool(individual_cfg.get('enable_posture_screen', False)),
     )
     individual = individual_rule_masks(centers, valid, analysis_fps, keypoints_cm=keypoints,
                                        reference_body_cm=float(kin.get('reference_body_cm', 7.918)),
                                        config=individual_config)
     stationary = individual.masks['stationary']
-    locomotion = individual.masks['locomotion']
+    moving = individual.masks['moving']
     running_min_speed_cm_s = float(individual_cfg['running_min_speed_cm_s'])
     for mouse in range(mice):
         for behavior, mask, score in (
@@ -2378,8 +2403,8 @@ def _extended_individual_and_group_events(
                 ),
             ),
             (
-                "locomotion",
-                locomotion[:, mouse],
+                "moving",
+                moving[:, mouse],
                 np.clip(
                     speed[:, mouse] / max(running_min_speed_cm_s, 1e-6),
                     0.0,

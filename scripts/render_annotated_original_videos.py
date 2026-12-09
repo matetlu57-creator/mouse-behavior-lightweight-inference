@@ -86,7 +86,7 @@ def main() -> int:
         "Dispersal": args.dispersal_dir,
         "Social clustering": args.social_clustering_dir,
         "Static": args.static_dir,
-        "Locomotion": args.locomotion_dir,
+        "Moving": args.locomotion_dir,
     }
 
     tasks: list[dict[str, Any]] = []

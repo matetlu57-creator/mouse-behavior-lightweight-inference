@@ -160,7 +160,7 @@ def predict_rule_trees(model: dict[str, Any], scene: np.ndarray,
         size_value, _ = _tree_value(model["count_trees"][behavior], scene)
         count = max(3, int(round(float(size_value[0]))))
     else:
-        count = 1 if behavior in {"isolation", "stationary", "locomotion"} else 2
+        count = 1 if behavior in {"isolation", "stationary", "moving", "locomotion"} else 2
     count = min(count, len(track_ids))
     if not count:
         return Top1Prediction(None, (), 0.0)
