@@ -393,3 +393,29 @@ def test_export_segment_optional_duration_gate_rejects_short_without_creating_di
     assert manifest["frame_count"] == 4
     assert ok_groom.is_dir()
 
+
+def test_export_segment_context_padding_preserves_surrounding_tracks_and_eval_window(sample, tmp_path):
+    import json
+
+    out_dir = tmp_path / "padded_crop"
+    manifest = export_segment(
+        sample,
+        out_dir,
+        start_frame=2,
+        end_frame=6,
+        behavior="Approach",
+        mouse_ids=(1, 2),
+        provenance={},
+        context_padding_s=2.0,
+    )
+    assert manifest["frame_count"] == 4
+    assert "context_tracks.json" in manifest["output_sha256"]
+    meta = json.loads((out_dir / "metadata.json").read_text(encoding="utf-8"))
+    ctx_info = meta["tracks"]["context_padding"]
+    assert ctx_info["filename"] == "context_tracks.json"
+    assert ctx_info["eval_window"] == {"start_frame": 2, "end_frame": 6}
+    tracks_main = json.loads((out_dir / "tracks.json").read_text(encoding="utf-8"))
+    tracks_ctx = json.loads((out_dir / "context_tracks.json").read_text(encoding="utf-8"))
+    assert len(tracks_main) == 4
+    assert len(tracks_ctx) == sample.frame_count > len(tracks_main)
+

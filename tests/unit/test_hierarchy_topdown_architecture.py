@@ -4,6 +4,7 @@ from __future__ import annotations
 from mouse_behavior.behavior.hierarchy_assembler import assemble_hierarchical_output
 from mouse_behavior.behavior.hierarchy_schema import (
     ALL_HIERARCHY_CANONICAL_BEHAVIORS,
+    LAYER_GROUP,
     LAYER_SOCIAL,
     SOCIAL_PRIORITY_ORDER,
     canonicalize_hierarchy_behavior,
@@ -81,6 +82,52 @@ def test_topdown_containment_huddling_contains_together_and_static_and_isolation
     assert cons["all_invariants_clean"] is True
 
 
+def test_cohesion_and_ambiguity_outweigh_size_in_group_tie() -> None:
+    events = [
+        {"canonical_behavior": "group_locomotion", "mouse_ids": [1, 2, 3, 4],
+         "core_mouse_ids": [1, 2, 3], "peripheral_mouse_ids": [4],
+         "start_frame": 0, "end_frame": 60, "cohesion": .5, "confidence": .79},
+        {"canonical_behavior": "group_locomotion", "mouse_ids": [1, 2, 3],
+         "start_frame": 0, "end_frame": 60, "cohesion": .95, "confidence": .82},
+    ]
+    out = assemble_hierarchical_output(events, fps=30)
+    event, = out.group_events
+    assert out.select_layer_blind_top1(LAYER_GROUP).mouse_ids == (1, 2, 3)
+    assert event.core_mouse_ids == (1, 2, 3)
+    assert event.confidence == .82 and event.duration_s == 2.
+    other, = event.ambiguous_alternatives
+    assert other.mouse_ids == (1, 2, 3, 4)
+    relaxed = assemble_hierarchical_output(events, fps=30, enforce_single_group_per_frame=False)
+    expanded = next(event for event in relaxed.group_events if len(event.mouse_ids) == 4)
+    assert expanded.to_flat_event_dict()["peripheral_mouse_ids"] == [4]
+
+
+def test_confidence_and_roles_are_additive_and_independent_of_duration() -> None:
+    events = [
+        {"canonical_behavior": "approach", "mouse_ids": [3, 1],
+         "actor_id": 3, "target_id": 1, "start_frame": 0, "end_frame": 20,
+         "confidence": "heuristic_candidate",
+         "observed_all_participants_frame_intervals": [[0, 10]]},
+        {"canonical_behavior": "approach", "mouse_ids": [9, 2],
+         "actor_id": 3, "target_id": 2, "start_frame": 0, "end_frame": 40,
+         "confidence": .5},
+        {"canonical_behavior": "together", "mouse_ids": [5, 6],
+         "actor_id": 5, "target_id": 6, "start_frame": 0, "end_frame": 60,
+         "confidence": float("nan")},
+    ]
+    out = assemble_hierarchical_output(events, fps=20)
+    measured, missing, undirected = out.to_dict()["layers"][LAYER_SOCIAL]
+    assert measured["confidence"] == missing["confidence"] == .5
+    assert measured["duration_s"] == 1. and missing["duration_s"] == 2.
+    assert (measured["actor_id"], measured["target_id"], measured["role_status"]) == (
+        3, 1, "measured_directed_role",
+    )
+    assert missing["actor_id"] == missing["target_id"] == -1 and missing["role_status"] == "unknown"
+    assert undirected["confidence"] == 0. and undirected["role_status"] == "undirected_not_applicable"
+    flat = out.flatten_to_events_json()[0]
+    assert flat["confidence"] == "heuristic_candidate" and flat["evidence_confidence"] == .5
+
+
 def test_strict_single_group_per_frame_and_social_priority_order() -> None:
     raw = [
         # Overlapping group subsets sharing mouse 1 & 2 -> higher priority / larger coherent group wins
@@ -145,3 +192,49 @@ def test_two_mouse_dispersal_fragment_dropped_and_does_not_suppress_collective_g
     assert len(out.group_events) == 1
     assert out.group_events[0].mouse_ids == (1, 2, 3, 4)
     assert out.containment_consistency_audit()["all_invariants_clean"] is True
+
+
+def test_entity_timelines_physical_confidence_ambiguity_and_eval_window() -> None:
+    """Verify Quote 1 fixes: per-entity timelines, physical margin confidence decoupled
+    from duration_s, individual Static-vs-Rearing ambiguous_alternatives, and eval_window."""
+    import numpy as np
+    from mouse_behavior.evaluation.exported_dataset_config import config_seed_parameters
+    from mouse_behavior.evaluation.exported_dataset_prediction import predict_features
+    from tests.regression import test_heuristics_v16_audit as audit
+
+    # 1) Entity timelines projection
+    raw = [
+        {"canonical_behavior": "huddle", "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 160, "cohesion": 1.0},
+        {"canonical_behavior": "together", "mouse_ids": [1, 2], "start_frame": 0, "end_frame": 90, "confidence": 0.85},
+        {"canonical_behavior": "stationary", "mouse_ids": [1], "start_frame": 0, "end_frame": 90, "confidence": 0.90},
+        {"canonical_behavior": "moving", "mouse_ids": [1], "start_frame": 90, "end_frame": 160, "confidence": 0.75},
+    ]
+    doc = assemble_hierarchical_output(raw, fps=30.0, total_frames=160).to_dict()
+    timelines = doc["entity_timelines"]
+    assert [ev["canonical_behavior"] for ev in timelines["individual"]["1"]] == ["stationary", "moving"]
+    assert [ev["canonical_behavior"] for ev in timelines["social"]["1_2"]] == ["together"]
+    assert [ev["canonical_behavior"] for ev in timelines["group"]["1_2_3"]] == ["huddle"]
+    assert [ev["canonical_behavior"] for ev in timelines["group_by_mouse"]["1"]] == ["huddle"]
+
+    # 2) Physical margin confidence (strong fast moving > borderline slow moving) & eval_window crop
+    f = audit.features(156, 2, reference_body_cm=7.918)
+    t = np.arange(156) / f.fps
+    # Mouse 0 moves fast (18 cm/s); Mouse 1 moves barely over 4 cm/s threshold (4.8 cm/s)
+    f.centers_cm[:, 0, 0] = 18.0 * t
+    f.centers_cm[:, 1, 0] = 4.8 * t
+    f.centers_cm[:, 1, 1] = 20.0
+    audit.sync(f)
+    audit.resync_kinematics(f)
+    pred = predict_features(
+        f,
+        config_seed_parameters({}),
+        enable_posture_screen=True,
+        eval_window=(60, 96),
+    )
+    h_doc = pred["hierarchical_output"]
+    assert h_doc["total_frames"] == 36
+    ind_t0 = h_doc["entity_timelines"]["individual"][str(int(f.track_ids[0]))][0]
+    ind_t1 = h_doc["entity_timelines"]["individual"][str(int(f.track_ids[1]))][0]
+    assert ind_t0["start_frame"] == 0 and ind_t0["end_frame"] == 36
+    assert ind_t0["confidence"] > ind_t1["confidence"] + 0.15
+    assert any(a["canonical_behavior"] == "stationary" for a in ind_t1["ambiguous_alternatives"])

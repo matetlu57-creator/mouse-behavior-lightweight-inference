@@ -40,11 +40,11 @@ def _connected_by_distance(
     return out
 
 
-def _unknown_envelope(state, observed, fps, maximum_gap_s):
+def _unknown_envelope(state, partial_compact, fps, maximum_gap_s):
     envelope = state.copy()
     for low, high in runs(~state):
         if (low > 0 and high < len(state) and state[low - 1] and state[high]
-                and not observed[low:high].any()
+                and partial_compact[low:high].all()
                 and (high - low) / fps <= maximum_gap_s + 1e-12):
             envelope[low:high] = True
     return envelope
@@ -118,12 +118,13 @@ def formation_masks(centers, observed, compact, fps, config: GroupHeuristicConfi
     dist_masked = np.where(observed, dist_to_mean, 0.0)
     obs_rad = np.where(obs_cnt >= 2, dist_masked.max(axis=1), np.inf)
 
-    chain_connected = _connected_by_distance(safe_centers, observed, float(neighbor_cm) * 1.5)
+    chain_connected = _connected_by_distance(safe_centers, observed, float(neighbor_cm) * 1.15)
     dense = compact & known & ((obs_rad <= env_cm) | chain_connected)
     minimum = max(1, int(np.ceil(config.clustering_final_stability_s * fps - 1e-9)))
-    state_envelope = _unknown_envelope(dense, known, fps, config.clustering_unknown_gap_s)
+    partial_compact = ~known & compact & (obs_cnt >= 2)
+    state_envelope = _unknown_envelope(dense, partial_compact, fps, config.clustering_unknown_gap_s)
     episodes = [(low, high) for low, high in runs(state_envelope)
-                if any(b - a >= minimum for a, b in runs(dense[low:high]))
+                if dense[low:high].sum() >= minimum
                 and dense[low:high].mean() >= config.clustering_min_observed_fraction]
 
     output, support = legacy_mask.copy(), legacy_motion.copy()
@@ -139,8 +140,7 @@ def formation_masks(centers, observed, compact, fps, config: GroupHeuristicConfi
             safe_centers[partial_sel], observed[partial_sel], occ_edge_limit,
         )
 
-    occ_env = _unknown_envelope(occ_dense, obs_cnt > 0, fps, config.clustering_unknown_gap_s)
-    occ_episodes = [(low, high) for low, high in runs(occ_env)
+    occ_episodes = [(low, high) for low, high in runs(occ_dense)
                     if any(b - a >= minimum for a, b in runs(occ_dense[low:high]))
                     and occ_dense[low:high].mean() >= config.clustering_min_observed_fraction]
 
@@ -243,8 +243,8 @@ def formation_masks(centers, observed, compact, fps, config: GroupHeuristicConfi
                     continue
                 if not toward[max(0, low - lookback):high].any():
                     continue
-                arrivals = [i + low for a, b in runs(state_mask[low:high])
-                            for i in range(a, b - minimum + 1)]
+                dense_rows = np.flatnonzero(state_mask[low:high])
+                arrivals = dense_rows[:len(dense_rows) - minimum + 1] + low
                 ep_min_rad = float(obs_rad[low:high][state_mask[low:high]].min()) if state_mask[low:high].any() else np.inf
                 for arrival in arrivals:
                     if not valid_pair[arrival]:

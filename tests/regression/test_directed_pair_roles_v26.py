@@ -82,6 +82,25 @@ def test_missing_neck_does_not_promote_velocity_fallback_to_measured_head_direct
     assert (roles["approach_target"] == -1).all()
 
 
+@pytest.mark.parametrize("missing_pose", [False, True])
+def test_blind_hierarchy_exports_only_measured_approach_roles(missing_pose):
+    from mouse_behavior.evaluation.exported_dataset_prediction import predict_features
+
+    f = _approach()
+    if missing_pose:
+        f.collective_keypoints_cm[:, 0, 3] = np.nan
+    hierarchy = predict_features(f, config_seed_parameters({}))["hierarchical_output"]
+    approach, = (event for event in hierarchy["layers"]["social"]
+                 if event["canonical_behavior"] == "approach")
+    assert 0.0 < approach["confidence"] <= 1.0
+    if missing_pose:
+        assert (approach["actor_id"], approach["target_id"], approach["role_status"]) == (-1, -1, "unknown")
+    else:
+        assert (approach["actor_id"], approach["target_id"]) == (100, 101)
+        assert approach["role_status"] == "event_direction_with_measured_support"
+        assert approach["role_support_frame_intervals"]
+
+
 def test_fully_backward_pose_cannot_establish_directed_chase():
     f = _chase()
     f.collective_keypoints_cm[:, 0] = (

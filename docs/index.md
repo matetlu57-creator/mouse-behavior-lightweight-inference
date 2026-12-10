@@ -36,6 +36,37 @@ Vectorized behavior algorithms use integer slot indices for array efficiency. `t
 
 Event tables add label fields next to numeric actor/target/contact/member slots. Website track export contains `track_id` (array slot), `visual_track_id`, `animal_id`, `identity_source`, and `identity_confidence`. Consumers must use `animal_id` for biological identity and treat `track_id` only as an internal row/slot key.
 
+### Hierarchical behavior events
+
+`hierarchical_behavior_output_v1` retains its layer, interval, legacy score, and
+containment fields. Each event has a numeric `confidence` in `[0, 1]` that
+combines participant observation support with physical feature-margin strength
+(completely decoupled from `duration_s` and legacy `score`). A record with no
+supplied evidence receives 0. This heuristic support measure is independent of
+the legacy duration-weighted score and is uncalibrated. Flat event exports with
+a legacy text confidence label preserve that label and add the numeric value as
+`evidence_confidence`.
+
+`entity_timelines` projects all arbitrated events into non-overlapping
+chronological streams per entity (`individual` per mouse, `social` per pair,
+`group` per member tuple, and `group_by_mouse` per mouse).
+
+`ambiguous_alternatives` records up to three overlapping same-layer candidates
+with comparable support. Each entry carries its canonical behavior, participant
+IDs, and confidence. Alternatives are advisory and have no containment edges.
+Directed social events export `actor_id`, `target_id`, and `role_status`.
+Unknown or conflicting direction uses -1 for both IDs. Together uses
+`undirected_not_applicable`. Group events partition their participant IDs into
+`core_mouse_ids` and `peripheral_mouse_ids`. Legacy group input without
+membership evidence keeps all of its declared IDs as core.
+
+For cropped clip evaluation, `segment_export.export_segment(..., context_padding_s=2.0)`
+optionally writes surrounding trajectories into `context_tracks.json` and records
+`metadata.tracks.context_padding.eval_window`, so `predict_features(..., eval_window=...)`
+and `reconciled_evaluation` compute boundary-sensitive kinematics, posture, and
+prior-contact context across the padded window while cropping scored intervals
+strictly to `eval_window`.
+
 ## Modules
 
 - `pose_cache.py`: sequential Ultralytics `model.track(..., persist=True)` cache creation.

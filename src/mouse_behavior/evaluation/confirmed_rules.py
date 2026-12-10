@@ -770,7 +770,7 @@ def _coherent_epoch_action(
 
 def _coherent_observed_attack_action(
     f, edge, social_config, *, point_kinematics=None,
-    allow_observed_run_extension=True, continuation_proximity=None,
+    allow_observed_run_extension=True, continuation_proximity=None, role_support=None,
 ):
     """Return retained V24 or epoch-qualified action with a center-near onset."""
     result = np.zeros(len(f.valid), dtype=bool)
@@ -853,10 +853,13 @@ def _coherent_observed_attack_action(
                 frame_mask=active)
             confirmation = (np.isfinite(target_gap)
                             & (target_gap <= social_config.attack_new_action_target_surface_max_gap_cm))
-            result |= _coherent_epoch_action(
+            actor_action = _coherent_epoch_action(
                 seed & active, active, joint, f.valid[:, actor],
                 positions_by_kind[0], positions_by_kind[1], near, f.fps, social_config,
                 confirmation=confirmation)
+            result |= actor_action
+            if role_support is not None:
+                role_support[direction] |= actor_action
             continue
         for start, end in runs(seed):
             low, high = start, end
@@ -865,6 +868,8 @@ def _coherent_observed_attack_action(
             while high < len(active) and high - end < continuation and active[high]:
                 high += 1
             result[low:high] = True
+            if role_support is not None:
+                role_support[direction, low:high] = True
     return _single_bout_mask(result, f.fps, social_config.attack_min_duration_s)
 
 
@@ -915,8 +920,10 @@ def _attack_action_mask(
     """
     result = np.zeros(len(f.valid), dtype=bool)
     heavy_result = np.zeros_like(result)
+    actor_support = np.zeros((2, len(f.valid)), bool) if channels is not None else None
     if channels is not None:
-        channels.update(light_observed_acceleration=result, heavy_repeated_target_boxes=heavy_result)
+        channels.update(light_observed_acceleration=result, heavy_repeated_target_boxes=heavy_result,
+                        actor_support=actor_support)
     if f.centers_cm is None:
         return result
     left, right = int(f.pair_i[edge]), int(f.pair_j[edge])
@@ -932,6 +939,8 @@ def _attack_action_mask(
             f, edge, social_config, point_kinematics=cache,
             channels=baseline_channels, allow_contact_rescue=False,
         )
+        if actor_support is not None:
+            actor_support |= baseline_channels["actor_support"]
         gap = body_footprint_distances(
             f, edge, max_body_lengths=social_config.attack_contact_max_footprint_body_lengths,
             frame_mask=visible & ~near,
@@ -961,14 +970,16 @@ def _attack_action_mask(
             # A new footprint cue must not create a standalone heavy event in
             # a normal contact clip whose tracker also happens to blink.
             measured_candidate = expanded_heavy & established_process & visible
+            if actor_support is not None:
+                actor_support |= candidate_channels["actor_support"] & measured_candidate
         else:
             measured_candidate = np.zeros_like(baseline)
         coherent_baseline = _coherent_observed_attack_action(
             f, edge, social_config, point_kinematics=cache,
-            allow_observed_run_extension=False)
+            allow_observed_run_extension=False, role_support=actor_support)
         coherent_extension = (_coherent_observed_attack_action(
             f, edge, social_config, point_kinematics=cache,
-            continuation_proximity=(near & visible) | contact)
+            continuation_proximity=(near & visible) | contact, role_support=actor_support)
             if allow_observed_attack_extension else np.zeros_like(coherent_baseline))
         coherent = coherent_baseline | coherent_extension
 
@@ -1076,7 +1087,7 @@ def _attack_action_mask(
             )
     toward_min = 0.0
     if points is not None:
-        for actor, target in ((left, right), (right, left)):
+        for direction, (actor, target) in enumerate(((left, right), (right, left))):
             head = np.asarray(points[:, actor, :3], float)
             complete_head = np.isfinite(head).all(axis=(1, 2))
             head_center = np.where(complete_head[:, None], head.mean(axis=1), np.nan)
@@ -1125,13 +1136,17 @@ def _attack_action_mask(
                            and active[stop]):
                         stop += 1
                     result[start:stop] = True
+                    if actor_support is not None:
+                        actor_support[direction, start:stop] |= (
+                            active | (seed & (toward_velocity > 0))
+                        )[start:stop]
 
     boxes = f.collective_boxes_cm
     if boxes is None:
         return result
     anchor_width = max(1, int(np.ceil(social_config.attack_anchor_window_s * f.fps)))
     cycle_limit = int(np.floor(social_config.attack_box_gap_max_s * f.fps + 1e-9))
-    for actor, target in ((left, right), (right, left)):
+    for direction, (actor, target) in enumerate(((left, right), (right, left))):
         target_box_visible = np.isfinite(boxes[:, target]).all(axis=1)
         offset = f.centers_cm[:, target] - f.centers_cm[:, actor]
         actor_velocity = f.velocity_cm_s[:, actor]
@@ -1177,6 +1192,8 @@ def _attack_action_mask(
                 end = repeated[-1][1] + 1
                 if end - start >= minimum:
                     heavy_result[start:end] = True
+                    if actor_support is not None:
+                        actor_support[direction, start:end] |= anchor_motion[start:end]
     return result | heavy_result
 
 def _open_approach_mask(
@@ -1686,6 +1703,9 @@ def _base_pair_rule_masks(
         )
         if role_evidence is not None:
             role_evidence[edge] = {"approach": approach_evidence, "chasing": chase_evidence}
+            if "actor_support" in attack_channels:
+                support = attack_channels["actor_support"]
+                role_evidence[edge]["attack"] = {"candidates": support, "facing": support}
 
         head = np.zeros(len(f.valid), bool)
         tail = np.zeros(len(f.valid), bool)
@@ -2086,6 +2106,7 @@ def pair_rule_masks(
     *, allow_contact_extension: bool = True,
     allow_observed_attack_extension: bool = True,
     roles: dict[str, np.ndarray] | None = None,
+    include_all_directed_roles: bool = False,
     _geom_cache: dict | None = None,
     _orientation=None,
     _edge_subset: set[int] | None = None,
@@ -2143,7 +2164,23 @@ def pair_rule_masks(
                     ),
                 )
         if roles is not None:
-            _collect_pair_roles(f, result, role_evidence, roles)
+            if include_all_directed_roles:
+                for edge, directions in role_evidence.items():
+                    joint = visible[:, edge]
+                    endpoints = {kind: _edge_endpoint_distances(f, edge, kind, geom_cache)
+                                 for kind in ("head", "tail")}
+                    for kind, alternate in (("head", "tail"), ("tail", "head")):
+                        limit = getattr(social_config, f"dist_nose_{kind}_contact_max_cm")
+                        extension_limit = getattr(social_config, f"contact_{kind}_extension_distance_cm")
+                        if allow_contact_extension:
+                            limit = max(limit, extension_limit)
+                        support = np.stack([
+                            joint & (distance <= limit)
+                            & _closest_contact_endpoint(distance, endpoints[alternate])
+                            for distance in endpoints[kind]
+                        ])
+                        directions[kind + "_contact"] = {"candidates": support, "facing": support}
+            _collect_pair_roles(f, result, role_evidence, roles, include_all_directed_roles)
         return result
 
     if not allow_contact_extension:
@@ -2226,19 +2263,31 @@ def pair_rule_masks(
 
 
 def _collect_pair_roles(f: ExportedFeatures, masks: dict, evidence: dict,
-                        roles: dict[str, np.ndarray]) -> None:
+                        roles: dict[str, np.ndarray], include_all_directed_roles: bool = False) -> None:
     """Publish actual visual IDs, never slots; -1 is unknown/nonbehavior."""
     roles.update(new_role_buffers(f.pair_distance_cm.shape))
+    names = ["approach", "chasing"]
+    if include_all_directed_roles:
+        names.extend(("attack", "head_contact", "tail_contact"))
+        for name in names:
+            shape = f.pair_distance_cm.shape
+            roles.setdefault(name + "_actor", np.full(shape, -1, dtype=np.int64))
+            roles.setdefault(name + "_target", np.full(shape, -1, dtype=np.int64))
+            roles[name + "_ambiguous"] = np.zeros(shape, dtype=bool)
     for edge, directions in evidence.items():
         left, right = int(f.pair_i[edge]), int(f.pair_j[edge])
         for behavior, observed in directions.items():
-            if not observed:
+            if not observed or behavior not in names:
                 continue
             actor, target = assign_event_roles(
                 masks[behavior][:, edge], observed["candidates"], observed["facing"],
                 f.track_ids, left, right)
             roles[behavior + "_actor"][:, edge] = actor
             roles[behavior + "_target"][:, edge] = target
+            if include_all_directed_roles:
+                roles[behavior + "_ambiguous"][:, edge] = (
+                    (observed["candidates"] & observed["facing"]).all(axis=0) & masks[behavior][:, edge]
+                )
 
 
 def pair_rule_roles(

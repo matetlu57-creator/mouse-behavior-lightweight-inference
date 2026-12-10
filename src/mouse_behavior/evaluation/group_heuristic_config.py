@@ -40,6 +40,7 @@ class GroupHeuristicConfig:
     clustering_motion_lookback_s: float = 3.0
     clustering_min_toward_fraction: float = 0.7
     clustering_min_observed_fraction: float = 0.8
+    locomotion_max_neighbor_distance_cm: float = 52.0
 
     def __post_init__(self):
         for name, value in vars(self).items():

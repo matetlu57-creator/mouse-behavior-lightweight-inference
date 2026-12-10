@@ -136,17 +136,19 @@ def refine_group_locomotion_segments(
         )
         active_speed_cm_s = float(cfg.locomotion_active_speed_cm_s)
         max_pair_d = float(cfg.locomotion_max_pair_distance_cm)
+        neighbor_limit = min(max_pair_d, float(cfg.locomotion_max_neighbor_distance_cm))
         dir_thresh = min(
             float(params.group_locomotion_min_direction_similarity),
             float(cfg.locomotion_min_direction_similarity),
         )
 
         all_obs = observed.all(axis=1)
+        obs_cnt = observed.sum(axis=1)
         moving = observed & np.isfinite(speed) & (speed >= active_speed_cm_s)
-        moving_all = moving.all(axis=1)
+        moving_cnt = moving.sum(axis=1)
 
         contradicted = np.zeros(span, dtype=bool)
-        spatial_ok = all_obs.copy()
+        spatial_ok = obs_cnt >= 3
         dir_cos = np.full(span, np.nan, dtype=float)
         centroids_cm = np.full((span, 2), np.nan, dtype=float)
         rads_cm = np.full(span, np.nan, dtype=float)
@@ -162,21 +164,35 @@ def refine_group_locomotion_segments(
                 if float(pair_d.max()) >= max_pair_d:
                     contradicted[idx] = True
                     spatial_ok[idx] = False
-            if all_obs[idx] and moving_all[idx]:
-                sp_row = speed[idx]
-                if (sp_row > 1e-6).all():
-                    units = velocity[idx] / sp_row[:, None]
-                    cos_vals = [
-                        float(np.dot(units[a], units[b]))
-                        for a, b in combinations(range(k), 2)
-                    ]
-                    if cos_vals:
-                        dir_cos[idx] = float(np.mean(cos_vals))
+                elif len(obs_cols) >= 3:
+                    # Connected-flock check within neighbor_limit (~20 cm) blocks 45 cm distant outliers
+                    adj_f = pair_d <= neighbor_limit + 1e-9
+                    np.fill_diagonal(adj_f, False)
+                    visited_f = {0}
+                    stack_f = [0]
+                    while stack_f:
+                        cur_f = stack_f.pop()
+                        for nb_f in np.flatnonzero(adj_f[cur_f]):
+                            nb_i = int(nb_f)
+                            if nb_i not in visited_f:
+                                visited_f.add(nb_i)
+                                stack_f.append(nb_i)
+                    if len(visited_f) < len(obs_cols):
+                        spatial_ok[idx] = False
+            mov_cols = np.flatnonzero(moving[idx] & (speed[idx] > 1e-6))
+            if len(mov_cols) >= 3:
+                units = velocity[idx, mov_cols] / speed[idx, mov_cols, None]
+                cos_vals = [
+                    float(np.dot(units[a], units[b]))
+                    for a, b in combinations(range(len(mov_cols)), 2)
+                ]
+                if cos_vals:
+                    dir_cos[idx] = float(np.mean(cos_vals))
 
+        lagged_sync_ok = (k >= 4) & (moving_cnt >= k - 1)
         sync_mask = (
-            all_obs
-            & (moving.sum(axis=1) >= 3)
-            & moving_all
+            (moving_cnt >= 3)
+            & (((moving == observed).all(axis=1)) | lagged_sync_ok)
             & spatial_ok
             & np.isfinite(dir_cos)
             & (dir_cos >= dir_thresh)
@@ -277,18 +293,41 @@ def refine_group_locomotion_segments(
                     disps_cm.append(pts_m[-1] - pts_m[0])
                 if not mouse_paths or max(mouse_paths) <= 0.0:
                     return None
-                if (min(mouse_paths) / max(mouse_paths)) < min_participation_ratio:
-                    return None
                 if len(disps_cm) != k:
                     return None
+                max_m_path = max(mouse_paths)
+                core_cols = [col for col in range(k) if (mouse_paths[col] / max_m_path) >= min_participation_ratio]
+                lag_cols = [col for col in range(k) if col not in core_cols]
+                if lag_cols:
+                    max_idle_lag = int(round(0.85 * fps))
+                    if k < 4 or len(core_cols) < 3:
+                        return None
+                    leader_pts = np.concatenate(
+                        [
+                            centers_cm[sub_b_s:sub_b_e, col][observed[sub_b_s:sub_b_e, col]]
+                            for col in core_cols
+                            if observed[sub_b_s:sub_b_e, col].any()
+                        ],
+                        axis=0,
+                    )
+                    for col in lag_cols:
+                        idle_f = int((observed[sub_b_s:sub_b_e, col] & ~moving[sub_b_s:sub_b_e, col]).sum())
+                        if (mouse_paths[col] / max_m_path) < 0.25 or idle_f > max_idle_lag or len(leader_pts) == 0:
+                            return None
+                        f_pts = centers_cm[sub_b_s:sub_b_e, col][observed[sub_b_s:sub_b_e, col]]
+                        t_dists = np.min(np.linalg.norm(f_pts[:, None, :] - leader_pts[None, :, :], axis=2), axis=1)
+                        if float(np.median(t_dists)) > 8.0 or float(np.percentile(t_dists, 85)) > 12.0:
+                            return None
                 norms = [float(np.linalg.norm(d)) for d in disps_cm]
                 if min(norms) <= 1e-6:
                     return None
                 min_net_req = float(cfg.locomotion_min_net_displacement_cm) * 0.7 * min(
                     1.0, eff_min_duration_s / 3.0
                 )
-                if min(norms) + 1e-9 < min_net_req:
-                    return None
+                for col, nm in enumerate(norms):
+                    req_c = min_net_req if col in core_cols else 0.45 * min_net_req
+                    if nm + 1e-9 < req_c:
+                        return None
                 units = [d / max(n, 1e-9) for d, n in zip(disps_cm, norms)]
                 pair_cos = [
                     float(np.dot(units[a], units[b]))
@@ -298,6 +337,8 @@ def refine_group_locomotion_segments(
                     return None
 
                 cropped = update_segment_bounds(event, sub_true_s, sub_true_e, fps, suffix="gloco_crop")
+                cropped["core_mouse_ids"] = sorted(int(mids[col]) for col in core_cols)
+                cropped["peripheral_mouse_ids"] = sorted(int(mids[col]) for col in lag_cols)
                 supp_intervals = _observed_support_intervals(bout_sync, sub_true_s)
                 cropped["canonical_support_frame_intervals"] = supp_intervals
                 cropped["canonical_support_frame_count"] = sync_count

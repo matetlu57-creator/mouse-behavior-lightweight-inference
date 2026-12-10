@@ -515,15 +515,30 @@ def infer_window_events(rows: list[dict], fps: float, scale: dict, params, *,
     if features.track_selection_truncated or list(map(int, features.track_ids)) != track_ids:
         raise ValueError("canonical feature loading truncated visual IDs")
     result = []
-    individual = individual_rule_masks(
+    raw_bounds = scale.get("arena_bounds_cm") if isinstance(scale, dict) else None
+    arena_bounds_cm = tuple(float(v) for v in raw_bounds) if raw_bounds is not None and len(raw_bounds) == 4 else None
+    ind_cfg = _individual_config(params, enable_posture_screen=(posture_mode == "calibrated"))
+    ind_res = individual_rule_masks(
         features.centers_cm, features.valid, fps, keypoints_cm=features.collective_keypoints_cm,
         boxes_cm=features.collective_boxes_cm, reference_body_cm=features.reference_body_cm,
-        config=_individual_config(params, enable_posture_screen=(posture_mode == "calibrated"))).masks
+        config=ind_cfg, arena_bounds_cm=arena_bounds_cm)
+    individual = ind_res.masks
+    from mouse_behavior.evaluation.exported_dataset_prediction import _individual_confidence_and_ambiguity
     individual_names = ("stationary", "moving", "grooming", "rearing") if posture_mode == "calibrated" else ("stationary", "moving")
     for name in individual_names:
         for slot, track in enumerate(features.track_ids):
             for start, end in _runs(individual[name][:, slot]):
-                result.append(_evidence(_event(name, [track], start, end), features.valid[:, slot]))
+                ev_ind = _evidence(_event(name, [track], start, end), features.valid[:, slot])
+                ind_conf, ind_alts = _individual_confidence_and_ambiguity(
+                    name, slot, int(track), start, end,
+                    valid=features.valid, diagnostics=ind_res.diagnostics,
+                    reference_body_cm=features.reference_body_cm,
+                    motion_thresh_cm_s=ind_cfg.motion_speed_threshold_cm_s,
+                )
+                ev_ind["evidence_confidence"] = round(ind_conf, 6)
+                if ind_alts:
+                    ev_ind["ambiguous_alternatives"] = ind_alts
+                result.append(ev_ind)
     roles: dict[str, np.ndarray] = {}
     unified_social_params = social_profiles(params, UNIFIED_SOCIAL_HEURISTIC_CONFIG)[0]
     social = pair_rule_masks(
@@ -572,6 +587,11 @@ def infer_window_events(rows: list[dict], fps: float, scale: dict, params, *,
         observed = features.valid[:, [slots[int(track)] for track in candidate.target_ids]].all(axis=1)
         for start, end in candidate.frame_intervals:
             event = _evidence(_event(candidate.behavior, candidate.target_ids, start, end), observed)
+            if candidate.cohesion is not None:
+                event["cohesion"] = candidate.cohesion
+            if candidate.core_mouse_ids is not None:
+                event["core_mouse_ids"] = list(candidate.core_mouse_ids)
+                event["peripheral_mouse_ids"] = sorted(set(candidate.target_ids) - set(candidate.core_mouse_ids))
             if candidate.support_frame_intervals is not None:
                 event["canonical_support_frame_intervals"] = [
                     (max(start, a), min(end, b)) for a, b in candidate.support_frame_intervals

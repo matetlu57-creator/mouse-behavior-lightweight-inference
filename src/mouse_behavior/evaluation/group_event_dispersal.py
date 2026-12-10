@@ -43,6 +43,7 @@ def _departure_origins(
     pair_near_at_start: np.ndarray | None = None,
     boxes_cm: np.ndarray | None = None,
     box_gap_cm: float | None = None,
+    max_late_frames: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Record each existing visual ID's first observation in the connected pile region.
 
@@ -96,14 +97,16 @@ def _departure_origins(
         if boxes_cm is not None:
             admitted_boxes.append(boxes_cm[start, slot])
 
-    # Progressively admit occluded mice in chronological first-seen order against
-    # the connected pile region boundary (never backfilling far-first IDs).
+    # Admit occluded pile members only within the bounded origin window (never
+    # chaining late passersby from deep inside the clip, while still allowing
+    # t=0 edge mice bridged by an interior neighbor occluded for a few start frames).
+    late_limit = (start + int(max_late_frames)) if max_late_frames is not None else n_frames
     late_candidates: list[tuple[int, int]] = []
     for slot in range(n_slots):
         if joins[slot] < n_frames:
             continue
         seen = np.flatnonzero(observed[start:, slot]) + start
-        if len(seen):
+        if len(seen) and int(seen[0]) <= late_limit:
             late_candidates.append((int(seen[0]), slot))
     late_candidates.sort()
     changed = True

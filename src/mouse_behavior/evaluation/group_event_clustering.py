@@ -182,7 +182,7 @@ def _clustering_process(f: ExportedFeatures, members: tuple[int, ...], near: np.
     known_all = obs_all.all(axis=1)
     mean_pt = safe_centers.sum(axis=1) / max(len(members), 1)
     radius = np.where(known_all, np.linalg.norm(safe_centers - mean_pt[:, None], axis=2).max(axis=1), np.inf)
-    chain_connected = _connected_by_distance(safe_centers, obs_all, float(neighbor_cm) * 1.5)
+    chain_connected = _connected_by_distance(safe_centers, obs_all, float(neighbor_cm) * 1.15)
     dense = compact & known_all & ((radius <= env_cm) | chain_connected)
     minimum = max(1, int(np.ceil(config.clustering_final_stability_s * f.fps - 1e-9)))
     mask = np.zeros(len(f.valid), bool)
@@ -262,8 +262,28 @@ def _clustering_process(f: ExportedFeatures, members: tuple[int, ...], near: np.
         f, members, velocity, speed, config, observed, centers, env_cm
     ):
         return _GroupProcess()
+    stable_support = mask & dense
+    if not stable_support.any() and mask.any():
+        post_motion = mask & ~motion_mask
+        stable_support = post_motion if post_motion.any() else mask
+    if stable_support.any():
+        internal = np.flatnonzero(np.isin(f.pair_i, members) & np.isin(f.pair_j, members))
+        stable_links = near[stable_support][:, internal]
+        member_rates = []
+        core_members = []
+        for member in members:
+            incident = (f.pair_i[internal] == member) | (f.pair_j[internal] == member)
+            attached_rate = float(stable_links[:, incident].any(axis=1).mean())
+            member_rates.append(attached_rate)
+            if attached_rate >= .60:
+                core_members.append(member)
+        cohesion = float(np.mean(member_rates)) if member_rates else 0.0
+    else:
+        cohesion = None
+        core_members = None
     return _GroupProcess(float(mask.sum()) / f.fps, mask_intervals(mask),
-                         mask_intervals(motion_mask))
+                         mask_intervals(motion_mask), cohesion=cohesion,
+                         core_members=tuple(core_members) if core_members is not None else None)
 
 
 def _clustering_event(*args, **kwargs) -> float:
@@ -274,27 +294,51 @@ def _clustering_event(*args, **kwargs) -> float:
 def _synchronous_process(f: ExportedFeatures, members: tuple[int, ...], velocity: np.ndarray,
                        speed: np.ndarray, p: HeuristicParameters,
                        config: GroupHeuristicConfig) -> _GroupProcess:
-    observed = f.valid[:, members] & np.isfinite(speed[:, members])
-    moving = observed & (speed[:, members] >= p.collective_active_speed_cm_s)
+    observed = f.valid[:, members] & np.isfinite(f.centers_cm[:, members]).all(axis=-1)
+    moving = observed & np.isfinite(speed[:, members]) & (speed[:, members] >= p.collective_active_speed_cm_s)
     unit = velocity[:, members] / np.maximum(speed[:, members, None], 1e-9)
-    pair_cosines = [np.sum(unit[:, left] * unit[:, right], axis=1)
-                   for left, right in combinations(range(len(members)), 2)]
-    direction = np.mean(pair_cosines, axis=0)
+    left, right = np.triu_indices(len(members), k=1)
+    pair_cosines = np.sum(unit[:, left] * unit[:, right], axis=2)
+    moving_pairs = moving[:, left] & moving[:, right] & np.isfinite(pair_cosines)
+    pair_count = moving_pairs.sum(axis=1)
+    direction = np.divide(np.where(moving_pairs, pair_cosines, 0.0).sum(axis=1), pair_count,
+                          out=np.full(len(observed), np.nan), where=pair_count > 0)
     internal = np.flatnonzero(np.isin(f.pair_i, members) & np.isin(f.pair_j, members))
+    if len(internal) != len(left):
+        return _GroupProcess()
     distances = f.pair_distance_cm[:, internal]
     max_pair_d = min(p.group_locomotion_max_distance_cm, config.locomotion_max_pair_distance_cm)
-    spatial = (np.isfinite(distances).all(axis=1) & (distances < max_pair_d).all(axis=1))
-    synchronous = moving.all(axis=1) & spatial & (direction >= p.group_locomotion_min_direction_similarity)
+    neighbor_limit = min(max_pair_d, config.locomotion_max_neighbor_distance_cm)
+    pair_observed = f.valid[:, f.pair_i[internal]] & f.valid[:, f.pair_j[internal]]
+    safe_member_centers = np.where(observed[:, :, None], f.centers_cm[:, members], 0.0)
+    obs_member_cnt = observed.sum(axis=1)
+    flock_connected = np.ones(len(observed), dtype=bool)
+    multi_obs = np.flatnonzero(obs_member_cnt >= 2)
+    if len(multi_obs):
+        flock_connected[multi_obs] = _connected_by_distance(
+            safe_member_centers[multi_obs], observed[multi_obs], float(neighbor_limit)
+        )
+    contradicted = (pair_observed & (~np.isfinite(distances) | (distances >= max_pair_d))).any(axis=1)
+    min_direction = p.group_locomotion_min_direction_similarity
+    lagged_ok = (len(members) >= 4) & (moving.sum(axis=1) >= len(members) - 1)
+    synchronous = ((moving.sum(axis=1) >= 3) & (((moving == observed).all(axis=1)) | lagged_ok)
+                   & flock_connected & ~contradicted & (direction >= min_direction))
     if np.count_nonzero(synchronous) / f.fps + 1e-12 < config.locomotion_simultaneous_min_s:
         return _GroupProcess()
     if not (moving.sum(axis=0) / f.fps >= MIN_MOTION_SUPPORT_SECONDS).all():
         return _GroupProcess()
 
-    pair_observed = f.valid[:, f.pair_i[internal]] & f.valid[:, f.pair_j[internal]]
-    contradicted = (pair_observed & (~np.isfinite(distances) | (distances >= max_pair_d))).any(axis=1)
+    peer_count = np.zeros_like(moving, dtype=np.int16)
+    for index, (i, j) in enumerate(zip(left, right)):
+        peer = moving_pairs[:, index] & (pair_cosines[:, index] >= min_direction) & ~contradicted
+        peer_count[:, i] += peer
+        peer_count[:, j] += peer
+    aligned = peer_count >= 2
 
     # Extract contiguous moving bouts rather than bridging arbitrary long stationary pauses across a clip.
     active_bout = moving.any(axis=1) & ~contradicted
+    if len(members) > 3:
+        active_bout &= aligned.sum(axis=1) >= 3
     max_pause_frames = int(np.floor(3.0 * f.fps + 1e-9))
     for gap_lo, gap_hi in runs(~active_bout):
         if (gap_lo > 0 and gap_hi < len(active_bout)
@@ -305,6 +349,8 @@ def _synchronous_process(f: ExportedFeatures, members: tuple[int, ...], velocity
 
     qualifying: list[tuple[int, int]] = []
     support_mask = np.zeros(len(f.valid), dtype=bool)
+    core_counts = np.zeros(len(members), dtype=int)
+    qualities: list[tuple[float, int]] = []
     for start, stop in runs(active_bout):
         duration = (stop - start) / f.fps
         if duration <= p.group_locomotion_min_duration_s:
@@ -316,12 +362,57 @@ def _synchronous_process(f: ExportedFeatures, members: tuple[int, ...], velocity
             continue
         if not (moving[start:stop].sum(axis=0) / f.fps >= MIN_MOTION_SUPPORT_SECONDS).all():
             continue
-        move_all_bout = moving[start:stop].all(axis=1)
-        valid_dir = move_all_bout & np.isfinite(direction[start:stop])
+        visible_motion = moving[start:stop].sum(axis=1) >= 3
+        valid_dir = visible_motion & np.isfinite(direction[start:stop])
         if not valid_dir.any():
             continue
         if float(np.mean(direction[start:stop][valid_dir])) < min(0.20, p.group_locomotion_min_direction_similarity):
             continue
+        if len(members) > 3:
+            # A mouse that only accompanies the core for a short stretch cannot
+            # borrow the other mice's motion duration to pass the member gate,
+            # unless it follows the same spatial trajectory corridor with a bounded phase lag.
+            aligned_bout = aligned[start:stop]
+            shared = visible_motion & ~contradicted[start:stop]
+            shared_count = int(shared.sum())
+            participation = (aligned_bout & shared[:, None]).sum(axis=0)
+            visible_shared = (observed[start:stop] & shared[:, None]).sum(axis=0)
+            core = (participation >= 0.80 * np.maximum(visible_shared, 1)) & (visible_shared >= 0.60 * shared_count)
+            low_part = np.flatnonzero(participation < 0.50 * shared_count)
+            if len(low_part):
+                leaders = [idx_m for idx_m in range(len(members)) if participation[idx_m] >= 0.50 * shared_count]
+                max_lag_idle_frames = int(round(0.85 * f.fps))
+                obs_idle = (observed[start:stop] & ~moving[start:stop]).sum(axis=0)
+                if (
+                    len(leaders) < 3
+                    or (participation[low_part] < 0.25 * shared_count).any()
+                    or (obs_idle[low_part] > max_lag_idle_frames).any()
+                ):
+                    continue
+                leader_pts = np.concatenate(
+                    [
+                        f.centers_cm[start:stop, members[idx_l]][observed[start:stop, idx_l]]
+                        for idx_l in leaders
+                        if observed[start:stop, idx_l].any()
+                    ],
+                    axis=0,
+                )
+                corridor_ok = True
+                for idx_f in low_part:
+                    f_obs = observed[start:stop, idx_f]
+                    if int(f_obs.sum()) < max(3, int(round(0.30 * f.fps))) or len(leader_pts) == 0:
+                        corridor_ok = False
+                        break
+                    f_pts = f.centers_cm[start:stop, members[idx_f]][f_obs]
+                    tube_dists = np.min(np.linalg.norm(f_pts[:, None, :] - leader_pts[None, :, :], axis=2), axis=1)
+                    if float(np.median(tube_dists)) > 8.0 or float(np.percentile(tube_dists, 85)) > 12.0:
+                        corridor_ok = False
+                        break
+                    core[idx_f] = False
+                if not corridor_ok:
+                    continue
+        else:
+            core = np.ones(len(members), dtype=bool)
         displacements = []
         valid_disp = True
         for slot in members:
@@ -336,7 +427,13 @@ def _synchronous_process(f: ExportedFeatures, members: tuple[int, ...], velocity
                 # changes; integrated observed motion is still real evidence.
                 displacement = np.nansum(velocity[start:stop, slot], axis=0) / f.fps
                 norm = float(np.linalg.norm(displacement))
-            if norm <= 1e-6 or norm + 1e-9 < config.locomotion_min_net_displacement_cm:
+            norm = float(np.linalg.norm(displacement))
+            min_member_disp = (
+                config.locomotion_min_net_displacement_cm
+                if bool(core[len(displacements)])
+                else 0.45 * config.locomotion_min_net_displacement_cm
+            )
+            if norm <= 1e-6 or norm + 1e-9 < min_member_disp:
                 valid_disp = False
                 break
             displacements.append(displacement / norm)
@@ -344,15 +441,29 @@ def _synchronous_process(f: ExportedFeatures, members: tuple[int, ...], velocity
             continue
         coherence = np.mean([np.dot(displacements[left], displacements[right])
                              for left, right in combinations(range(len(members)), 2)])
-        if coherence >= p.group_locomotion_min_direction_similarity:
+        if coherence >= min_direction:
             qualifying.append((int(start), int(stop)))
             support_mask[start:stop] |= bout_sync
+            supported_rows = distances[start:stop][bout_sync]
+            known_pairs = supported_rows[np.isfinite(supported_rows)]
+            # A margin inside the physical limit tolerates ordinary formation
+            # width. Near-limit combinations are weaker than comparably aligned close groups.
+            spatial_quality = np.clip(2.0 * (1.0 - known_pairs / max_pair_d), 0.0, 1.0)
+            quality = float(spatial_quality.mean()) * (1.0 + float(coherence)) / 2.0
+            weight = int(bout_sync.sum())
+            core_counts[core] += weight
+            qualities.append((quality, weight))
 
     if not qualifying:
         return _GroupProcess()
     total_evidence = float(sum(stop - start for start, stop in qualifying)) / float(f.fps)
     support_frames = tuple((int(a), int(b)) for a, b in mask_intervals(support_mask))
-    return _GroupProcess(total_evidence, tuple(qualifying), support_frames)
+    total_support = int(support_mask.sum())
+    cohesion = sum(value * weight for value, weight in qualities) / total_support
+    core_members = tuple(member for member, weight in zip(members, core_counts)
+                         if weight * 2 >= total_support)
+    return _GroupProcess(total_evidence, tuple(qualifying), support_frames,
+                         cohesion=cohesion, core_members=core_members)
 
 
 def _synchronous_event(*args, **kwargs) -> float:

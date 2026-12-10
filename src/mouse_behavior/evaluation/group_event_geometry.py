@@ -46,6 +46,8 @@ class _GroupProcess:
     frames: FrameIntervals = ()
     support_frames: FrameIntervals | None = None
     participants: tuple[int, ...] | None = None
+    cohesion: float | None = None
+    core_members: tuple[int, ...] | None = None
 
 
 def group_separation(distances: np.ndarray, percentile: float = 75.0) -> np.ndarray:
@@ -344,64 +346,72 @@ def _huddle_geometry(
 def _proposal_sets(f: ExportedFeatures, near: np.ndarray, velocity: np.ndarray,
                    speed: np.ndarray, p: HeuristicParameters,
                    proposals: Sequence[Candidate]) -> list[tuple[int, ...]]:
-    """Frame components and their shared-core unions preserve late/recovered IDs."""
+    """Build observed components and one-step extensions with sustained peer support."""
     count: Counter[tuple[int, ...]] = Counter()
+    first_seen: dict[tuple[int, ...], int] = {}
+    last_seen: dict[tuple[int, ...], int] = {}
     tracks = len(f.track_ids)
-    aggregate = np.zeros((tracks, tracks), bool)
-    pair_near = np.zeros((tracks, tracks), dtype=int)
-    near_counts = np.sum(near, axis=0)
-    np.add.at(pair_near, (f.pair_i, f.pair_j), near_counts)
-    np.add.at(pair_near, (f.pair_j, f.pair_i), near_counts)
-    pair_dir = np.zeros((tracks, tracks), dtype=int)
+    pair_links = np.zeros((tracks, tracks), dtype=int)
+    pair_links[f.pair_i, f.pair_j] = near.sum(axis=0)
+    pair_links += pair_links.T.copy()
     for frame in range(len(f.valid)):
-        adjacency = np.zeros_like(aggregate)
+        adjacency = np.zeros((tracks, tracks), dtype=bool)
         edges = np.flatnonzero(near[frame])
+        if not len(edges):
+            continue
         adjacency[f.pair_i[edges], f.pair_j[edges]] = True
         adjacency |= adjacency.T
-        aggregate |= adjacency
         for members in _components(adjacency, f.valid[frame]):
             if len(members) >= 2:
                 count[members] += 1
-        active = f.valid[frame] & np.isfinite(speed[frame]) & (speed[frame] >= p.collective_active_speed_cm_s)
-        slots = np.flatnonzero(active)
-        if len(slots) >= 2:
-            unit = velocity[frame, slots] / np.maximum(speed[frame, slots, None], 1e-9)
-            pair_cos = unit @ unit.T >= p.group_locomotion_min_direction_similarity
-            np.fill_diagonal(pair_cos, False)
-            pair_dir[np.ix_(slots, slots)] += pair_cos
-            if len(slots) >= 3:
-                direction_graph = np.zeros_like(aggregate)
-                direction_graph[np.ix_(slots, slots)] = pair_cos
-                for members in _components(direction_graph, active):
-                    if len(members) >= 3:
-                        count[members] += 1
-    pair_cohesion = pair_near + pair_dir
+                if members not in first_seen:
+                    first_seen[members] = frame
+                last_seen[members] = frame
     valid_i = f.valid.astype(np.int32)
     pair_obs = valid_i.T @ valid_i
-    min_pair_obs = min(15, max(3, int(round(0.3 * f.fps))))
+    min_pair_obs = max(2, int(np.ceil(MIN_MOTION_SUPPORT_SECONDS * f.fps - 1e-9)))
+    min_cluster_frames = max(min_pair_obs, int(np.ceil(0.45 * f.fps - 1e-9)))
+    pair_rate = np.divide(pair_links, pair_obs, out=np.zeros_like(pair_links, dtype=float),
+                          where=pair_obs >= min_pair_obs)
+    persistent = (pair_links >= min_pair_obs) & (pair_rate >= 0.25)
+    sustained_join = persistent | (pair_links >= min_cluster_frames)
+    max_interleave_gap = max(2, int(round(0.40 * f.fps)))
 
     selected = {members for members, _ in count.most_common(MAX_PROPOSALS) if len(members) >= 3}
-    selected.update(members for members in _components(aggregate, f.valid.any(axis=0)) if len(members) >= 3)
-    cores = [members for members, _ in count.most_common(64)]
-    for core in cores:
-        merged = set(core)
-        for other in cores:
-            if len(merged.intersection(other)) >= 2:
-                merged.update(other)
-        if len(merged) >= 3:
-            selected.add(tuple(sorted(merged)))
-    # Pairwise core unions and 1-track additions capture k>=4 groups split by brief occlusion.
-    for idx_a, core_a in enumerate(cores[:16]):
+    cores = [members for members, observations in count.most_common(32)
+             if observations >= min_pair_obs]
+    # Extension is always relative to an observed core. No extension can seed a later one.
+    for idx_a, core_a in enumerate(cores):
+        core_set = set(core_a)
         if 3 <= len(core_a) <= 7:
-            core_set = set(core_a)
-            for v in range(tracks):
-                if v not in core_set and int((pair_cohesion[list(core_a), v] > 0).sum()) >= 2:
-                    selected.add(tuple(sorted(core_set | {v})))
-        for core_b in cores[idx_a + 1:16]:
-            if len(set(core_a).intersection(core_b)) >= 2:
-                u = tuple(sorted(set(core_a) | set(core_b)))
-                if 3 <= len(u) <= 8:
-                    selected.add(u)
+            for slot in np.flatnonzero(
+                (persistent[list(core_a)].sum(axis=0) >= 2)
+                | (sustained_join[list(core_a)].sum(axis=0) >= 1)
+            ):
+                if slot not in core_set:
+                    selected.add(tuple(sorted((*core_a, int(slot)))))
+        for core_b in cores[idx_a + 1:]:
+            shared = core_set.intersection(core_b)
+            union = core_set.union(core_b)
+            if not (len(shared) >= 2 and 3 <= len(union) <= 8):
+                continue
+            windows_overlap = (
+                first_seen[core_a] <= last_seen[core_b] + max_interleave_gap
+                and first_seen[core_b] <= last_seen[core_a] + max_interleave_gap
+            )
+            clique_compatible = (
+                all(persistent[list(shared), slot].sum(axis=0) >= 2 for slot in union - shared)
+                and all(persistent[a, b] or pair_obs[a, b] < min_pair_obs
+                        for a in core_set - shared for b in set(core_b) - shared)
+            )
+            connected_interleaved = (
+                windows_overlap
+                and first_seen[core_a] < last_seen[core_b]
+                and first_seen[core_b] < last_seen[core_a]
+                and all(sustained_join[list(shared), slot].any() for slot in union - shared)
+            )
+            if clique_compatible or connected_interleaved:
+                selected.add(tuple(sorted(union)))
     lookup = {int(track): slot for slot, track in enumerate(f.track_ids)}
     selected.update(tuple(sorted(lookup[track] for track in candidate.target_ids))
                     for candidate in proposals if len(candidate.target_ids) >= 3
@@ -414,17 +424,15 @@ def _proposal_sets(f: ExportedFeatures, near: np.ndarray, velocity: np.ndarray,
                 selected.update(combinations(members, k))
 
     def _proposal_rank(members: tuple[int, ...]) -> tuple[int, float, float, int, tuple[int, ...]]:
-        c = count[members]
-        if c > 0:
-            return (0, float(-c), float(-len(members)), 0, members)
-        pair_rates = []
-        for u, v in combinations(members, 2):
-            obs_uv = int(pair_obs[u, v])
-            rate = (float(pair_cohesion[u, v]) / obs_uv) if obs_uv >= min_pair_obs else 0.0
-            pair_rates.append(rate)
-        min_rate = min(pair_rates) if pair_rates else 0.0
-        mean_rate = (sum(pair_rates) / len(pair_rates)) if pair_rates else 0.0
-        return (1, -round(min_rate, 4), -round(mean_rate, 4), -len(members), members)
+        rates = sorted((float(pair_rate[u, v]) for u, v in combinations(members, 2)), reverse=True)
+        tree_rates = rates[:max(1, len(members) - 1)]
+        return (
+            -count[members],
+            -round(min(tree_rates), 4),
+            -round(sum(tree_rates) / len(tree_rates), 4),
+            -len(members),
+            members,
+        )
 
     return sorted(selected, key=_proposal_rank)[:MAX_PROPOSALS]
 

@@ -1147,11 +1147,39 @@ def _evaluate_clip_worker(task: tuple[ClipIndexEntry, str, bool, Mapping[str, An
     )
     features = _padded_features(features, total_frames)
 
+    eval_features = features
+    eval_window_arg: tuple[int, int] | None = None
+    meta_file = clip_dir / "metadata.json"
+    if meta_file.is_file():
+        try:
+            meta_obj = json.loads(meta_file.read_text(encoding="utf-8-sig"))
+        except Exception:
+            meta_obj = {}
+        tracks_meta = meta_obj.get("tracks") if isinstance(meta_obj, Mapping) else None
+        ctx_meta = tracks_meta.get("context_padding") if isinstance(tracks_meta, Mapping) else None
+        if isinstance(ctx_meta, Mapping):
+            ctx_file = clip_dir / str(ctx_meta.get("filename") or "context_tracks.json")
+            ew = ctx_meta.get("eval_window")
+            if ctx_file.is_file() and isinstance(ew, Mapping):
+                ev_s = int(ew.get("start_frame", 0))
+                ev_e = int(ew.get("end_frame", total_frames))
+                ctx_total = int(ctx_meta.get("context_frame_count", max(ev_e, total_frames)))
+                if 0 <= ev_s < ev_e <= ctx_total and (ev_e - ev_s) == total_frames:
+                    ctx_feat = load_exported_features(
+                        ctx_file,
+                        fps=fps,
+                        max_tracks=max(64, len(entry.observed_track_ids)),
+                        scale_config=scale_receipt["scale_config"] if scale_receipt is not None else None,
+                    )
+                    eval_features = _padded_features(ctx_feat, ctx_total)
+                    eval_window_arg = (ev_s, ev_e)
+
     pred = predict_features(
-        features,
+        eval_features,
         opt_params,
         social_config=social_cfg,
         enable_posture_screen=all_behaviors,
+        eval_window=eval_window_arg,
     )
     all_candidates = candidates_from_evidence(pred)
     top1 = select_top1(all_candidates)
@@ -1234,6 +1262,27 @@ def _evaluate_clip_worker(task: tuple[ClipIndexEntry, str, bool, Mapping[str, An
         if layer in (LAYER_GROUP, LAYER_SOCIAL)
         else None
     )
+    hier_group_behavior_match: bool | None = None
+    hier_group_overlap_ge2_correct: bool | None = None
+    hier_group_core_recoverable_correct: bool | None = None
+    if layer == LAYER_GROUP:
+        gt_set = set(gt_ids_tuple)
+        pred_set = set(hier_layer_blind_top1_ids)
+        min_ov = 1 if gt_canonical == "isolation" else 2
+        hier_group_behavior_match = bool(hier_layer_blind_top1_can == gt_canonical)
+        hier_group_overlap_ge2_correct = bool(
+            hier_group_behavior_match and len(gt_set & pred_set) >= min_ov
+        )
+        recoverable = False
+        for hev in hier_layers.get(LAYER_GROUP, ()):
+            if str(hev.get("canonical_behavior", "")) != gt_canonical:
+                continue
+            ev_mids = {int(x) for x in hev.get("mouse_ids", ())}
+            ev_core = {int(x) for x in hev.get("core_mouse_ids", ())}
+            if len(gt_set & ev_mids) >= min_ov or (ev_core and ev_core.issubset(gt_set) and len(ev_core) >= min_ov):
+                recoverable = True
+                break
+        hier_group_core_recoverable_correct = recoverable
 
     # Dim 2: Locked blind entity exact lookup + non-target background emission budget
     layer_events_list = list(hier_layers.get(layer, ())) if isinstance(hier_layers, Mapping) else []
@@ -1741,6 +1790,9 @@ def _evaluate_clip_worker(task: tuple[ClipIndexEntry, str, bool, Mapping[str, An
             "hier_layer_blind_top1_target_ids": hier_layer_blind_top1_ids,
             "hier_layer_blind_top1_score": _clean_float(hier_layer_blind_top1_score, digits=4),
             "hier_layer_blind_top1_correct": hier_layer_blind_top1_correct,
+            "hier_group_behavior_match": hier_group_behavior_match,
+            "hier_group_overlap_ge2_correct": hier_group_overlap_ge2_correct,
+            "hier_group_core_recoverable_correct": hier_group_core_recoverable_correct,
             "hier_entity_exact_behavior": hier_entity_exact_disp,
             "hier_entity_exact_canonical": hier_entity_exact_can,
             "hier_entity_exact_correct": hier_entity_exact_correct,
@@ -2012,6 +2064,9 @@ def aggregate_cohort_metrics(records: Sequence[Mapping[str, Any]], name: str) ->
     social_recs = [r for r in records if r.get("layer") == LAYER_SOCIAL]
     ind_recs = [r for r in records if r.get("layer") == LAYER_INDIVIDUAL]
     grp_top1_ok = sum(1 for r in group_recs if r.get("hier_layer_blind_top1_correct") is True)
+    grp_beh_ok = sum(1 for r in group_recs if r.get("hier_group_behavior_match") is True)
+    grp_ov2_ok = sum(1 for r in group_recs if r.get("hier_group_overlap_ge2_correct") is True)
+    grp_rec_ok = sum(1 for r in group_recs if r.get("hier_group_core_recoverable_correct") is True)
     soc_top1_ok = sum(1 for r in social_recs if r.get("hier_layer_blind_top1_correct") is True)
     ent_ok_all = sum(1 for r in records if r.get("hier_entity_exact_correct"))
     ent_ok_grp = sum(1 for r in group_recs if r.get("hier_entity_exact_correct"))
@@ -2063,6 +2118,14 @@ def aggregate_cohort_metrics(records: Sequence[Mapping[str, Any]], name: str) ->
         "group_strict_joint_top1_correct": grp_top1_ok,
         "group_strict_joint_top1_total": len(group_recs),
         "group_strict_joint_top1_accuracy": _rate(grp_top1_ok, len(group_recs)),
+        "group_relaxed_human_review_metrics": {
+            "top1_behavior_match_correct": grp_beh_ok,
+            "top1_behavior_match_accuracy": _rate(grp_beh_ok, len(group_recs)),
+            "top1_member_overlap_ge2_correct": grp_ov2_ok,
+            "top1_member_overlap_ge2_accuracy": _rate(grp_ov2_ok, len(group_recs)),
+            "candidate_core_or_overlap_recoverable_correct": grp_rec_ok,
+            "candidate_core_or_overlap_recoverable_accuracy": _rate(grp_rec_ok, len(group_recs)),
+        },
         "social_strict_joint_top1_correct": soc_top1_ok,
         "social_strict_joint_top1_total": len(social_recs),
         "social_strict_joint_top1_accuracy": _rate(soc_top1_ok, len(social_recs)),

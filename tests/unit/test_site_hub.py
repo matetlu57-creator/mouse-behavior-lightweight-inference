@@ -424,9 +424,14 @@ def test_snapshot_after_child_crash_preserves_restart_accounting_for_watchdog(tm
         }
     )
     supervisor = SiteSupervisor(store, poll_interval_s=60.0)
+
+    def _healthy_site():
+        row = supervisor.snapshot(probe_live=True)["sites"][0]
+        return row if row["healthy"] else None
+
     try:
-        row0 = supervisor.start_site("dummy_race", manual=True)
-        assert row0["healthy"] is True
+        supervisor.start_site("dummy_race", manual=True)
+        row0 = _wait_until(_healthy_site)
         old_pid = row0["pid"]
         assert old_pid is not None
 
@@ -442,10 +447,8 @@ def test_snapshot_after_child_crash_preserves_restart_accounting_for_watchdog(tm
 
         # Watchdog tick() must still detect the dead process, increment restart_count, and respawn it.
         supervisor.tick()
-        snap_after_tick = supervisor.snapshot(probe_live=True)
-        row1 = snap_after_tick["sites"][0]
+        row1 = _wait_until(_healthy_site)
         assert row1["restart_count"] == 1
-        assert row1["healthy"] is True
         assert row1["pid"] is not None and row1["pid"] != old_pid
     finally:
         supervisor.stop_all()

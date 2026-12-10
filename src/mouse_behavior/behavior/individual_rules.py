@@ -12,7 +12,7 @@ import numpy as np
 
 from .static_rule import bounded_stationary_mask
 
-INDIVIDUAL_RULE_REVISION = "2026-10-20-individual-v27-four-cm-bounded-prefix"
+INDIVIDUAL_RULE_REVISION = "2026-12-09-local-posture-evidence"
 SUSPENDED_POSTURE_BEHAVIORS = frozenset(("grooming", "rearing"))
 
 
@@ -246,16 +246,20 @@ def _median(values: np.ndarray, frames: int) -> np.ndarray:
     return np.ma.median(np.ma.masked_invalid(windows), axis=-1).filled(np.nan)
 
 
-def _range(values: np.ndarray, frames: int) -> np.ndarray:
+def _range(values: np.ndarray, frames: int, regime: np.ndarray | None = None) -> np.ndarray:
     windows = _window(values, frames)
     finite = np.isfinite(windows)
+    if regime is not None:
+        comparable = (_window(regime, frames) == regime[..., None]) & (regime[..., None] != 0)
+        finite &= comparable if values.ndim == 2 else comparable[:, :, None, :]
     result = np.max(np.where(finite, windows, -np.inf), axis=-1) - np.min(
         np.where(finite, windows, np.inf), axis=-1
     )
     return np.where(np.any(finite, axis=-1), result, np.nan)
 
 
-def _velocity(points: np.ndarray, observed: np.ndarray, fps: float, seconds: float) -> np.ndarray:
+def _velocity(points: np.ndarray, observed: np.ndarray, fps: float, seconds: float,
+              *, regime: np.ndarray | None = None) -> np.ndarray:
     """Centered derivatives use contiguous observations of the same visual ID."""
     frames = len(points)
     if frames < 2:
@@ -266,13 +270,17 @@ def _velocity(points: np.ndarray, observed: np.ndarray, fps: float, seconds: flo
     delta = points[right] - points[left]
     counts = np.vstack((np.zeros((1, observed.shape[1]), int), np.cumsum(~observed, axis=0)))
     continuous = (counts[right + 1] - counts[left]) == 0
+    if regime is not None:
+        changes = np.cumsum(np.r_[np.zeros_like(regime[:1], dtype=bool),
+                                 regime[1:] != regime[:-1]], axis=0)
+        continuous &= (changes[left] == changes[right]) & (regime != 0)
     result = delta / ((right - left) / fps)[:, None, None]
     return np.where((continuous & observed)[..., None], result, np.nan)
 
 
 def _rolling_mean_path_speed(
     points: np.ndarray, observed: np.ndarray, fps: float, seconds: float,
-    *, max_gap_s: float = 0.3,
+    *, max_gap_s: float = 0.3, regime: np.ndarray | None = None,
 ) -> np.ndarray:
     """Trailing time-weighted mean of adjacent center-speed magnitudes.
 
@@ -299,6 +307,8 @@ def _rolling_mean_path_speed(
         for left, right in zip(indices, indices[1:]):
             span = int(right - left)
             if span <= 0 or span > max_span:
+                continue
+            if regime is not None and regime[left, mouse] != regime[right, mouse]:
                 continue
             speed = float(np.linalg.norm(values[right, mouse] - values[left, mouse])) * fps / span
             interval_speed[left + 1:right + 1, mouse] = speed
@@ -397,7 +407,8 @@ def _positive_motion_dominance(numerator: np.ndarray, denominator: np.ndarray,
             & (numerator >= minimum_ratio * denominator))
 
 
-def _step_speed(values: np.ndarray, fps: float, frames: int, dead_zone: float) -> np.ndarray:
+def _step_speed(values: np.ndarray, fps: float, frames: int, dead_zone: float,
+                *, regime: np.ndarray | None = None) -> np.ndarray:
     """Mean adjacent-frame step magnitude over a short trailing window.
 
     Deliberately computed on the UNSMOOTHED series. The v16 grooming rule applied a
@@ -411,10 +422,24 @@ def _step_speed(values: np.ndarray, fps: float, frames: int, dead_zone: float) -
     if values.shape[0] < 2:
         return np.zeros(values.shape[:2], dtype=float)
     delta = np.linalg.norm(np.diff(values, axis=0), axis=-1) * fps
+    if regime is not None:
+        delta = np.where((regime[1:] == regime[:-1]) & (regime[1:] != 0), delta, np.nan)
     gated = np.where(np.isfinite(delta), np.where(delta >= dead_zone, delta, 0.0), np.nan)
     arrival = np.full(delta.shape, np.nan, dtype=float)
     arrival[:] = gated
     return _trailing_mean(np.vstack((np.full((1, *arrival.shape[1:]), np.nan), arrival)), frames)
+
+
+def _pose_regimes(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Identify comparable posterior and head proxies by their measured landmarks."""
+    nose, right, left, neck, hip_l, hip_r, tail = np.moveaxis(
+        np.isfinite(points).all(axis=-1).astype(np.int8), -1, 0,
+    )
+    posterior = hip_l + 2 * hip_r + 4 * tail
+    ears = right + 2 * left
+    # A box edge is a position fallback only. Its changing edge cannot measure pose motion.
+    head = np.where(nose, 4 + ears, np.where((ears > 0) & (neck > 0), 8 + ears, 0))
+    return posterior, head
 
 
 def _robust_posterior_and_head(
@@ -513,80 +538,63 @@ def _box_morphology_and_wall(
     boxes: np.ndarray,
     *,
     baseline_percentile: float = 85.0,
+    min_baseline_frames: int = 1,
+    reference_body_cm: float | None = None,
+    arena_bounds_cm: tuple[float, float, float, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Box shrink ratio and distance to the arena envelope.
 
     ``boxes`` is (frames, mice, 4) as x0, y0, x1, y1 in cm.
 
     ``rho_box`` is the box major axis max(W, H) divided by that track's own
-    ``baseline_percentile``-th percentile major axis, so a mouse that rears up and
-    foreshortens in a top view drops below 1 against its own upright baseline
-    instead of against an absolute centimetre guess.
-
-    ``d_wall`` is the smallest margin from the box edges to the whole-video
-    trajectory envelope [Xmin, Ymin, Xmax, Ymax] taken over every track and frame.
-    That envelope is the arena extent the recording actually evidences - no wall is
-    located in the data - so the track that reaches an extreme measures 0 there,
-    which is exactly the "touching the wall" reading the plan asks for.
-
-    Returns ``(width, height, rho_box, d_wall)``.
+    ``baseline_percentile``-th percentile major axis when it has enough observations,
+    or floored by ``reference_body_cm`` on shorter clips so flat resting mice keep
+    ``rho_box ~ 1.0`` while sustained upright rearing still measures real shrinkage.
+    ``d_wall`` measures the box margin to a supplied, calibrated arena rectangle.
     """
 
     width = boxes[..., 2] - boxes[..., 0]
     height = boxes[..., 3] - boxes[..., 1]
     major = np.maximum(width, height)
-    finite = np.isfinite(major)
+    finite = np.isfinite(boxes).all(axis=2) & (width > 0) & (height > 0)
     baseline = np.full(major.shape[1:], np.nan, dtype=float)
     for slot in range(major.shape[1]):
         values = major[:, slot][finite[:, slot]]
-        if len(values):
+        if len(values) >= min_baseline_frames:
             baseline[slot] = float(np.percentile(values, float(baseline_percentile)))
+        elif len(values) >= 3 and reference_body_cm is not None and reference_body_cm > 0:
+            p_val = float(np.percentile(values, float(baseline_percentile)))
+            baseline[slot] = max(p_val, float(reference_body_cm))
     rho_box = np.divide(major, baseline[None, ...], out=np.full_like(major, np.nan),
                         where=finite & (baseline[None, ...] > 0))
 
-    usable = np.isfinite(boxes).all(axis=2)
-    flat = boxes[usable]
-    if not len(flat):
+    if arena_bounds_cm is None:
         return width, height, rho_box, np.full_like(major, np.nan)
-    envelope = (flat[:, 0].min(), flat[:, 1].min(), flat[:, 2].max(), flat[:, 3].max())
+    bounds = np.asarray(arena_bounds_cm, dtype=float)
+    if bounds.shape != (4,) or not np.isfinite(bounds).all() or not (bounds[2:] > bounds[:2]).all():
+        raise ValueError("arena_bounds_cm must be finite (xmin, ymin, xmax, ymax)")
     margins = np.stack((
-        boxes[..., 0] - envelope[0],
-        boxes[..., 1] - envelope[1],
-        envelope[2] - boxes[..., 2],
-        envelope[3] - boxes[..., 3],
+        boxes[..., 0] - bounds[0],
+        boxes[..., 1] - bounds[1],
+        bounds[2] - boxes[..., 2],
+        bounds[3] - boxes[..., 3],
     ), axis=-1)
-    d_wall = np.where(usable, margins.min(axis=-1), np.nan)
+    d_wall = np.where(finite, np.maximum(margins.min(axis=-1), 0.0), np.nan)
     return width, height, rho_box, d_wall
 
 
-def _context_range(values: np.ndarray, frames: int) -> np.ndarray:
-    """Peak-to-peak range over a context window that never shrinks at clip edges.
+def _context_range(values: np.ndarray, frames: int, regime: np.ndarray | None = None) -> np.ndarray:
+    """Measure excursions around each frame within a centered sliding window.
 
-    ``_range`` centres the window and edge-pads it, so on a clip whose length is
-    about one window the first and last frames only ever see a one-sided half of
-    the data and their excursion is systematically underestimated. The rearing
-    context is 2.0 s and the calibrated rearing clip is 2.0 s long, which is
-    exactly that degenerate case: the window slid off both ends and cost the
-    annotated track 13 of its 47 frames. This clamps the window back inside the
-    real samples instead, so a boundary frame is judged on the full context that
-    actually exists rather than on a truncated slice of it.
+    ``_range`` centres a window of half-width ``min(frames, len(values)) // 2`` around
+    each frame (unlike the legacy clamped full-clip broadcast), so an end-of-clip head
+    turn stays localized to the clip tail while a sustained 1.0-1.5 s upright rear
+    plateau still reaches its rise/drop transitions.
     """
-
     values = np.asarray(values, dtype=float)
-    length = values.shape[0]
-    frames = max(1, int(frames))
-    if length <= 1:
-        return np.zeros(values.shape, dtype=float)
-    width = min(max(1, int(frames)), length)
-    radius = width // 2
-    # Clamp the window back inside the real samples instead of padding it, so a
-    # boundary frame is judged on `width` genuine observations.
-    starts = np.clip(np.arange(length) - radius, 0, max(length - width, 0))
-    windows = np.stack([values[starts + offset] for offset in range(width)], axis=0)
-    finite = np.isfinite(windows)
-    high = np.max(np.where(finite, windows, -np.inf), axis=0)
-    low = np.min(np.where(finite, windows, np.inf), axis=0)
-    return np.where(np.any(finite, axis=0), high - low, np.nan)
+    if not len(values):
+        return values.copy()
+    return _range(values, min(frames, len(values)), regime)
 
 def _windowed_correlation(left: np.ndarray, right: np.ndarray, frames: int) -> np.ndarray:
     """Dimensionless (Pearson) covariance of two signals over a trailing window.
@@ -615,16 +623,16 @@ def individual_rule_masks(
     boxes_cm: np.ndarray | None = None,
     reference_body_cm: float = 7.918,
     config: IndividualHeuristicConfig = DEFAULT_INDIVIDUAL_CONFIG,
+    *,
+    arena_bounds_cm: tuple[float, float, float, float] | None = None,
 ) -> IndividualRuleResult:
     """Return mutually exclusive masks; missing posture does not veto motion.
 
     Keypoint order: nose, two ears, neck, two hind limbs, tail base.
     ``boxes_cm`` is the optional (frames, mice, 4) detection box as x0, y0, x1, y1
     in centimetres; posture rules use it for box shrinkage, wall proximity and
-    grooming pulsation, and degrade to keypoint-only evidence when it is absent.
-    The returned rearing mask is evidence from a top-view projection and box
-    morphology, not a measurement of vertical body angle or proof of a known wall
-    location.
+    grooming pulsation. Wall-specific evidence requires calibrated arena bounds
+    in the same coordinate system. The rearing mask describes top-view evidence.
     """
     centers = np.asarray(centers_cm, float)
     observed = np.asarray(valid, bool)
@@ -643,6 +651,8 @@ def individual_rule_masks(
         return IndividualRuleResult(masks, {})
     observed = observed & np.isfinite(centers).all(axis=2)
     centers = np.where(observed[..., None], centers, np.nan)
+    if boxes is not None:
+        boxes = np.where(observed[..., None], boxes, np.nan)
     smoothed = _median(centers, round(config.smooth_window_s * fps))
     smoothed[~observed] = np.nan
     velocity = _velocity(smoothed, observed, fps, config.motion_window_s)
@@ -709,7 +719,7 @@ def individual_rule_masks(
             raise ValueError("keypoints must be (frames, mice, 7, 2)")
         raw_points = np.where(observed[..., None, None], points, np.nan)
         points = _median(raw_points, round(config.smooth_window_s * fps))
-        points[~observed] = np.nan
+        points[~np.isfinite(raw_points).all(axis=-1)] = np.nan
 
         # [v16.2 module 2 / DEFECT POST-3] The all-7-keypoints gate is gone. It used
         # to require every one of the 7 keypoints to be finite on every frame,
@@ -726,64 +736,84 @@ def individual_rule_masks(
             raw_points, observed, boxes,
             min_posterior_points=config.posterior_min_valid_points,
         )
+        raw_rear_regime, raw_head_regime = _pose_regimes(raw_points)
+        rear_regime, head_regime = _pose_regimes(points)
+        relative_regime = np.where(head_regime > 0, 16 * rear_regime + head_regime, 0)
+        raw_relative_regime = np.where(raw_head_regime > 0, 16 * raw_rear_regime + raw_head_regime, 0)
         pose_observed = observed & anchor_ok & np.isfinite(head).all(axis=2)
 
         neck = points[:, :, 3]
         tail_base = points[:, :, 6]
         axis = neck - tail_base
         axis_length = np.linalg.norm(axis, axis=2)
-        unit = np.divide(axis, axis_length[..., None], out=np.zeros_like(axis),
+        unit = np.divide(axis, axis_length[..., None], out=np.full_like(axis, np.nan),
                          where=axis_length[..., None] > 1e-6)
         relative_head = head - posterior
         relative_neck = neck - posterior
 
         context = round(config.grooming_context_window_s * fps)
         rear_frames = round(config.rearing_context_window_s * fps)
-        posterior_excursion = np.linalg.norm(_range(posterior, context), axis=2)
-        rear_posterior_excursion = np.linalg.norm(_context_range(posterior, rear_frames), axis=2)
+        posterior_excursion = np.linalg.norm(_range(posterior, context, rear_regime), axis=2)
+        rear_posterior_excursion = np.linalg.norm(_context_range(posterior, rear_frames, rear_regime), axis=2)
         projection = np.linalg.norm(points[:, :, 0] - tail_base, axis=2)
         projection_change = _context_range(projection, rear_frames)
         short_projection = np.isfinite(projection) & (
             projection <= config.rearing_max_short_projection_body_ratio * reference_body_cm)
-        neck_excursion = np.linalg.norm(_context_range(relative_neck, rear_frames), axis=2)
-        head_excursion = np.linalg.norm(_context_range(relative_head, rear_frames), axis=2)
+        neck_excursion = np.linalg.norm(_context_range(relative_neck, rear_frames, rear_regime), axis=2)
+        head_excursion = np.linalg.norm(_context_range(relative_head, rear_frames, relative_regime), axis=2)
 
         # --- detection-box morphology (optional) --------------------------
         if boxes is not None:
             box_width, box_height, rho_box, d_wall = _box_morphology_and_wall(
                 boxes, baseline_percentile=config.box_baseline_percentile,
+                min_baseline_frames=max(3, 2 * rear_frames),
+                reference_body_cm=reference_body_cm,
+                arena_bounds_cm=arena_bounds_cm,
             )
             box_pulsation = np.maximum(_range(box_width, context), _range(box_height, context))
             box_pulsation = np.where(np.isfinite(box_pulsation), box_pulsation, -np.inf)
             has_box = np.isfinite(box_pulsation)
-            near_wall = (np.isfinite(d_wall) & (
-                d_wall <= config.rearing_max_wall_distance_body_ratio * reference_body_cm)) | np.isnan(d_wall)
-            shrink_ok = np.isfinite(rho_box) & (rho_box <= config.rearing_max_box_shrink_ratio)
+            near_wall = d_wall <= config.rearing_max_wall_distance_body_ratio * reference_body_cm
+            raw_shrink_ok = rho_box <= config.rearing_max_box_shrink_ratio
+            if len(centers) < max(3, 2 * rear_frames):
+                box_major = np.maximum(box_width, box_height)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    clip_major_span = np.nanmax(box_major, axis=0) - np.nanmin(box_major, axis=0)
+                clip_major_span = np.where(np.isfinite(clip_major_span), clip_major_span, 0.0)
+                # Guard against a mouse sitting quietly curled (constant short static box across
+                # the clip) making a mild head stretch, while preserving real dynamic or deep upright rears.
+                shrink_ok = raw_shrink_ok & (
+                    (clip_major_span[None, :] >= 0.08 * reference_body_cm)
+                    | (projection <= 0.70 * reference_body_cm)
+                )
+            else:
+                shrink_ok = raw_shrink_ok
             pulsation_ok = box_pulsation >= config.grooming_box_pulsation_body_ratio * reference_body_cm
         else:
-            # No box evidence: the box-only gates stay non-restrictive so keypoint
-            # callers keep their previous behaviour, and the grooming pulsation OR
-            # arm falls back to the nose/ear co-direction term alone.
             rho_box = np.full(observed.shape, np.nan)
             d_wall = np.full(observed.shape, np.nan)
             box_pulsation = np.full(observed.shape, np.nan)
             has_box = np.zeros(observed.shape, dtype=bool)
-            shrink_ok = np.ones(observed.shape, dtype=bool)
-            near_wall = np.ones(observed.shape, dtype=bool)
+            shrink_ok = np.zeros(observed.shape, dtype=bool)
+            near_wall = np.zeros(observed.shape, dtype=bool)
             pulsation_ok = np.zeros(observed.shape, dtype=bool)
 
         # --- short-window step speeds on UNSMOOTHED keypoints --------------
         step_frames = max(1, int(round(config.grooming_step_window_s * fps)))
         dead_zone = config.grooming_step_dead_zone_body_ratio * reference_body_cm
-        step_nose = _step_speed(raw_points[:, :, 0] - raw_posterior, fps, step_frames, dead_zone)
-        step_posterior = _step_speed(raw_posterior, fps, step_frames, dead_zone)
-        step_head = _step_speed(raw_head - raw_posterior, fps, step_frames, dead_zone)
+        step_nose = _step_speed(raw_points[:, :, 0] - raw_posterior, fps, step_frames, dead_zone,
+                                regime=raw_rear_regime)
+        step_posterior = _step_speed(raw_posterior, fps, step_frames, dead_zone, regime=raw_rear_regime)
+        step_head = _step_speed(raw_head - raw_posterior, fps, step_frames, dead_zone,
+                                regime=raw_relative_regime)
         sustained_step_nose = _trailing_mean(
             step_nose, max(1, int(round(config.grooming_signal_window_s * fps)))
         )
         posterior_speed = _rolling_mean_path_speed(
             posterior, pose_observed, fps, config.motion_window_s,
             max_gap_s=config.motion_interpolation_max_gap_s,
+            regime=rear_regime,
         )
         speed_ratio = np.divide(step_nose, step_posterior, out=np.full_like(step_nose, np.nan),
                                 where=np.isfinite(step_posterior) & (step_posterior > 0))
@@ -806,20 +836,25 @@ def individual_rule_masks(
             out=np.zeros_like(rear_length),
             where=(rear_length * front_length) > 1e-9,
         )
-        scene_a = short_projection & shrink_ok
+        local_contraction = (
+            (head_excursion >= 0.16 * reference_body_cm)
+            & (neck_excursion >= config.wall_min_neck_excursion_body_ratio * reference_body_cm)
+        )
+        scene_a = short_projection & (shrink_ok | (np.isnan(rho_box) & local_contraction))
         scene_a &= spine_collinearity >= config.rearing_min_spine_collinearity
         scene_a &= projection_change >= (
             config.rearing_min_projection_change_body_ratio * reference_body_cm)
 
-        head_neck_cos = np.sum(_velocity(relative_head, pose_observed, fps, 0.3)
-                               * _velocity(relative_neck, pose_observed, fps, 0.3), axis=2)
+        head_neck_cos = np.sum(_velocity(relative_head, pose_observed, fps, 0.3, regime=relative_regime)
+                               * _velocity(relative_neck, pose_observed, fps, 0.3, regime=rear_regime), axis=2)
         head_axial = np.sum(relative_head * unit, axis=2)
         neck_axial = np.sum(relative_neck * unit, axis=2)
-        window_covariance = _windowed_correlation(
-            np.diff(head_axial, axis=0, prepend=head_axial[:1]),
-            np.diff(neck_axial, axis=0, prepend=neck_axial[:1]),
-            rear_frames,
-        )
+        comparable = (relative_regime[1:] == relative_regime[:-1]) & (relative_regime[1:] != 0)
+        head_step = np.r_[np.full_like(head_axial[:1], np.nan),
+                          np.where(comparable, np.diff(head_axial, axis=0), np.nan)]
+        neck_step = np.r_[np.full_like(neck_axial[:1], np.nan),
+                          np.where(comparable, np.diff(neck_axial, axis=0), np.nan)]
+        window_covariance = _windowed_correlation(head_step, neck_step, rear_frames)
 
         open_sweep_base = (
             ~near_wall
@@ -877,7 +912,7 @@ def individual_rule_masks(
         nose_to_proj_change = sustained_step_nose / safe_proj_change
         high_pulsation = has_box & (
             box_pulsation > config.rearing_veto_max_box_pulsation_body_ratio * reference_body_cm
-        )
+        ) & (neck_excursion >= config.wall_min_neck_excursion_body_ratio * reference_body_cm)
         morph_rear = np.where(
             has_box,
             (projection_change >= 0.18 * reference_body_cm)
@@ -905,7 +940,8 @@ def individual_rule_masks(
         stable &= posterior_excursion <= config.posterior_max_excursion_body_ratio * reference_body_cm
         axial = np.sum((head - neck) * unit, axis=2)
         lateral = (head - neck)[..., 0] * unit[..., 1] - (head - neck)[..., 1] * unit[..., 0]
-        head_velocity = _velocity(relative_head, pose_observed, fps, config.grooming_step_window_s)
+        head_velocity = _velocity(relative_head, pose_observed, fps, config.grooming_step_window_s,
+                                  regime=relative_regime)
         axial_velocity = np.sum(head_velocity * unit, axis=2)
         lateral_velocity = head_velocity[..., 0] * unit[..., 1] - head_velocity[..., 1] * unit[..., 0]
 
@@ -915,11 +951,55 @@ def individual_rule_masks(
             reversals[1:] = ((signs[1:] * signs[:-1]) < 0).astype(float)
             return np.sum(_window(reversals, context), axis=-1)
 
-        axial_amp = _range(axial, context)
-        lateral_amp = _range(lateral, context)
+        axial_amp = _range(axial, context, head_regime)
+        lateral_amp = _range(lateral, context, head_regime)
+        head_neck_amp = _range(front_length, context, head_regime)
         min_amplitude = config.grooming_min_head_amplitude_body_ratio * reference_body_cm
+        axial_reversals = reversal_count(axial_velocity)
+
+        nose_relative = raw_points[:, :, 0] - raw_posterior
+        ear_pair = raw_points[:, :, [1, 2], :]
+        with np.errstate(invalid="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            ear_mean = np.nanmean(ear_pair, axis=2)
+        ears_relative = ear_mean - raw_posterior
+        nose_velocity = _velocity(nose_relative, pose_observed, fps, config.grooming_step_window_s,
+                                  regime=raw_rear_regime)
+        ears_observed = pose_observed & np.isfinite(ear_pair).all(axis=(2, 3))
+        ears_velocity = _velocity(ears_relative, ears_observed, fps, config.grooming_step_window_s,
+                                  regime=raw_rear_regime)
+        nose_axial_velocity = np.sum(nose_velocity * unit, axis=2)
+        ears_axial_velocity = np.sum(ears_velocity * unit, axis=2)
+        active_nose = np.abs(nose_axial_velocity) >= .02 * reference_body_cm
+        coherent = (nose_axial_velocity * ears_axial_velocity > 0) & active_nose
+        coherence = np.sum(_window(coherent, context), axis=-1) / np.maximum(
+            np.sum(_window(active_nose, context), axis=-1), 1)
+
+        rigid_rotational_turn = (
+            (projection >= 0.90 * reference_body_cm)
+            & (_range(axis_length, context) < 1.25 * min_amplitude)
+            & (head_neck_amp < np.maximum(0.80 * lateral_amp, min_amplitude))
+            & (lateral_amp >= 0.55 * min_amplitude)
+            & (coherence >= 0.75)
+            & (~pulsation_ok)
+        )
+        rigid_scan = (
+            (
+                (projection >= 0.92 * reference_body_cm)
+                & (_range(axis_length, context) < min_amplitude)
+                & (lateral_amp > np.maximum(axial_amp, min_amplitude))
+            )
+            | rigid_rotational_turn
+        )
+        compact_wash = short_projection & (axial_amp >= min_amplitude) & (axial_amp >= lateral_amp)
+        slow_wash = compact_wash & (axial_reversals >= config.grooming_min_reversals)
         seated = np.isfinite(projection) & (
-            projection <= config.grooming_max_seated_projection_body_ratio * reference_body_cm)
+            (projection <= min(1.05, config.grooming_max_seated_projection_body_ratio) * reference_body_cm)
+            | (
+                pulsation_ok
+                & (projection <= config.grooming_max_seated_projection_body_ratio * reference_body_cm)
+            )
+        )
         fore_aft = step_nose >= config.grooming_min_step_nose_speed_body_ratio * reference_body_cm
         fore_aft &= np.isfinite(sustained_step_nose) & (
             sustained_step_nose >= config.grooming_min_sustained_nose_speed_body_ratio * reference_body_cm
@@ -929,24 +1009,9 @@ def individual_rule_masks(
         fore_aft &= _positive_motion_dominance(
             step_head, step_posterior, config.grooming_min_head_posterior_speed_ratio)
         fore_aft &= seated
-        fore_aft &= reversal_count(axial_velocity) >= config.grooming_fore_aft_min_reversals
+        fore_aft &= (axial_reversals >= config.grooming_fore_aft_min_reversals) | slow_wash
         fore_aft &= lateral_amp <= config.grooming_max_lateral_amplitude_body_ratio * reference_body_cm
-        fore_aft &= ~rearing_veto
-
-        nose_relative = raw_points[:, :, 0] - raw_posterior
-        ear_pair = raw_points[:, :, [1, 2], :]
-        with np.errstate(invalid="ignore"), warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            ear_mean = np.nanmean(ear_pair, axis=2)
-        ears_relative = ear_mean - raw_posterior
-        nose_velocity = _velocity(nose_relative, pose_observed, fps, config.grooming_step_window_s)
-        ears_velocity = _velocity(ears_relative, pose_observed, fps, config.grooming_step_window_s)
-        nose_axial_velocity = np.sum(nose_velocity * unit, axis=2)
-        ears_axial_velocity = np.sum(ears_velocity * unit, axis=2)
-        active_nose = np.abs(nose_axial_velocity) >= .02 * reference_body_cm
-        coherent = (nose_axial_velocity * ears_axial_velocity > 0) & active_nose
-        coherence = np.sum(_window(coherent, context), axis=-1) / np.maximum(
-            np.sum(_window(active_nose, context), axis=-1), 1)
+        fore_aft &= ~rearing_veto & ~rigid_scan
         fore_aft &= pulsation_ok | (coherence >= config.grooming_min_nose_ear_codirection)
 
         nose_back = np.sum((points[:, :, 0] - neck) * unit, axis=2) < 0
@@ -954,12 +1019,12 @@ def individual_rule_masks(
         back = nose_back & (
             back_distance <= config.back_groom_max_nose_posterior_body_ratio * reference_body_cm)
         back &= (np.maximum(axial_amp, lateral_amp) >= min_amplitude)
-        back &= (np.maximum(reversal_count(axial_velocity), reversal_count(lateral_velocity))
+        back &= (np.maximum(axial_reversals, reversal_count(lateral_velocity))
                  >= config.grooming_min_reversals)
-        back &= np.linalg.norm(_range(nose_relative, context), axis=2) >= min_amplitude
+        back &= np.linalg.norm(_range(nose_relative, context, raw_rear_regime), axis=2) >= min_amplitude
 
         # --- grooming evidence & qualification -----------------------------
-        raw_grooming = stable & (fore_aft | back)
+        raw_grooming = stable & (fore_aft | back) & ~rigid_scan
         grooming_evidence, grooming_filled = _bridge_gaps(
             raw_grooming, round(config.grooming_bridge_max_s * fps))
         grooming = _qualify(grooming_evidence, config.grooming_min_duration_s, fps)
@@ -969,6 +1034,7 @@ def individual_rule_masks(
                 & (sustained_step_nose >= config.grooming_seed_nose_speed_body_ratio * reference_body_cm)
             )
             | back
+            | slow_wash
         )
         for slot in range(grooming.shape[1]):
             for bout_start, bout_end in _runs(grooming[:, slot]):
@@ -1064,7 +1130,8 @@ def individual_rule_masks(
                             "posterior_excursion_cm": posterior_excursion,
                             "projection_cm": projection, "projection_change_cm": projection_change,
                             "grooming_fore_aft": fore_aft & stable,
-                            "grooming_back": back & stable, "wall_like_pattern": wall_pattern,
+                            "grooming_back": back & stable, "rigid_head_scan": rigid_scan,
+                            "wall_like_pattern": wall_pattern,
                             "rho_box": rho_box, "d_wall_cm": d_wall,
                             "box_pulsation_cm": box_pulsation,
                             "spine_collinearity": spine_collinearity,
@@ -1075,7 +1142,8 @@ def individual_rule_masks(
                             "grooming_nose_posterior_speed_ratio": speed_ratio,
                             "grooming_head_posterior_speed_ratio": head_ratio,
                             "scene_a": scene_a, "scene_b": scene_b,
-                            "rear_stable": rear_stable, "rearing_evidence": rearing_evidence})
+                            "rear_stable": rear_stable, "rearing_evidence": rearing_evidence,
+                            "raw_grooming": raw_grooming, "raw_rearing": rearing_active})
     posture = masks["grooming"] | masks["rearing"]
     moving &= ~posture
     moving_bridged = np.zeros_like(observed)

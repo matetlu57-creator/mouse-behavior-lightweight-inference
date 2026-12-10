@@ -58,6 +58,8 @@ class Candidate:
     # mean no event frames; neither the ranker nor old constructors need masks.
     frame_intervals: FrameIntervals | None = None
     support_frame_intervals: FrameIntervals | None = None
+    cohesion: float | None = None
+    core_mouse_ids: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         for intervals in (self.frame_intervals, self.support_frame_intervals):
@@ -220,15 +222,17 @@ def candidates_from_evidence(prediction: Mapping[str, Any]) -> tuple[Candidate, 
     candidates: list[Candidate] = []
     identity_scores = dict(prediction.get("identity_scores", {}))
     pair_scores = dict(prediction.get("pair_scores", {}))
-    event_frames = {}
+    event_details = {}
     for event in prediction.get("group_events", ()):
         intervals = event.get("frame_intervals")
         support = event.get("support_frame_intervals")
         if intervals is not None:
             key = (event["behavior"], tuple(sorted(map(int, event["member_ids"]))))
-            event_frames[(key, float(event.get("evidence_seconds", event.get("score", 0.))))] = (
+            event_details[(key, float(event.get("evidence_seconds", event.get("score", 0.))))] = (
                 tuple(tuple(pair) for pair in intervals),
                 tuple(tuple(pair) for pair in support) if support is not None else None,
+                event.get("cohesion"),
+                tuple(int(mid) for mid in event["core_mouse_ids"]) if "core_mouse_ids" in event else None,
             )
     for text_id, raw_scores in identity_scores.items():
         track_id = int(text_id)
@@ -255,8 +259,8 @@ def candidates_from_evidence(prediction: Mapping[str, Any]) -> tuple[Candidate, 
                 score = _positive_score(dict(raw_scores).get(behavior, 0.0))
                 minimum_size = 1 if behavior == "isolation" else 3
                 if score and len(ids) >= minimum_size:
-                    frames, support = event_frames.get(((behavior, ids), score), (None, None))
-                    candidates.append(Candidate(behavior, ids, score, frames, support))
+                    details = event_details.get(((behavior, ids), score), ())
+                    candidates.append(Candidate(behavior, ids, score, *details))
     else:
         # Compatibility for older rule evidence without explicit components.
         for behavior in GROUP_BEHAVIORS:
@@ -300,6 +304,8 @@ def select_top1(
         key=lambda item: (
             -item.evidence * float(weights.get(item.behavior, 1.0)),
             item.behavior,
+            -round(item.cohesion or 0.0, 9),
+            -len(item.core_mouse_ids or ()),
             item.target_ids,
         ),
     )
@@ -335,7 +341,8 @@ def select_layer_top1(
         key=lambda item: (
             -round(item.evidence * float(weights.get(item.behavior, 1.0)), 9),
             INTRA_LAYER_PRIORITY_RANK.get(item.behavior, 99),
-            -len(item.target_ids),
+            -round(item.cohesion or 0.0, 9),
+            -len(item.core_mouse_ids or ()),
             item.target_ids,
         ),
     )

@@ -146,6 +146,7 @@ def export_segment(
     provenance: dict,
     enforce_duration: bool = False,
     parameters: HeuristicParameters | None = None,
+    context_padding_s: float = 0.0,
 ) -> dict:
     """Export ``[start_frame, end_frame)`` into a new sample directory.
 
@@ -219,7 +220,13 @@ def export_segment(
     copied_video = full_range and math.isfinite(source_container_fps) and math.isclose(
         source_container_fps, fps, rel_tol=1e-4, abs_tol=1e-3
     )
+    if isinstance(context_padding_s, bool) or not math.isfinite(float(context_padding_s)) or float(context_padding_s) < 0.0:
+        raise ValueError("context_padding_s must be a finite non-negative number")
+    pad_frames = int(round(float(context_padding_s) * fps)) if float(context_padding_s) > 0.0 else 0
+    ctx_start = max(0, start_frame - pad_frames)
+    ctx_end = min(record.frame_count, end_frame + pad_frames)
     cropped_tracks = []
+    context_tracks = []
     seen = set()
     for entry in tracks:
         if not isinstance(entry, dict) or type(entry.get("frame")) is not int:
@@ -236,7 +243,17 @@ def export_segment(
             cropped["frame"] = local_frame - start_frame
             cropped["time"] = cropped["frame"] / fps
             cropped_tracks.append(cropped)
+        if pad_frames > 0 and ctx_start <= local_frame < ctx_end:
+            ctx_entry = copy.deepcopy(entry)
+            ctx_entry.setdefault("original_clip_frame", local_frame)
+            if "time" in entry:
+                ctx_entry.setdefault("original_clip_time", entry["time"])
+            ctx_entry["frame"] = local_frame - ctx_start
+            ctx_entry["time"] = ctx_entry["frame"] / fps
+            context_tracks.append(ctx_entry)
     cropped_tracks.sort(key=lambda entry: entry["frame"])
+    if pad_frames > 0:
+        context_tracks.sort(key=lambda entry: entry["frame"])
     annotation = _cropped_annotation(original_annotation, start_frame, end_frame, behavior, mouse_ids)
     if enforce_duration:
         dur_probe: dict[str, Any] = {
@@ -272,6 +289,17 @@ def export_segment(
     metadata = {key: copy.deepcopy(metadata[key]) for key in ("schema_version", "tracks", "pose", "source") if key in metadata}
     metadata["clip"] = dict(filename="clip.mp4", fps=fps, frame_count=count)
     metadata.setdefault("tracks", {}).update(frame_origin=0, time_origin=0.0)
+    if pad_frames > 0:
+        metadata["tracks"]["context_padding"] = {
+            "filename": "context_tracks.json",
+            "context_padding_s": float(context_padding_s),
+            "context_frame_count": int(ctx_end - ctx_start),
+            "source_clip_local_half_open": {"start": ctx_start, "end": ctx_end},
+            "eval_window": {
+                "start_frame": int(start_frame - ctx_start),
+                "end_frame": int(end_frame - ctx_start),
+            },
+        }
     metadata.setdefault("source", {}).update(
         start_frame=recording_start,
         end_frame=recording_end,
@@ -347,7 +375,11 @@ def export_segment(
         _write_json(target / "annotation.json", annotation)
         _write_json(target / "metadata.json", metadata)
         _write_json(target / "tracks.json", cropped_tracks)
+        if pad_frames > 0:
+            _write_json(target / "context_tracks.json", context_tracks)
         output_hashes = {name: _sha256(target / name) for name in source_paths}
+        if pad_frames > 0:
+            output_hashes["context_tracks.json"] = _sha256(target / "context_tracks.json")
         return {
             "source_sample_id": record.sample_id,
             "output_dir": str(target),

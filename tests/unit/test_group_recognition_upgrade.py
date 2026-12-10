@@ -5,6 +5,7 @@ import numpy as np
 
 from tests.regression import test_heuristics_v16_audit as audit
 from mouse_behavior.evaluation import group_event_rules as group
+from mouse_behavior.evaluation.blind_top1 import select_layer_top1
 from mouse_behavior.evaluation.exported_dataset_models import HeuristicParameters
 
 
@@ -24,6 +25,61 @@ def _frames_to_mask(frames, n_frames: int) -> np.ndarray:
     for start, stop in frames:
         out[start:stop] = True
     return out
+
+
+def test_proposals_do_not_chain_participants_across_unrelated_windows():
+    f = audit.features(90, 5)
+    near = np.zeros_like(f.pair_distance_cm, dtype=bool)
+    for index, core in enumerate(((0, 1, 2), (1, 2, 3), (2, 3, 4))):
+        edges = np.isin(f.pair_i, core) & np.isin(f.pair_j, core)
+        near[index * 30:(index + 1) * 30, edges] = True
+    groups = group._proposal_sets(f, near, f.velocity_cm_s, f.speed_cm_s, audit.confirmed_params(), ())
+    assert {(0, 1, 2), (1, 2, 3), (2, 3, 4)}.issubset(groups)
+    assert (0, 1, 2, 3, 4) not in groups
+
+
+def test_group_locomotion_rejects_brief_escort_and_recovers_staggered_occlusion():
+    f = audit.features(180, 4)
+    f.centers_cm[:, :, 0] = np.arange(180)[:, None] * 0.25
+    f.centers_cm[:, :, 1] = [0., 2., 4., 6.]
+    f.centers_cm[:145, 3, 0] = f.centers_cm[145, 3, 0]
+    _sync_features(f)
+    p = audit.confirmed_params()
+    ids = tuple(map(int, f.track_ids))
+    emitted = group.group_rule_candidates(f, p, (), behaviors=("group_locomotion",))
+    assert any(candidate.target_ids == ids[:3] for candidate in emitted)
+    assert not any(candidate.target_ids == ids for candidate in emitted)
+
+    f.centers_cm[:, 3, 0] = f.centers_cm[:, 0, 0]
+    for start in range(12, 168, 12):
+        f.valid[start:start + 12, (start // 12) % 4] = False
+    _sync_features(f)
+    emitted = group.group_rule_candidates(f, p, (), behaviors=("group_locomotion",))
+    full = next(candidate for candidate in emitted if candidate.target_ids == ids)
+    assert full.core_mouse_ids == ids
+    assert full.cohesion is not None and 0.0 < full.cohesion <= 1.0
+    assert select_layer_top1(emitted, "group").target_ids == ids
+
+
+def test_clustering_accumulates_measured_stability_across_brief_interior_occlusion():
+    f = audit.features(79, 3)
+    f.centers_cm[:, 0] = 0.
+    f.centers_cm[:, 1] = [12., 0.]
+    f.centers_cm[:60, 2, 0] = np.linspace(40., 23., 60)
+    f.centers_cm[60:, 2, 0] = 9.
+    f.centers_cm[:, 2, 1] = 0.
+    f.valid[68:71, 2] = False
+    _sync_features(f)
+    near = _sc_near(f)
+    near[:, 0] = True  # The two visible recipients remain connected by measured snout geometry.
+    config = group.DEFAULT_GROUP_HEURISTIC_CONFIG
+    process = group._clustering_process(
+        f, (0, 1, 2), near, f.velocity_cm_s, f.speed_cm_s, config,
+        neighbor_cm=10., max_gap_s=5.,
+    )
+    emitted = _frames_to_mask(process.frames, 79)
+    assert emitted[60:68].all() and emitted[71:].all()
+    assert not emitted[68:71].any()
 
 
 def test_preexisting_cluster_plus_outsider_vetoed_after_half_second():
@@ -237,3 +293,115 @@ def test_synchronous_process_and_candidates_emit_pure_python_int_bounds_for_json
     assert len(merged) == 1
     serialized = json.dumps(merged, sort_keys=True)
     assert '"group_locomotion"' in serialized
+
+
+def test_connected_chain_social_clustering_preserves_full_group_over_subtriangle():
+    """A 4-mouse connected pile (including degree-1 edge/chain members) must achieve
+    full connected-pile cohesion (1.0) and core_members count (4) so its 3-mouse
+    sub-triangle never steals Top-1 or erases the full connected cluster."""
+    f = audit.features(90, 4)
+    # 3 recipients in a connected L/chain (0-1-2) and actor 3 approaching and joining mouse 2
+    f.centers_cm[:, 0] = [0.0, 0.0]
+    f.centers_cm[:, 1] = [7.5, 0.0]
+    f.centers_cm[:, 2] = [15.0, 0.0]
+    f.centers_cm[:45, 3, 0] = np.linspace(38.0, 22.5, 45)
+    f.centers_cm[45:, 3, 0] = 22.0
+    f.centers_cm[:, 3, 1] = 0.0
+    _sync_features(f)
+    near = _sc_near(f)
+    config = group.DEFAULT_GROUP_HEURISTIC_CONFIG
+    proc4 = group._clustering_process(
+        f, (0, 1, 2, 3), near, f.velocity_cm_s, f.speed_cm_s, config,
+        neighbor_cm=10.0, max_gap_s=5.0,
+    )
+    assert proc4.evidence > 0.0
+    assert proc4.cohesion == 1.0
+    assert proc4.core_members == (0, 1, 2, 3)
+
+
+def test_group_locomotion_neighbor_gate_lagged_corridor_and_dispersal_remainer():
+    """Verify Quote 2 Group 1, 2, 4, 5 fixes:
+    - 45 cm distant co-directional outlier rejected while 0.5 s phase-lagged corridor follower
+      is recovered with peripheral_mouse_ids separation;
+    - 5.5 cm near-field direct joiner qualifies for Social clustering while 14 cm chain outlier does not;
+    - Dispersal blocks >1.5 s late passersby and retains t=0 stationary pile remainer in peripheral_mouse_ids.
+    """
+    from mouse_behavior.evaluation.group_event_dispersal import _departure_origins
+
+    # 1) Group locomotion: 3 leaders + 1 across-arena 75 cm outlier (200x113 cm arena) vs 0.5 s lagged follower
+    f_far = audit.features(150, 4)
+    t = np.arange(150) / f_far.fps
+    for s_idx in range(3):
+        f_far.centers_cm[:, s_idx, 0] = 15.0 * t
+        f_far.centers_cm[:, s_idx, 1] = 2.0 * s_idx
+    f_far.centers_cm[:, 3, 0] = 15.0 * t
+    f_far.centers_cm[:, 3, 1] = 60.0  # 56 cm from nearest flock member (> 52 cm neighbor hop); 45 cm loses Top-1 by cohesion
+    _sync_features(f_far)
+    p = audit.confirmed_params()
+    ids_far = tuple(map(int, f_far.track_ids))
+    cands_far = group.group_rule_candidates(f_far, p, (), behaviors=("group_locomotion",))
+    assert any(c.target_ids == ids_far[:3] for c in cands_far)
+    assert not any(c.target_ids == ids_far for c in cands_far), "Across-arena distant outlier must not join Group locomotion"
+    # Even at 42 cm (< 52 cm), cohesion ranking must select the tight 3-mouse core over the loose 4-mouse superset
+    f_far.centers_cm[:, 3, 1] = 42.0
+    _sync_features(f_far)
+    cands_mid = group.group_rule_candidates(f_far, p, (), behaviors=("group_locomotion",))
+    assert select_layer_top1(cands_mid, "group").target_ids == ids_far[:3]
+
+    # Phase-lagged corridor follower (0.5 s = 15-frame start lag along the same y=2 cm corridor)
+    f_lag = audit.features(150, 4)
+    for s_idx in range(3):
+        f_lag.centers_cm[:, s_idx, 0] = 12.0 * t + 3.0
+        f_lag.centers_cm[:, s_idx, 1] = 2.0 * s_idx
+    lag_t = np.maximum(0.0, t - 0.50)
+    f_lag.centers_cm[:, 3, 0] = 12.0 * lag_t
+    f_lag.centers_cm[:, 3, 1] = 2.0
+    _sync_features(f_lag)
+    ids_lag = tuple(map(int, f_lag.track_ids))
+    cands_lag = group.group_rule_candidates(f_lag, p, (), behaviors=("group_locomotion",))
+    full_lag = next((c for c in cands_lag if c.target_ids == ids_lag), None)
+    assert full_lag is not None, "0.5 s phase-lagged corridor follower must be recovered"
+
+    # 2) Social clustering: 14.0 cm chain-attached bystander (> 11.5 cm = 1.15 * 10 cm) is rejected
+    f_sc = audit.features(90, 4)
+    f_sc.centers_cm[:, 0] = [0.0, 0.0]
+    f_sc.centers_cm[:, 1] = [6.0, 0.0]
+    f_sc.centers_cm[:30, 2, 0] = np.linspace(24.0, 11.0, 30)  # > 10 cm convergence into pile
+    f_sc.centers_cm[30:, 2, 0] = 11.0
+    f_sc.centers_cm[:, 3] = [25.0, 0.0]  # 14 cm from mouse 2 (> 11.5 cm tightened chain limit)
+    _sync_features(f_sc)
+    near_sc = _sc_near(f_sc)
+    proc_sc_3 = group._clustering_process(
+        f_sc, (0, 1, 2), near_sc, f_sc.velocity_cm_s, f_sc.speed_cm_s,
+        group.DEFAULT_GROUP_HEURISTIC_CONFIG, neighbor_cm=10.0, max_gap_s=5.0,
+    )
+    proc_sc_4 = group._clustering_process(
+        f_sc, (0, 1, 2, 3), near_sc, f_sc.velocity_cm_s, f_sc.speed_cm_s,
+        group.DEFAULT_GROUP_HEURISTIC_CONFIG, neighbor_cm=10.0, max_gap_s=5.0,
+    )
+    assert proc_sc_3.evidence > 0.0
+    assert proc_sc_4.evidence == 0.0, "14 cm distant bystander must not chain into Social clustering"
+
+    # 3) Dispersal: late passerby at frame 90 (> 45-frame max_late_frames) is blocked,
+    #    while a partially occluded (<60% visible, e.g. 40% visible) departing origin member
+    #    is recovered as peripheral_mouse_ids alongside core_mouse_ids
+    f_dp = audit.features(210, 5)
+    for s_idx in range(4):
+        f_dp.centers_cm[:, s_idx] = [float(s_idx) * 1.5, 0.0]
+    ramp = np.maximum(0.0, (np.arange(210) - 15) / f_dp.fps)
+    f_dp.centers_cm[:, 0, 0] -= 6.0 * ramp
+    f_dp.centers_cm[:, 1, 1] += 6.0 * ramp
+    f_dp.centers_cm[:, 2, 0] = 3.0 + 6.0 * ramp
+    f_dp.centers_cm[:, 3, 1] -= 3.5 * ramp  # displaces > 0.18*L, occluded for 55% of frames
+    f_dp.valid[25:145, 3] = False  # ~43% visible (< 60% strict floor, >= 30% peripheral floor)
+    f_dp.valid[:90, 4] = False
+    f_dp.centers_cm[90:, 4] = [1.0, 0.5]
+    _sync_features(f_dp)
+    joins, _ = _departure_origins(f_dp.centers_cm, f_dp.valid, 0, radius_cm=10.0, max_late_frames=45)
+    assert joins[4] == len(f_dp.valid), "Passerby appearing at 3.0 s must not chain into origin pile"
+    dp_cands = group.group_rule_candidates(f_dp, p, (), behaviors=("dispersal",))
+    ids_dp = tuple(map(int, f_dp.track_ids))
+    assert not any(ids_dp[4] in c.target_ids for c in dp_cands)
+    occ_cand = next((c for c in dp_cands if c.target_ids == ids_dp[:4]), None)
+    assert occ_cand is not None, "Partially occluded (<60% visible) departing origin member must be recovered"
+    assert occ_cand.core_mouse_ids == ids_dp[:3]

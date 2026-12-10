@@ -12,6 +12,7 @@ trajectories and outputs a structured, mutually-consistent 3-layer hierarchy:
 from __future__ import annotations
 
 import copy
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,6 +22,7 @@ from mouse_behavior.behavior.hierarchy_schema import (
     BEHAVIOR_TO_LAYER,
     CANONICAL_TO_DISPLAY_NAME,
     COLLECTIVE_GROUP_BEHAVIORS,
+    DIRECTED_SOCIAL_BEHAVIORS,
     INTRA_LAYER_PRIORITY_RANK,
     LAYER_GROUP,
     LAYER_INDIVIDUAL,
@@ -77,6 +79,36 @@ def _norm_mouse_ids(raw: Any) -> tuple[int, ...]:
     return tuple(sorted({int(x) for x in raw}))
 
 
+def _bounded_unit(value: Any) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return min(1.0, max(0.0, number)) if math.isfinite(number) else 0.0
+
+
+def _interval_fraction(raw: Any, start: int, end: int) -> float:
+    if not raw or end <= start:
+        return 0.0
+    support = [(int(a), int(b)) for a, b in raw if int(a) < int(b)]
+    unsupported = _subtract_intervals(start, end, support)
+    return 1.0 - sum(b - a for a, b in unsupported) / (end - start)
+
+
+@dataclass(frozen=True)
+class AmbiguousAlternative:
+    canonical_behavior: str
+    mouse_ids: tuple[int, ...]
+    confidence: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "canonical_behavior": self.canonical_behavior,
+            "mouse_ids": list(self.mouse_ids),
+            "confidence": round(self.confidence, 6),
+        }
+
+
 @dataclass(frozen=True)
 class ContainmentEdge:
     """Directed top-down containment link between an upper-layer and lower-layer event."""
@@ -122,12 +154,18 @@ class HierarchicalBehaviorEvent:
     parent_group_event_ids: tuple[str, ...] = ()
     parent_social_event_ids: tuple[str, ...] = ()
     source_event: dict[str, Any] = field(default_factory=dict)
+    confidence: float = 0.0
+    ambiguous_alternatives: tuple[AmbiguousAlternative, ...] = ()
+    role_status: str | None = None
+    core_mouse_ids: tuple[int, ...] = ()
+    peripheral_mouse_ids: tuple[int, ...] = ()
+    cohesion: float | None = None
 
     @property
     def duration_s(self) -> float:
         return (self.end_frame - self.start_frame) / max(self.fps, 1e-9)
 
-    def to_flat_event_dict(self) -> dict[str, Any]:
+    def to_flat_event_dict(self, *, hierarchical: bool = False) -> dict[str, Any]:
         """Project into a backwards-compatible events.json record with hierarchy fields."""
         base = copy.deepcopy(self.source_event) if isinstance(self.source_event, dict) else {}
         base["event_id"] = self.event_id
@@ -142,10 +180,29 @@ class HierarchicalBehaviorEvent:
         base["end_time_s"] = round(self.end_frame / max(self.fps, 1e-9), 6)
         base["duration_s"] = round(self.duration_s, 6)
         base["score"] = round(float(self.score), 6)
-        if self.actor_id is not None and self.actor_id >= 0:
+        evidence_confidence = round(_bounded_unit(self.confidence), 6)
+        if isinstance(base.get("confidence"), str):
+            if hierarchical:
+                base["confidence_label"] = base["confidence"]
+                base["confidence"] = evidence_confidence
+            else:
+                base["evidence_confidence"] = evidence_confidence
+        else:
+            base["confidence"] = evidence_confidence
+        base["ambiguous_alternatives"] = [item.to_dict() for item in self.ambiguous_alternatives]
+        if self.layer == LAYER_SOCIAL:
+            base["actor_id"] = self.actor_id if self.actor_id is not None else -1
+            base["target_id"] = self.target_id if self.target_id is not None else -1
+            base["role_status"] = self.role_status or "unknown"
+        elif self.actor_id is not None and self.actor_id >= 0:
             base["actor_id"] = int(self.actor_id)
-        if self.target_id is not None and self.target_id >= 0:
+        if self.layer != LAYER_SOCIAL and self.target_id is not None and self.target_id >= 0:
             base["target_id"] = int(self.target_id)
+        if self.layer == LAYER_GROUP:
+            base["core_mouse_ids"] = list(self.core_mouse_ids)
+            base["peripheral_mouse_ids"] = list(self.peripheral_mouse_ids)
+            if self.cohesion is not None:
+                base["cohesion"] = round(self.cohesion, 6)
         if self.group_scope is not None:
             base["group_scope"] = self.group_scope
         if self.base_motion_state is not None:
@@ -209,7 +266,7 @@ class HierarchicalBehaviorOutput:
         Ranking key (never uses behavior spelling / ASCII order):
           1. Aggregated evidence score per (canonical_behavior, mouse_ids)
           2. Intra-layer priority rank (higher priority wins ties)
-          3. Larger coherent participant set (for group layer ties)
+          3. Measured cohesion and supported core size (for group layer ties)
           4. Earlier start_frame
           5. Numeric mouse_ids tuple
         """
@@ -225,9 +282,14 @@ class HierarchicalBehaviorOutput:
                     "score": float(ev.score),
                     "start_frame": int(ev.start_frame),
                     "event_id": ev.event_id,
+                    "cohesion": ev.cohesion or 0.0,
+                    "core_size": len(ev.core_mouse_ids),
                 }
             else:
                 entry["score"] += float(ev.score)
+                if ev.cohesion is not None and ev.cohesion >= entry["cohesion"]:
+                    entry["cohesion"] = ev.cohesion
+                    entry["core_size"] = max(len(ev.core_mouse_ids), entry["core_size"])
                 if ev.start_frame < entry["start_frame"]:
                     entry["start_frame"] = int(ev.start_frame)
                     entry["event_id"] = ev.event_id
@@ -236,7 +298,8 @@ class HierarchicalBehaviorOutput:
             key=lambda kv: (
                 -round(float(kv[1]["score"]), 9),
                 INTRA_LAYER_PRIORITY_RANK.get(kv[0][0], 99),
-                -len(kv[0][1]),
+                -round(kv[1]["cohesion"], 9),
+                -kv[1]["core_size"],
                 int(kv[1]["start_frame"]),
                 kv[0][1],
             ),
@@ -402,16 +465,56 @@ class HierarchicalBehaviorOutput:
         )
         return flat
 
+    def entity_timelines(self) -> dict[str, dict[str, list[dict[str, Any]]]]:
+        """Project all 3 layers into per-entity chronological event streams.
+
+        Keys:
+          - ``individual``: ``"<mouse_id>"`` -> non-overlapping individual events
+          - ``social``: ``"<id_a>_<id_b>"`` -> non-overlapping pair social events
+          - ``group``: ``"<id_1>_<id_2>_..."`` -> group events for that exact member tuple
+          - ``group_by_mouse``: ``"<mouse_id>"`` -> non-overlapping group state per mouse
+        """
+        ind_map: dict[str, list[dict[str, Any]]] = {}
+        for ev in self.individual_events:
+            if ev.mouse_ids:
+                ind_map.setdefault(str(ev.mouse_ids[0]), []).append(
+                    ev.to_flat_event_dict(hierarchical=True)
+                )
+        soc_map: dict[str, list[dict[str, Any]]] = {}
+        for ev in self.social_events:
+            if len(ev.mouse_ids) == 2:
+                pkey = f"{ev.mouse_ids[0]}_{ev.mouse_ids[1]}"
+                soc_map.setdefault(pkey, []).append(ev.to_flat_event_dict(hierarchical=True))
+        grp_map: dict[str, list[dict[str, Any]]] = {}
+        grp_mouse_map: dict[str, list[dict[str, Any]]] = {}
+        for ev in self.group_events:
+            if ev.mouse_ids:
+                ed = ev.to_flat_event_dict(hierarchical=True)
+                gkey = "_".join(map(str, ev.mouse_ids))
+                grp_map.setdefault(gkey, []).append(ed)
+                for mid in ev.mouse_ids:
+                    grp_mouse_map.setdefault(str(mid), []).append(ed)
+        for bucket in (ind_map, soc_map, grp_map, grp_mouse_map):
+            for seq in bucket.values():
+                seq.sort(key=lambda e: (int(e["start_frame"]), int(e["end_frame"]), str(e["event_id"])))
+        return {
+            LAYER_INDIVIDUAL: dict(sorted(ind_map.items(), key=lambda kv: int(kv[0]))),
+            LAYER_SOCIAL: dict(sorted(soc_map.items())),
+            LAYER_GROUP: dict(sorted(grp_map.items())),
+            "group_by_mouse": dict(sorted(grp_mouse_map.items(), key=lambda kv: int(kv[0]))),
+        }
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": "hierarchical_behavior_output_v1",
             "fps": float(self.fps),
             "total_frames": int(self.total_frames),
             "layers": {
-                LAYER_GROUP: [ev.to_flat_event_dict() for ev in self.group_events],
-                LAYER_SOCIAL: [ev.to_flat_event_dict() for ev in self.social_events],
-                LAYER_INDIVIDUAL: [ev.to_flat_event_dict() for ev in self.individual_events],
+                LAYER_GROUP: [ev.to_flat_event_dict(hierarchical=True) for ev in self.group_events],
+                LAYER_SOCIAL: [ev.to_flat_event_dict(hierarchical=True) for ev in self.social_events],
+                LAYER_INDIVIDUAL: [ev.to_flat_event_dict(hierarchical=True) for ev in self.individual_events],
             },
+            "entity_timelines": self.entity_timelines(),
             "layer_blind_top1": {
                 LAYER_GROUP: self.select_layer_blind_top1(LAYER_GROUP).to_dict(),
                 LAYER_SOCIAL: self.select_layer_blind_top1(LAYER_SOCIAL).to_dict(),
@@ -447,6 +550,36 @@ def _extract_raw_record(
     target_raw = raw.get("target_id")
     actor_id = int(actor_raw) if actor_raw is not None and int(actor_raw) >= 0 else None
     target_id = int(target_raw) if target_raw is not None and int(target_raw) >= 0 else None
+    role_status = raw.get("role_status")
+    if layer == LAYER_SOCIAL:
+        if can not in DIRECTED_SOCIAL_BEHAVIORS:
+            actor_id = target_id = None
+            role_status = "undirected_not_applicable"
+        elif (len(mids) != 2 or {actor_id, target_id} != set(mids)
+              or role_status in ("ambiguous", "unknown", "unknown_in_cropped_interval")):
+            actor_id = target_id = None
+            role_status = "ambiguous" if role_status == "ambiguous" else "unknown"
+        else:
+            role_status = ("event_direction_with_measured_support"
+                           if role_status == "event_direction_with_measured_support"
+                           else "measured_directed_role")
+    cohesion = raw.get("cohesion") if layer == LAYER_GROUP else None
+    core_ids = peripheral_ids = ()
+    if layer == LAYER_GROUP:
+        peripheral = set(_norm_mouse_ids(raw.get("peripheral_mouse_ids"))) & set(mids)
+        if "core_mouse_ids" in raw:
+            core_ids = tuple(mid for mid in mids if mid in _norm_mouse_ids(raw["core_mouse_ids"])
+                             and mid not in peripheral)
+        else:
+            core_ids = tuple(mid for mid in mids if mid not in peripheral)
+        peripheral_ids = tuple(mid for mid in mids if mid not in core_ids)
+    support = raw.get("canonical_support_frame_intervals")
+    if support is None:
+        support = raw.get("observed_all_participants_frame_intervals")
+    confidence = raw.get("confidence")
+    if not isinstance(confidence, (int, float)):
+        confidence = raw.get("evidence_confidence")
+    confidence = _bounded_unit(confidence) if confidence is not None else _interval_fraction(support, start, end)
     return {
         "event_id": eid,
         "layer": layer,
@@ -459,6 +592,11 @@ def _extract_raw_record(
         "score": max(0.0, score),
         "actor_id": actor_id,
         "target_id": target_id,
+        "role_status": role_status,
+        "confidence": confidence,
+        "cohesion": _bounded_unit(cohesion) if cohesion is not None else None,
+        "core_mouse_ids": core_ids,
+        "peripheral_mouse_ids": peripheral_ids,
         "source_event": copy.deepcopy(dict(raw)),
     }
 
@@ -551,14 +689,15 @@ def assemble_hierarchical_output(
     # 1. Collective k>=3 behaviors always take precedence over single-mouse Isolation.
     # 2. Within collective behaviors (after Social clustering -> Huddling phase split),
     #    higher evidence score wins, breaking ties by intra-layer priority
-    #    (Huddle > Social clustering > Dispersal > Group locomotion), then larger coherent
-    #    member set, earlier start_frame, and numeric mouse_ids.
+    #    (Huddle > Social clustering > Dispersal > Group locomotion), then measured
+    #    cohesion, supported core size, earlier start_frame, and numeric mouse_ids.
     phase_adjusted_group.sort(
         key=lambda g: (
             1 if g["canonical_behavior"] == "isolation" else 0,
             -round(float(g["score"]), 9),
             INTRA_LAYER_PRIORITY_RANK[g["canonical_behavior"]],
-            -len(g["mouse_ids"]),
+            -round(g["cohesion"] or 0.0, 9),
+            -len(g["core_mouse_ids"]),
             int(g["start_frame"]),
             g["mouse_ids"],
         )
@@ -766,7 +905,56 @@ def assemble_hierarchical_output(
         for ind in surviving_ind_raw:
             _link(s, ind)
 
+    alternatives_by_entity: dict[tuple[str, Any], list[dict[str, Any]]] = {}
+    for layer, rows in parsed_by_layer.items():
+        for row in rows:
+            keys = row["mouse_ids"] if layer == LAYER_GROUP else (row["mouse_ids"],)
+            for key in keys:
+                alternatives_by_entity.setdefault((layer, key), []).append(row)
+
+    def _alternatives(item: dict[str, Any]) -> tuple[AmbiguousAlternative, ...]:
+        layer, ids = item["layer"], item["mouse_ids"]
+        behavior = item["canonical_behavior"]
+        start, end, confidence = item["start_frame"], item["end_frame"], item["confidence"]
+        options: dict[tuple[str, tuple[int, ...]], float] = {}
+
+        def add(label: str, members: tuple[int, ...], strength: float) -> None:
+            same_layer = BEHAVIOR_TO_LAYER.get(label) == layer
+            same_entity = (len(set(ids).intersection(members)) >= 2 if layer == LAYER_GROUP
+                           and label != "isolation" and behavior != "isolation" else ids == members)
+            if same_layer and same_entity and (label, members) != (behavior, ids) and strength > 0:
+                key = label, members
+                options[key] = max(options.get(key, 0.0), strength)
+
+        for alternative in item["source_event"].get("ambiguous_alternatives") or ():
+            if isinstance(alternative, Mapping):
+                label = canonicalize_hierarchy_behavior(alternative.get("canonical_behavior"))
+                add(label, _norm_mouse_ids(alternative.get("mouse_ids")),
+                    _bounded_unit(alternative.get("confidence")))
+        if confidence > 0.0:
+            keys = ids if layer == LAYER_GROUP else (ids,)
+            for key in keys:
+                for other in alternatives_by_entity[(layer, key)]:
+                    low, high = other["start_frame"], other["end_frame"]
+                    if (_interval_overlap(start, end, low, high) * 2 >= min(end - start, high - low)
+                            and abs(confidence - other["confidence"]) <= 0.15):
+                        add(other["canonical_behavior"], other["mouse_ids"], other["confidence"])
+        ranked = sorted(options, key=lambda key: (
+            -round(options[key], 9), INTRA_LAYER_PRIORITY_RANK[key[0]], key[1],
+        ))
+        return tuple(AmbiguousAlternative(label, members, options[label, members])
+                     for label, members in ranked[:3])
+
     def _materialize(items: list[dict[str, Any]]) -> tuple[HierarchicalBehaviorEvent, ...]:
+        def _role(item: dict[str, Any]) -> tuple[int | None, int | None, str | None]:
+            actor, target, status = item["actor_id"], item["target_id"], item["role_status"]
+            support = item["source_event"].get("role_support_frame_intervals")
+            if actor is not None and support is not None and not _interval_fraction(
+                support, item["start_frame"], item["end_frame"],
+            ):
+                return None, None, "unknown"
+            return actor, target, status
+
         out = [
             HierarchicalBehaviorEvent(
                 event_id=item["event_id"],
@@ -779,8 +967,8 @@ def assemble_hierarchical_output(
                 end_frame=item["end_frame"],
                 score=float(item["score"]),
                 fps=float(fps),
-                actor_id=item.get("actor_id"),
-                target_id=item.get("target_id"),
+                actor_id=actor,
+                target_id=target,
                 group_scope=item.get("group_scope"),
                 base_motion_state=item.get("base_motion_state"),
                 parent_event_ids=tuple(dict.fromkeys(parents_map.get(item["event_id"], ()))),
@@ -788,8 +976,15 @@ def assemble_hierarchical_output(
                 parent_group_event_ids=tuple(dict.fromkeys(parent_group_map.get(item["event_id"], ()))),
                 parent_social_event_ids=tuple(dict.fromkeys(parent_social_map.get(item["event_id"], ()))),
                 source_event=item["source_event"],
+                confidence=item["confidence"],
+                ambiguous_alternatives=_alternatives(item),
+                role_status=role_status,
+                core_mouse_ids=item["core_mouse_ids"],
+                peripheral_mouse_ids=item["peripheral_mouse_ids"],
+                cohesion=item["cohesion"],
             )
             for item in items
+            for actor, target, role_status in (_role(item),)
         ]
         out.sort(key=lambda e: (e.start_frame, e.end_frame, INTRA_LAYER_PRIORITY_RANK[e.canonical_behavior], e.mouse_ids))
         return tuple(out)

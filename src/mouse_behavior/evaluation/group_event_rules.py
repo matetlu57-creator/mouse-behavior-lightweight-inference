@@ -75,7 +75,7 @@ from .screening_signals import ScreenPolicy, runs as runs
 # episode span, and adds the single-degraded-recipient region-gap fallback.
 # policy_receipt() publishes this string into validation receipts, so a group
 # run is now version-separable from v14.
-GROUP_RULE_REVISION = "2026-10-29-v34.1-member-verified-complete-huddle"
+GROUP_RULE_REVISION = "2026-12-09-observed-group-members"
 
 
 def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
@@ -100,6 +100,15 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
             near |= np.isfinite(f.pair_box_gap_cm) & (f.pair_box_gap_cm <= 0.0)
     near &= f.valid[:, f.pair_i] & f.valid[:, f.pair_j]
     _, velocity, speed = screening_signals.body_motion(f, ScreenPolicy())
+    if behavior == "group_locomotion":
+        left, right = f.pair_i, f.pair_j
+        moving = f.valid & (speed >= p.collective_active_speed_cm_s)
+        unit = velocity / np.maximum(speed[..., None], 1e-9)
+        pair_cos = np.sum(unit[:, left] * unit[:, right], axis=-1)
+        near_limit = min(p.group_locomotion_max_distance_cm, config.locomotion_max_neighbor_distance_cm)
+        near = (moving[:, left] & moving[:, right]
+                & (f.pair_distance_cm < near_limit)
+                & (pair_cos >= p.group_locomotion_min_direction_similarity))
     if behavior == "dispersal":
         velocity = _observed_departure_velocity(f)
     result = []
@@ -129,8 +138,11 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                 neighbor_cm=neighbor, max_gap_s=p.huddle_max_gap_s,
                 scene_cache=scene_cache,
             ):
+                core = (tuple(sorted(int(f.track_ids[m]) for m in process.core_members))
+                        if process.core_members is not None else None)
                 result.append(Candidate(behavior, tuple(sorted(int(f.track_ids[m]) for m in members)),
-                                        process.evidence, process.frames, process.support_frames))
+                                        process.evidence, process.frames, process.support_frames,
+                                        process.cohesion, core))
             continue
         if behavior == "huddle":
             key = members, neighbor, p.huddle_max_gap_s, config.huddle_hold_max_speed_cm_s
@@ -141,11 +153,13 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                 )
             geometry = geometry_cache[key]
         if geometry is None:
-            observed = f.valid[:, members] & np.isfinite(f.centers_cm[:, members]).all(axis=2)
             process = _synchronous_process(f, members, velocity, speed, p, config)
             if process.evidence > 0:
+                core = (tuple(sorted(int(f.track_ids[m]) for m in process.core_members))
+                        if process.core_members is not None else None)
                 result.append(Candidate(behavior, tuple(sorted(int(f.track_ids[m]) for m in members)),
-                                        process.evidence, process.frames, process.support_frames))
+                                        process.evidence, process.frames, process.support_frames,
+                                        process.cohesion, core))
             continue
         huddle_compact, huddle_enough, observed, _, held = geometry
         windows = _huddle_windows(
@@ -190,7 +204,10 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
             result.append(Candidate(
                 "huddle",
                 tuple(sorted(int(f.track_ids[members[position]]) for position in huddle_positions)),
-                support_count / f.fps, ((first, last),), mask_intervals(support_mask)))
+                support_count / f.fps, ((first, last),), mask_intervals(support_mask),
+                float(support_count / (last - first)),
+                tuple(sorted(int(f.track_ids[members[position]]) for position in huddle_positions
+                             if observed[first:last, position].mean() >= HUDDLE_MEMBER_SUPPORT_FRACTION))))
     boxes_all = f.collective_boxes_cm
     tracks_total = len(f.track_ids)
     for start, stop, members in (_compact_origin_episodes(
@@ -235,11 +252,12 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                 intervals = tuple((int(low + start), int(high + start)) for low, high in mask_intervals(phase))
                 leaving_subset = tuple(sorted(int(f.track_ids[members[slot]]) for slot in leaving))
                 if not any(c.target_ids == leaving_subset and c.frame_intervals == intervals for c in result):
-                    result.append(Candidate("dispersal", leaving_subset, duration, intervals))
+                    result.append(Candidate("dispersal", leaving_subset, duration, intervals, None, 1.0, leaving_subset))
                 # Only admit members whose first observation actually lay inside the
                 # connected pile region; measure each member's displacement from its
                 # own first in-origin observation so occluded-at-start pile members
                 # are preserved while stationary bystanders and late fragments stay out.
+                max_late_origin = max(3, int(round(1.5 * f.fps)))
                 origin_joins, origin_pts = _departure_origins(
                     f.centers_cm[start:stop, members],
                     observed[start:stop],
@@ -248,6 +266,7 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                     pair_near_at_start=pair_near_start,
                     boxes_cm=boxes_slice,
                     box_gap_cm=DISPERSAL_BOX_GAP_CM,
+                    max_late_frames=max_late_origin,
                 )
                 first_rel, last_rel = int(endpoints[0]), int(endpoints[-1])
                 ref_body = (
@@ -257,8 +276,9 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                 )
                 min_disp = 0.18 * ref_body
                 leaving_set = set(leaving)
-                onset_limit = first_rel + int(round(2.0 * f.fps))
-                active_members = []
+                onset_limit = min(max_late_origin, first_rel + int(round(1.5 * f.fps)))
+                core_dispersers = []
+                peripheral_occluded_movers = []
                 for idx, m in enumerate(members):
                     join_rel = int(origin_joins[idx])
                     if join_rel > last_rel or not np.isfinite(origin_pts[idx]).all():
@@ -268,30 +288,40 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                     ob_slice = f.valid[start + join_rel:stop, m]
                     if not ob_slice.any():
                         continue
+                    vis_frac = float(ob_slice[: max(1, last_rel - join_rel + 1)].mean())
                     pts_m = f.centers_cm[start + join_rel:stop, m][ob_slice]
                     max_disp = float(np.nanmax(np.linalg.norm(pts_m - origin_pts[idx], axis=1)))
-                    if idx in leaving_set or max_disp >= min_disp:
-                        active_members.append(m)
+                    if idx in leaving_set or (max_disp >= min_disp and vis_frac >= 0.60):
+                        core_dispersers.append(m)
+                    elif max_disp >= min_disp and vis_frac >= 0.30:
+                        # Partially occluded (<60% visible) origin members that genuinely displaced
+                        # outward are preserved as peripheral_mouse_ids without admitting stationary mice.
+                        peripheral_occluded_movers.append(m)
+                active_members = sorted(set(core_dispersers) | set(peripheral_occluded_movers))
+                core_ids_tuple = tuple(sorted(int(f.track_ids[m]) for m in core_dispersers))
                 full_group = tuple(sorted(int(f.track_ids[m]) for m in active_members))
                 if len(full_group) >= 3 and full_group != leaving_subset:
+                    disp_cohesion = float(len(core_ids_tuple) / max(1, len(full_group)))
                     if not any(c.target_ids == full_group and c.frame_intervals == intervals for c in result):
-                        result.append(Candidate("dispersal", full_group, duration, intervals))
+                        result.append(
+                            Candidate("dispersal", full_group, duration, intervals, None, disp_cohesion, core_ids_tuple or full_group)
+                        )
     if behavior == "social_clustering" and len(result) > 1:
         cand_masks = []
         for cand in result:
-            m = np.zeros(len(f.valid), bool)
-            for s, e in (cand.frame_intervals or ()):
-                m[s:e] = True
-            cand_masks.append(m)
-        n = len(result)
-        adj = [[] for _ in range(n)]
-        for i in range(n):
-            for j in range(i + 1, n):
+            m_arr = np.zeros(len(f.valid), bool)
+            for s_iv, e_iv in (cand.frame_intervals or ()):
+                m_arr[s_iv:e_iv] = True
+            cand_masks.append(m_arr)
+        n_cands = len(result)
+        adj = [[] for _ in range(n_cands)]
+        for i in range(n_cands):
+            for j in range(i + 1, n_cands):
                 if (cand_masks[i] & cand_masks[j]).any() and len(set(result[i].target_ids) & set(result[j].target_ids)) >= 2:
                     adj[i].append(j)
                     adj[j].append(i)
-        visited = set()
-        for i in range(n):
+        visited: set[int] = set()
+        for i in range(n_cands):
             if i not in visited:
                 comp = []
                 queue = [i]
@@ -304,7 +334,7 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                             visited.add(nbr)
                             queue.append(nbr)
                 if len(comp) > 1:
-                    union_ids = set()
+                    union_ids: set[int] = set()
                     for idx in comp:
                         union_ids.update(result[idx].target_ids)
                     if len(union_ids) > max(len(result[idx].target_ids) for idx in comp):
@@ -327,14 +357,21 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                                 neighbor_cm=neighbor, max_gap_s=p.huddle_max_gap_s,
                                 scene_cache=scene_cache,
                             ):
+                                union_core = (
+                                    tuple(sorted(int(f.track_ids[m]) for m in union_proc.core_members))
+                                    if union_proc.core_members is not None
+                                    else None
+                                )
                                 cand = Candidate(
                                     "social_clustering",
                                     tuple(sorted(union_ids)),
                                     union_proc.evidence,
                                     union_proc.frames,
                                     union_proc.support_frames,
+                                    union_proc.cohesion,
+                                    union_core,
                                 )
-                                if cand not in result:
+                                if not any(c.target_ids == cand.target_ids and c.frame_intervals == cand.frame_intervals for c in result):
                                     result.append(cand)
     return tuple(result)
 

@@ -75,9 +75,18 @@ def _largest_component(
         for component in _components(ids, distances, threshold_cm)
         if len(component) >= int(minimum_size)
     ]
-    return max(
-        candidates, key=lambda values: (len(values), tuple(-item for item in values)), default=()
-    )
+    if not candidates:
+        return ()
+    id_to_col = {int(tid): idx for idx, tid in enumerate(ids.tolist())}
+
+    def _cohesion_key(values: tuple[int, ...]) -> tuple[float, int, tuple[int, ...]]:
+        cols = np.asarray([id_to_col[v] for v in values], dtype=int)
+        sub = distances[np.ix_(cols, cols)]
+        mean_near = _mean_nearest_distance(sub)
+        cohesion = float(np.clip(1.0 - mean_near / max(float(threshold_cm), 1e-6), 0.0, 1.0))
+        return (round(cohesion, 4), len(values), tuple(-item for item in values))
+
+    return max(candidates, key=_cohesion_key, default=())
 
 
 def _overlap_is_stable(left: Sequence[int], right: Sequence[int], minimum: int = 2) -> bool:
@@ -119,15 +128,13 @@ def group_dynamic_signals(
     fps = max(float(analysis_fps), 1e-9)
     minimum_group_size = max(int(group_config.get("dynamic_min_group_size", 3)), 3)
     organized_distance = max(
-        float(group_config.get("dynamic_max_neighbor_distance_cm", 30.0)),
+        float(group_config.get("dynamic_max_neighbor_distance_cm", 18.0)),
         0.0,
     )
 
     locomotion_cfg = dict(group_config.get("group_locomotion", {}))
-    locomotion_distance = max(
-        float(locomotion_cfg.get("max_neighbor_distance_cm", organized_distance)),
-        0.0,
-    )
+    raw_loco_dist = float(locomotion_cfg.get("max_neighbor_distance_cm", min(organized_distance, 20.0)))
+    locomotion_distance = max(min(raw_loco_dist, 20.0) if "dynamic_max_neighbor_distance_cm" not in group_config and raw_loco_dist >= 30.0 else raw_loco_dist, 0.0)
     locomotion_min_direction = float(
         np.clip(locomotion_cfg.get("min_direction_similarity", 0.70), 0.0, 1.0)
     )
@@ -223,11 +230,15 @@ def group_dynamic_signals(
             direction_similarity = float(np.linalg.norm(np.mean(directions, axis=0)))
             if direction_similarity < locomotion_min_direction:
                 continue
-            candidate_score = 0.5 * moving_fraction + 0.5 * direction_similarity
+            comp_d = _member_distances(centers, frame, component)
+            spatial_coh = float(
+                np.clip(1.0 - _mean_nearest_distance(comp_d) / max(locomotion_distance, 1e-6), 0.0, 1.0)
+            )
+            candidate_score = 0.45 * moving_fraction + 0.40 * direction_similarity + 0.15 * spatial_coh
             candidate = (candidate_score, component)
-            if best_locomotion is None or (len(component), candidate_score) > (
+            if best_locomotion is None or (round(candidate_score, 3), len(component)) > (
+                round(best_locomotion[0], 3),
                 len(best_locomotion[1]),
-                best_locomotion[0],
             ):
                 best_locomotion = candidate
         if best_locomotion is not None:

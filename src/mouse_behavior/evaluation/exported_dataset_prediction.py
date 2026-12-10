@@ -47,6 +47,191 @@ from mouse_behavior.evaluation.exported_dataset_temporal import (
     _qualifying_score,
 )
 
+
+def _social_event_role(
+    roles: dict[str, np.ndarray], name: str, edge: int, start: int, stop: int,
+) -> dict[str, Any]:
+    prefix = {"chase": "chasing", "nose_head_contact": "head_contact",
+              "nose_tail_contact": "tail_contact"}.get(name, name)
+    actor = roles.get(prefix + "_actor")
+    target = roles.get(prefix + "_target")
+    if actor is None or target is None:
+        return {}
+    actors = actor[start:stop, edge]
+    targets = target[start:stop, edge]
+    measured = (actors >= 0) & (targets >= 0)
+    pairs = {(int(a), int(b)) for a, b in zip(actors[measured], targets[measured])}
+    ambiguous = roles[prefix + "_ambiguous"][start:stop, edge]
+    if len(pairs) > 1 or ambiguous.any():
+        return {"role_status": "ambiguous"}
+    if not pairs:
+        return {"role_status": "unknown"}
+    aid, tid = next(iter(pairs))
+    return {
+        "actor_id": aid,
+        "target_id": tid,
+        "role_status": "event_direction_with_measured_support",
+        "role_support_frame_intervals": [(a + start, b + start) for a, b in mask_intervals(measured)],
+    }
+
+
+def _clip_intervals_to_window(
+    intervals: Any,
+    win_start: int,
+    win_end: int,
+) -> tuple[tuple[int, int], ...]:
+    if not intervals:
+        return ()
+    out: list[tuple[int, int]] = []
+    for a, b in intervals:
+        lo = max(int(a), win_start) - win_start
+        hi = min(int(b), win_end) - win_start
+        if lo < hi:
+            out.append((lo, hi))
+    return tuple(out)
+
+
+def _individual_confidence_and_ambiguity(
+    behavior: str,
+    slot: int,
+    track_id: int,
+    start: int,
+    end: int,
+    *,
+    valid: np.ndarray,
+    diagnostics: dict[str, np.ndarray],
+    reference_body_cm: float,
+    motion_thresh_cm_s: float,
+) -> tuple[float, list[dict[str, Any]]]:
+    """Compute [0, 1] physical feature-margin confidence decoupled from duration_s,
+    plus same-mouse competing posture/motion ambiguous_alternatives."""
+    if end <= start:
+        return 0.0, []
+    obs_frac = float(valid[start:end, slot].mean())
+    ref = max(float(reference_body_cm), 1e-6)
+    m_thresh = max(float(motion_thresh_cm_s), 1e-6)
+    spd = diagnostics.get("body_speed_cm_s")
+    spd_slice = spd[start:end, slot] if spd is not None else np.zeros(end - start)
+    finite_spd = spd_slice[np.isfinite(spd_slice)]
+    mean_spd = float(np.mean(finite_spd)) if finite_spd.size else 0.0
+
+    raw_rear = diagnostics.get("raw_rearing")
+    raw_groom = diagnostics.get("raw_grooming")
+    rear_frac = float(raw_rear[start:end, slot].mean()) if raw_rear is not None else 0.0
+    groom_frac = float(raw_groom[start:end, slot].mean()) if raw_groom is not None else 0.0
+    proj_chg = diagnostics.get("projection_change_cm")
+    p_slice = proj_chg[start:end, slot] if proj_chg is not None else np.zeros(end - start)
+    finite_p = p_slice[np.isfinite(p_slice)]
+    max_p_chg = float(np.max(finite_p)) if finite_p.size else 0.0
+
+    alts: list[dict[str, Any]] = []
+    if behavior == "stationary":
+        spd_margin = float(np.clip(1.0 - mean_spd / m_thresh, 0.0, 1.0))
+        posture_clean = float(np.clip(1.0 - max(rear_frac, groom_frac), 0.0, 1.0))
+        margin = 0.65 * spd_margin + 0.35 * posture_clean
+        conf = obs_frac * (0.35 + 0.65 * margin)
+        if rear_frac >= 0.12 or (max_p_chg >= 0.12 * ref and rear_frac > 0.0):
+            alt_c = obs_frac * min(0.85, 0.35 + 0.60 * max(rear_frac, min(1.0, max_p_chg / (0.25 * ref))))
+            alts.append({"canonical_behavior": "rearing", "mouse_ids": [track_id], "confidence": round(alt_c, 6)})
+        if groom_frac >= 0.12:
+            alt_c = obs_frac * min(0.85, 0.35 + 0.60 * groom_frac)
+            alts.append({"canonical_behavior": "grooming", "mouse_ids": [track_id], "confidence": round(alt_c, 6)})
+    elif behavior == "moving":
+        spd_margin = float(np.clip((mean_spd - m_thresh) / (2.0 * m_thresh), 0.0, 1.0))
+        conf = obs_frac * (0.40 + 0.60 * spd_margin)
+        if spd_margin <= 0.15:
+            alts.append({"canonical_behavior": "stationary", "mouse_ids": [track_id], "confidence": round(obs_frac * 0.42, 6)})
+    elif behavior == "grooming":
+        nose_spd = diagnostics.get("grooming_sustained_nose_speed_cm_s")
+        ns = nose_spd[start:end, slot] if nose_spd is not None else np.zeros(end - start)
+        fns = ns[np.isfinite(ns)]
+        mean_ns = float(np.mean(fns)) if fns.size else 0.0
+        ns_gate = 0.50 * ref
+        ns_margin = float(np.clip((mean_ns - ns_gate) / max(ns_gate, 1e-6), 0.0, 1.0))
+        back_m = diagnostics.get("grooming_back")
+        if back_m is not None and bool(back_m[start:end, slot].any()):
+            ns_margin = max(ns_margin, 0.65)
+        margin = 0.55 * ns_margin + 0.45 * float(np.clip(groom_frac, 0.0, 1.0))
+        conf = obs_frac * (0.35 + 0.65 * margin)
+        if margin <= 0.45 and mean_spd <= m_thresh:
+            alts.append({"canonical_behavior": "stationary", "mouse_ids": [track_id], "confidence": round(obs_frac * (0.68 - 0.35 * margin), 6)})
+        if rear_frac >= 0.18:
+            alts.append({"canonical_behavior": "rearing", "mouse_ids": [track_id], "confidence": round(obs_frac * (0.35 + 0.55 * rear_frac), 6)})
+    else:  # rearing
+        p_gate = 0.13 * ref
+        p_margin = float(np.clip((max_p_chg - p_gate) / max(0.20 * ref, 1e-6), 0.0, 1.0))
+        rho = diagnostics.get("rho_box")
+        r_slice = rho[start:end, slot] if rho is not None else np.full(end - start, np.nan)
+        fr = r_slice[np.isfinite(r_slice)]
+        shrink_m = float(np.clip((0.85 - float(np.min(fr))) / 0.25, 0.0, 1.0)) if fr.size else 0.45
+        margin = 0.45 * p_margin + 0.30 * shrink_m + 0.25 * float(np.clip(rear_frac, 0.0, 1.0))
+        conf = obs_frac * (0.35 + 0.65 * margin)
+        if margin <= 0.48 and mean_spd <= m_thresh:
+            alts.append({"canonical_behavior": "stationary", "mouse_ids": [track_id], "confidence": round(obs_frac * (0.72 - 0.40 * margin), 6)})
+        if groom_frac >= 0.18:
+            alts.append({"canonical_behavior": "grooming", "mouse_ids": [track_id], "confidence": round(obs_frac * (0.35 + 0.55 * groom_frac), 6)})
+    return float(np.clip(conf, 0.0, 1.0)), alts
+
+
+def _social_confidence_and_ambiguity(
+    behavior: str,
+    pair_index: int,
+    pair_ids: list[int],
+    start: int,
+    end: int,
+    *,
+    features: ExportedFeatures,
+    pair_members_observed: np.ndarray,
+    social_config: SocialHeuristicConfig,
+    pair_vals: dict[str, float],
+) -> tuple[float, list[dict[str, Any]]]:
+    if end <= start:
+        return 0.0, []
+    obs_frac = float(pair_members_observed[start:end, pair_index].mean())
+    li = int(features.pair_i[pair_index])
+    ri = int(features.pair_j[pair_index])
+    d_slice = features.pair_distance_cm[start:end, pair_index]
+    fd = d_slice[np.isfinite(d_slice)]
+    mean_d = float(np.mean(fd)) if fd.size else 10.0
+    sp_max = np.maximum(features.speed_cm_s[start:end, li], features.speed_cm_s[start:end, ri])
+    fsp = sp_max[np.isfinite(sp_max)]
+    peak_sp = float(np.percentile(fsp, 85)) if fsp.size else 0.0
+
+    if behavior == "attack":
+        sp_gate = max(float(social_config.vel_attack_min_cm_s), 1e-6)
+        margin = float(np.clip((peak_sp - 0.7 * sp_gate) / (1.5 * sp_gate), 0.0, 1.0))
+    elif behavior == "chase":
+        sp_gate = max(float(social_config.vel_chasing_min_cm_s), 1e-6)
+        margin = float(np.clip((peak_sp - 0.7 * sp_gate) / (1.3 * sp_gate), 0.0, 1.0))
+    elif behavior in ("nose_head_contact", "head_contact"):
+        nh = features.pair_nose_head_cm[start:end, pair_index]
+        fnh = nh[np.isfinite(nh)]
+        c_gate = max(float(social_config.dist_nose_head_contact_max_cm), 1e-6)
+        min_nh = float(np.percentile(fnh, 25)) if fnh.size else c_gate
+        margin = float(np.clip(1.0 - min_nh / c_gate, 0.0, 1.0))
+    elif behavior in ("nose_tail_contact", "tail_contact"):
+        nt = features.pair_nose_tail_cm[start:end, pair_index]
+        fnt = nt[np.isfinite(nt)]
+        c_gate = max(float(social_config.dist_nose_tail_contact_max_cm), 1e-6)
+        min_nt = float(np.percentile(fnt, 25)) if fnt.size else c_gate
+        margin = float(np.clip(1.0 - min_nt / c_gate, 0.0, 1.0))
+    elif behavior == "approach":
+        drop = (float(fd[0] - np.min(fd)) if fd.size >= 2 else 0.0)
+        margin = float(np.clip(drop / 8.0, 0.0, 1.0))
+    else:  # together
+        t_gate = max(float(social_config.dist_together_max_cm), 1e-6)
+        margin = float(np.clip(1.0 - mean_d / (1.25 * t_gate), 0.0, 1.0))
+
+    conf = float(np.clip(obs_frac * (0.40 + 0.60 * margin), 0.0, 1.0))
+    alts: list[dict[str, Any]] = []
+    for other_beh, other_score in pair_vals.items():
+        if other_beh == behavior or float(other_score) <= 0.0:
+            continue
+        alt_c = float(np.clip(conf - 0.08, 0.25, 0.88))
+        alts.append({"canonical_behavior": other_beh, "mouse_ids": list(pair_ids), "confidence": round(alt_c, 6)})
+    return conf, alts
+
+
 def predict_features(
     features: ExportedFeatures,
     parameters: HeuristicParameters,
@@ -54,6 +239,8 @@ def predict_features(
     temporal_only: bool = False,
     social_config: SocialHeuristicConfig = DEFAULT_SOCIAL_HEURISTIC_CONFIG,
     enable_posture_screen: bool = False,
+    eval_window: tuple[int, int] | None = None,
+    arena_bounds_cm: tuple[float, float, float, float] | None = None,
 ) -> dict[str, Any]:
     """Infer behavior evidence for every visible ID without consulting annotations.
 
@@ -98,12 +285,21 @@ def predict_features(
         boxes_cm=features.collective_boxes_cm if enable_posture_screen else None,
         reference_body_cm=features.reference_body_cm,
         config=individual_config,
+        arena_bounds_cm=arena_bounds_cm,
     )
+    win_s = 0
+    win_e = int(len(valid))
+    if eval_window is not None:
+        win_s, win_e = int(eval_window[0]), int(eval_window[1])
+        if not (0 <= win_s < win_e <= len(valid)):
+            raise ValueError(f"eval_window {(win_s, win_e)} out of bounds for {len(valid)} frames")
+    use_eval_crop = (win_s != 0) or (win_e != len(valid))
     moving = individual.masks['moving']
     for behavior, mask in individual.masks.items():
         if behavior in SUSPENDED_POSTURE_BEHAVIORS and not enable_posture_screen:
             continue
-        durations = _durations_by_column(mask, fps)
+        scored_mask = mask[win_s:win_e] if use_eval_crop else mask
+        durations = _durations_by_column(scored_mask, fps)
         minimum = getattr(individual_config, {
             'stationary': 'static_min_duration_s',
             'moving': 'moving_min_duration_s',
@@ -299,9 +495,13 @@ def predict_features(
         & ~interaction
     )
     together_durations = _durations_by_column(together, fps)
+    directed_roles: dict[str, np.ndarray] = {}
     if parameters.confirmed_rules_v1 > 0:
         from .confirmed_rules import pair_rule_masks
-        masks = pair_rule_masks(features, parameters, social_config)
+        role_options = {} if temporal_only else {
+            "roles": directed_roles, "include_all_directed_roles": True,
+        }
+        masks = pair_rule_masks(features, parameters, social_config, **role_options)
         approach, attack = masks["approach"], masks["attack"]
         chasing, together = masks["chasing"], masks["together"]
         head_contact, tail_contact = masks["head_contact"], masks["tail_contact"]
@@ -944,13 +1144,18 @@ def predict_features(
             key = ",".join(map(str, candidate.target_ids))
             grouped[candidate.behavior][key] = max(
                 grouped[candidate.behavior].get(key, 0.0), float(candidate.evidence))
-            group_events.append({"behavior": candidate.behavior,
-                                 "member_ids": list(candidate.target_ids),
-                                 "score": float(candidate.evidence),
-                                 "evidence_seconds": float(candidate.evidence),
-                                 "temporal_support": "clip_local_half_open_event_frame_intervals",
-                                 "frame_intervals": candidate.frame_intervals,
-                                 "support_frame_intervals": candidate.support_frame_intervals})
+            event = {"behavior": candidate.behavior,
+                     "member_ids": list(candidate.target_ids),
+                     "score": float(candidate.evidence),
+                     "evidence_seconds": float(candidate.evidence),
+                     "temporal_support": "clip_local_half_open_event_frame_intervals",
+                     "frame_intervals": candidate.frame_intervals,
+                     "support_frame_intervals": candidate.support_frame_intervals}
+            if candidate.cohesion is not None:
+                event["cohesion"] = candidate.cohesion
+            if candidate.core_mouse_ids is not None:
+                event["core_mouse_ids"] = list(candidate.core_mouse_ids)
+            group_events.append(event)
         huddle_groups = grouped["huddle"]
         cluster_groups = grouped["social_clustering"]
         locomotion_groups = grouped["group_locomotion"]
@@ -1001,8 +1206,38 @@ def predict_features(
 
     # Assemble top-down 3-layer hierarchical output from blind full-ID evidence
     # (Group -> Social -> Individual, strict single-group per frame, Attack>Chase>Contact>Approach>Together).
+    if use_eval_crop:
+        cropped_group_events = []
+        for gev in group_events:
+            raw_ivs = gev.get("frame_intervals")
+            clipped_ivs = _clip_intervals_to_window(raw_ivs, win_s, win_e) if raw_ivs else ((0, win_e - win_s),)
+            if not clipped_ivs:
+                continue
+            clipped_frames = sum(b - a for a, b in clipped_ivs)
+            new_score = float(clipped_frames / max(fps, 1e-9))
+            ngev = dict(gev)
+            ngev["frame_intervals"] = clipped_ivs
+            if gev.get("support_frame_intervals") is not None:
+                ngev["support_frame_intervals"] = _clip_intervals_to_window(gev["support_frame_intervals"], win_s, win_e)
+            ngev["score"] = new_score
+            ngev["evidence_seconds"] = new_score
+            cropped_group_events.append(ngev)
+        group_events = cropped_group_events
+        group_scores = {}
+        for values in identity_scores.values():
+            for name in ("huddle", "social_clustering", "group_locomotion", "dispersal", "isolation"):
+                values[name] = 0.0
+        for gev in group_events:
+            g_beh_c = str(gev["behavior"])
+            g_key_c = ",".join(map(str, gev["member_ids"]))
+            sc_c = float(gev["score"])
+            group_scores.setdefault(g_key_c, {})[g_beh_c] = max(group_scores.get(g_key_c, {}).get(g_beh_c, 0.0), sc_c)
+            for tid_c in gev["member_ids"]:
+                identity_scores[str(tid_c)][g_beh_c] = max(identity_scores[str(tid_c)][g_beh_c], sc_c)
+
     hier_raw_events: list[dict[str, Any]] = []
-    n_frames_total = int(len(valid))
+    n_frames_total = int(win_e - win_s)
+    track_slot = {tid: slot for slot, tid in enumerate(track_ids)}
     for g_idx, gev in enumerate(group_events):
         g_beh = str(gev.get("behavior", ""))
         g_mids = [int(m) for m in gev.get("member_ids", ())]
@@ -1010,12 +1245,24 @@ def predict_features(
         if not g_mids or g_score <= 0.0:
             continue
         ivs = gev.get("frame_intervals")
+        group_fields = {name: gev[name] for name in ("cohesion", "core_mouse_ids") if name in gev}
+        g_support = gev.get("support_frame_intervals")
+        valid_win = valid[win_s:win_e] if use_eval_crop else valid
+        observed_group = valid_win[:, [track_slot[tid] for tid in g_mids]].all(axis=1)
+        if g_support is not None and g_beh != "social_clustering":
+            observed_support = np.zeros_like(observed_group)
+            for low, high in g_support:
+                observed_support[low:high] = True
+            observed_group &= observed_support
+        g_coh = float(gev["cohesion"]) if gev.get("cohesion") is not None else 0.75
         if ivs:
             total_span = max(1, sum(max(0, int(e) - int(s)) for s, e in ivs))
             for iv_i, (iv_s, iv_e) in enumerate(ivs):
                 iv_s_i, iv_e_i = int(iv_s), int(iv_e)
                 if iv_e_i <= iv_s_i:
                     continue
+                obs_g_frac = float(observed_group[iv_s_i:iv_e_i].mean())
+                g_conf = float(np.clip(obs_g_frac * (0.40 + 0.60 * g_coh), 0.0, 1.0))
                 hier_raw_events.append(
                     {
                         "event_id": f"grp_{g_beh}_{'_'.join(map(str, g_mids))}_{iv_s_i}_{iv_e_i}_{g_idx}_{iv_i}",
@@ -1024,6 +1271,8 @@ def predict_features(
                         "start_frame": iv_s_i,
                         "end_frame": iv_e_i,
                         "score": g_score * ((iv_e_i - iv_s_i) / total_span),
+                        "confidence": g_conf,
+                        **group_fields,
                     }
                 )
         elif n_frames_total > 0:
@@ -1035,6 +1284,8 @@ def predict_features(
                     "start_frame": 0,
                     "end_frame": n_frames_total,
                     "score": g_score,
+                    "confidence": float(np.clip(0.40 + 0.60 * g_coh, 0.0, 1.0)),
+                    **group_fields,
                 }
             )
 
@@ -1046,6 +1297,22 @@ def predict_features(
         "approach": qualifying_approach,
         "together": together,
     }
+    if use_eval_crop:
+        for pair_index, (left_slot, right_slot) in enumerate(zip(features.pair_i, features.pair_j)):
+            p_ids = sorted((int(track_ids[int(left_slot)]), int(track_ids[int(right_slot)])))
+            pkey = _pair_key(p_ids[0], p_ids[1])
+            new_pvals: dict[str, float] = {}
+            for s_beh, s_mat in social_mask_by_beh.items():
+                if s_mat is None:
+                    continue
+                cnt = int(np.count_nonzero(s_mat[win_s:win_e, pair_index]))
+                if cnt > 0:
+                    new_pvals[s_beh] = float(cnt / max(fps, 1e-9))
+            if new_pvals:
+                pair_scores[pkey] = new_pvals
+            else:
+                pair_scores.pop(pkey, None)
+
     for pair_index, (left_slot, right_slot) in enumerate(zip(features.pair_i, features.pair_j)):
         p_ids = sorted((int(track_ids[int(left_slot)]), int(track_ids[int(right_slot)])))
         pkey = _pair_key(p_ids[0], p_ids[1])
@@ -1054,10 +1321,28 @@ def predict_features(
             s_score = float(p_vals.get(s_beh, 0.0))
             if s_score <= 0.0:
                 continue
-            ivs = mask_intervals(s_mat[:, pair_index]) if s_mat is not None else ()
+            mat_col = s_mat[win_s:win_e, pair_index] if (s_mat is not None and use_eval_crop) else (s_mat[:, pair_index] if s_mat is not None else None)
+            ivs = mask_intervals(mat_col) if mat_col is not None else ()
             if ivs:
                 total_span = max(1, sum(max(0, int(e) - int(s)) for s, e in ivs))
                 for iv_i, (iv_s, iv_e) in enumerate(ivs):
+                    abs_s, abs_e = int(iv_s) + win_s, int(iv_e) + win_s
+                    s_conf, s_alts = _social_confidence_and_ambiguity(
+                        s_beh,
+                        pair_index,
+                        p_ids,
+                        abs_s,
+                        abs_e,
+                        features=features,
+                        pair_members_observed=pair_members_observed,
+                        social_config=social_config,
+                        pair_vals=p_vals,
+                    )
+                    role_info = _social_event_role(directed_roles, s_beh, pair_index, abs_s, abs_e)
+                    if use_eval_crop and "role_support_frame_intervals" in role_info:
+                        role_info["role_support_frame_intervals"] = [
+                            (a - win_s, b - win_s) for a, b in role_info["role_support_frame_intervals"]
+                        ]
                     hier_raw_events.append(
                         {
                             "event_id": f"soc_{s_beh}_{p_ids[0]}_{p_ids[1]}_{iv_s}_{iv_e}_{iv_i}",
@@ -1066,6 +1351,9 @@ def predict_features(
                             "start_frame": int(iv_s),
                             "end_frame": int(iv_e),
                             "score": s_score * ((int(iv_e) - int(iv_s)) / total_span),
+                            "confidence": s_conf,
+                            "ambiguous_alternatives": s_alts,
+                            **role_info,
                         }
                     )
             elif n_frames_total > 0:
@@ -1093,10 +1381,23 @@ def predict_features(
             if i_score <= 0.0:
                 continue
             imask = individual.masks.get(i_beh)
-            ivs = mask_intervals(imask[:, slot]) if imask is not None else ()
+            icol = imask[win_s:win_e, slot] if (imask is not None and use_eval_crop) else (imask[:, slot] if imask is not None else None)
+            ivs = mask_intervals(icol) if icol is not None else ()
             if ivs:
                 total_span = max(1, sum(max(0, int(e) - int(s)) for s, e in ivs))
                 for iv_i, (iv_s, iv_e) in enumerate(ivs):
+                    abs_s, abs_e = int(iv_s) + win_s, int(iv_e) + win_s
+                    i_conf, i_alts = _individual_confidence_and_ambiguity(
+                        i_beh,
+                        slot,
+                        tid_int,
+                        abs_s,
+                        abs_e,
+                        valid=valid,
+                        diagnostics=individual.diagnostics,
+                        reference_body_cm=features.reference_body_cm,
+                        motion_thresh_cm_s=individual_config.motion_speed_threshold_cm_s,
+                    )
                     hier_raw_events.append(
                         {
                             "event_id": f"ind_{i_beh}_{tid_int}_{iv_s}_{iv_e}_{iv_i}",
@@ -1105,6 +1406,8 @@ def predict_features(
                             "start_frame": int(iv_s),
                             "end_frame": int(iv_e),
                             "score": i_score * ((int(iv_e) - int(iv_s)) / total_span),
+                            "confidence": i_conf,
+                            "ambiguous_alternatives": i_alts,
                         }
                     )
             elif n_frames_total > 0:
