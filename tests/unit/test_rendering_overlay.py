@@ -69,7 +69,7 @@ def test_group_event_shows_specific_behavior_for_known_members() -> None:
     assert "孤立" in build_panel_lines(selected, layer)[1]
 
 
-def test_group_behavior_preserves_social_and_individual_for_huddle_members() -> None:
+def test_group_behavior_displays_only_top_layer_while_preserving_underlying_events() -> None:
     selected, layer = select_display_events(
         [
             _event("locomotion", actor=0, pair="mouse_0"),
@@ -85,14 +85,16 @@ def test_group_behavior_preserves_social_and_individual_for_huddle_members() -> 
     overlays = build_mouse_overlays(selected, layer, [0, 1, 2, 3])
 
     assert layer == "mixed"
-    assert overlays[0].text == "ID 00｜群体：扎堆｜社交：攻击｜个体：移动"
-    assert overlays[1].text == "ID 01｜群体：扎堆｜社交：被攻击"
+    assert overlays[0].text == "ID 00｜群体：扎堆"
+    assert overlays[1].text == "ID 01｜群体：扎堆"
     assert overlays[2].text == "ID 02｜群体：扎堆"
     assert overlays[3].text == "ID 03｜个体：移动"
+    # Underlying frame selection still retains lower-layer events for data export.
     assert any(event["behavior"] == "attack" for event in selected)
+    assert any(event["behavior"] == "locomotion" for event in selected)
 
 
-def test_isolation_preserves_lower_layers_for_isolated_mouse() -> None:
+def test_isolation_displays_only_top_layer_for_isolated_mouse_while_other_shows_social() -> None:
     selected, layer = select_display_events(
         [
             _event("stationary", actor=1, pair="mouse_1"),
@@ -107,7 +109,7 @@ def test_isolation_preserves_lower_layers_for_isolated_mouse() -> None:
     overlays = build_mouse_overlays(selected, layer, [1, 2])
 
     assert layer == "mixed"
-    assert overlays[1].text == "ID 01｜群体：孤立｜社交：主动接近｜个体：静止"
+    assert overlays[1].text == "ID 01｜群体：孤立"
     assert overlays[2].text == "ID 02｜社交：被接近"
     assert any(event["behavior"] == "stationary" for event in selected)
 
@@ -142,24 +144,30 @@ def test_attack_semantic_priority_beats_contact_score() -> None:
     assert overlays[2].text == "ID 02｜社交：被攻击"
 
 
-def test_approach_is_highest_social_display_priority() -> None:
+def test_social_display_priority_follows_hierarchy_schema() -> None:
     events = [
-        _event("attack", actor=1, target=2, pair="1_2"),
-        _event("chase", actor=1, target=2, pair="1_2"),
-        # [SUSPENDED-STEP3 2026-10-04] Following/Avoiding 暂停（用户决策），保留待恢复
-        # _event("avoidance", actor=2, target=1, pair="1_2"),
         _event("together", pair="1_2"),
-        _event("nose_head_contact", actor=1, target=2, pair="1_2"),
         _event("approach", actor=1, target=2, pair="1_2"),
+        _event("nose_tail_contact", actor=1, target=2, pair="1_2"),
+        _event("nose_head_contact", actor=1, target=2, pair="1_2"),
+        _event("chase", actor=1, target=2, pair="1_2"),
+        _event("attack", actor=1, target=2, pair="1_2"),
     ]
 
     selected, layer = select_display_events(events)
     overlays = build_mouse_overlays(selected, layer, [1, 2])
 
     assert layer == "social"
-    assert selected[0]["behavior"] == "approach"
-    assert overlays[1].text == "ID 01｜社交：主动接近"
-    assert overlays[2].text == "ID 02｜社交：被接近"
+    assert [event["behavior"] for event in selected] == [
+        "attack",
+        "chase",
+        "nose_head_contact",
+        "nose_tail_contact",
+        "approach",
+        "together",
+    ]
+    assert overlays[1].text == "ID 01｜社交：攻击"
+    assert overlays[2].text == "ID 02｜社交：被攻击"
 
 
 def test_individual_layer_labels_every_tracked_id_even_when_no_event_is_active() -> None:
@@ -315,8 +323,9 @@ def test_focus_is_heading_only_and_does_not_reorder_same_layer_events() -> None:
         [1, 2, 3],
         focus_behavior="attack",
     )
-    assert overlays[1].text == "ID 01｜群体：扎堆｜社交：攻击"
-    assert overlays[2].text == "ID 02｜群体：扎堆｜社交：被攻击"
+    assert overlays[1].text == "ID 01｜群体：扎堆"
+    assert overlays[2].text == "ID 02｜群体：扎堆"
+    assert overlays[3].text == "ID 03｜群体：扎堆"
 
 
 def test_identity_bridge_roles_are_resolved_per_frame_without_ghost_ids() -> None:

@@ -30,6 +30,7 @@ from .group_event_clustering import (
 )
 from .group_event_dispersal import (
     DISPERSAL_BOX_GAP_CM as DISPERSAL_BOX_GAP_CM,
+    _boxes_within_gap as _boxes_within_gap,
     _compact_origin_episodes as _compact_origin_episodes,
     _departing_member_slots as _departing_member_slots,
     _departure_origins as _departure_origins,
@@ -75,7 +76,7 @@ from .screening_signals import ScreenPolicy, runs as runs
 # episode span, and adds the single-degraded-recipient region-gap fallback.
 # policy_receipt() publishes this string into validation receipts, so a group
 # run is now version-separable from v14.
-GROUP_RULE_REVISION = "2026-12-09-observed-group-members"
+GROUP_RULE_REVISION = "2026-12-10-dispersal-initial-pile-and-collective-priority"
 
 
 def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
@@ -254,13 +255,16 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                 if not any(c.target_ids == leaving_subset and c.frame_intervals == intervals for c in result):
                     result.append(Candidate("dispersal", leaving_subset, duration, intervals, None, 1.0, leaving_subset))
                 # Only admit members whose first observation actually lay inside the
-                # connected pile region; measure each member's displacement from its
-                # own first in-origin observation so occluded-at-start pile members
-                # are preserved while stationary bystanders and late fragments stay out.
+                # connected pile region; recover bottom-of-pile remainers un-occluded
+                # when a departing pile mate moves off them, and retain verified tight-pile
+                # stationary remainers whenever a strict majority of the pile disperses.
                 max_late_origin = max(3, int(round(1.5 * f.fps)))
+                centers_ep = f.centers_cm[start:stop, members]
+                obs_ep = observed[start:stop]
+                n_ep = stop - start
                 origin_joins, origin_pts = _departure_origins(
-                    f.centers_cm[start:stop, members],
-                    observed[start:stop],
+                    centers_ep,
+                    obs_ep,
                     0,
                     neighbor,
                     pair_near_at_start=pair_near_start,
@@ -275,15 +279,69 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                     else 7.918
                 )
                 min_disp = 0.18 * ref_body
+                unocclude_limit = min(last_rel, max(max_late_origin, first_rel + int(round(2.5 * f.fps))))
+                occluder_lookback = max(2, int(round(0.6 * f.fps)))
+                occluder_radius_cm = 0.65 * ref_body
+                admitted_so_far = [
+                    i for i in range(len(members))
+                    if int(origin_joins[i]) < n_ep and np.isfinite(origin_pts[i]).all()
+                ]
+                unoccluded_slots: set[int] = set()
+                for idx, m in enumerate(members):
+                    if int(origin_joins[idx]) < n_ep or not admitted_so_far:
+                        continue
+                    seen_global = np.flatnonzero(f.valid[:, m])
+                    seen_ep = np.flatnonzero(obs_ep[:, idx])
+                    if not len(seen_ep) or not len(seen_global):
+                        continue
+                    first_ep = int(seen_ep[0])
+                    if (
+                        first_ep <= max_late_origin
+                        or first_ep > unocclude_limit
+                        or int(seen_global[0]) != start + first_ep
+                    ):
+                        continue
+                    pos_first = centers_ep[first_ep, idx]
+                    if not np.isfinite(pos_first).all():
+                        continue
+                    if float(np.min(np.linalg.norm(origin_pts[admitted_so_far] - pos_first, axis=1))) > 0.85 * neighbor + 1e-9:
+                        continue
+                    w_lo = max(0, first_ep - occluder_lookback)
+                    if any(
+                        obs_ep[w_lo:first_ep + 1, a_idx].any()
+                        and float(
+                            np.min(
+                                np.linalg.norm(
+                                    centers_ep[w_lo:first_ep + 1, a_idx][obs_ep[w_lo:first_ep + 1, a_idx]] - pos_first,
+                                    axis=1,
+                                )
+                            )
+                        ) <= occluder_radius_cm + 1e-9
+                        for a_idx in admitted_so_far
+                    ):
+                        origin_joins[idx] = first_ep
+                        origin_pts[idx] = pos_first
+                        admitted_so_far.append(idx)
+                        unoccluded_slots.add(idx)
+
                 leaving_set = set(leaving)
+                leaving_list = [
+                    s for s in leaving if int(origin_joins[s]) < n_ep and np.isfinite(origin_pts[s]).all()
+                ]
+                leaving_boxes = (
+                    np.asarray([boxes_slice[int(origin_joins[s]), s] for s in leaving_list], dtype=float)
+                    if boxes_slice is not None and leaving_list
+                    else None
+                )
                 onset_limit = min(max_late_origin, first_rel + int(round(1.5 * f.fps)))
                 core_dispersers = []
                 peripheral_occluded_movers = []
+                remainer_candidates: list[tuple[float, int]] = []
                 for idx, m in enumerate(members):
                     join_rel = int(origin_joins[idx])
                     if join_rel > last_rel or not np.isfinite(origin_pts[idx]).all():
                         continue
-                    if idx not in leaving_set and join_rel > onset_limit:
+                    if idx not in leaving_set and idx not in unoccluded_slots and join_rel > onset_limit:
                         continue
                     ob_slice = f.valid[start + join_rel:stop, m]
                     if not ob_slice.any():
@@ -295,13 +353,42 @@ def _group_behavior_candidates(f: ExportedFeatures, p: HeuristicParameters,
                         core_dispersers.append(m)
                     elif max_disp >= min_disp and vis_frac >= 0.30:
                         # Partially occluded (<60% visible) origin members that genuinely displaced
-                        # outward are preserved as peripheral_mouse_ids without admitting stationary mice.
+                        # outward are preserved as peripheral_mouse_ids.
                         peripheral_occluded_movers.append(m)
-                active_members = sorted(set(core_dispersers) | set(peripheral_occluded_movers))
+                    elif vis_frac >= 0.60 and len(leaving_list) >= 2:
+                        dists_leave = np.linalg.norm(origin_pts[leaving_list] - origin_pts[idx], axis=1)
+                        min_d_leave = float(np.min(dists_leave))
+                        box_touch = bool(
+                            leaving_boxes is not None
+                            and boxes_slice is not None
+                            and join_rel < len(boxes_slice)
+                            and _boxes_within_gap(boxes_slice[join_rel, idx], leaving_boxes, DISPERSAL_BOX_GAP_CM)
+                        )
+                        tight_core_ok = (
+                            (min_d_leave <= 0.85 * neighbor + 1e-9)
+                            or (int(np.sum(dists_leave <= neighbor + 1e-9)) >= 2)
+                            or box_touch
+                        )
+                        eff_start_rel = max(first_rel, join_rel)
+                        event_span = max(1, last_rel - first_rel + 1)
+                        obs_in_event = int(f.valid[start + eff_start_rel:start + last_rel + 1, m].sum())
+                        min_rem_frames = min(max(6, int(round(1.5 * f.fps))), int(np.ceil(0.50 * event_span)))
+                        mid_rel = (eff_start_rel + last_rel) // 2
+                        present_second_half = bool(f.valid[start + mid_rel:start + last_rel + 1, m].any())
+                        if tight_core_ok and obs_in_event >= min_rem_frames and present_second_half:
+                            remainer_candidates.append((min_d_leave, m))
+
+                active_movers = sorted(set(core_dispersers) | set(peripheral_occluded_movers))
+                remainer_candidates.sort()
+                if len(active_movers) >= 2 and 0 < len(remainer_candidates) <= min(2, len(active_movers) - 1):
+                    stationary_remainers = [m for _, m in remainer_candidates]
+                else:
+                    stationary_remainers = []
+                full_members = sorted(set(active_movers) | set(stationary_remainers))
                 core_ids_tuple = tuple(sorted(int(f.track_ids[m]) for m in core_dispersers))
-                full_group = tuple(sorted(int(f.track_ids[m]) for m in active_members))
+                full_group = tuple(sorted(int(f.track_ids[m]) for m in full_members))
                 if len(full_group) >= 3 and full_group != leaving_subset:
-                    disp_cohesion = float(len(core_ids_tuple) / max(1, len(full_group)))
+                    disp_cohesion = 1.0
                     if not any(c.target_ids == full_group and c.frame_intervals == intervals for c in result):
                         result.append(
                             Candidate("dispersal", full_group, duration, intervals, None, disp_cohesion, core_ids_tuple or full_group)

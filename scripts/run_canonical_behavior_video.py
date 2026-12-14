@@ -48,6 +48,10 @@ def main() -> int:
     parser.add_argument("--comparison-reviews", type=Path, help="Explicit source-bound human comparator review manifest")
     parser.add_argument("--comparison-sample-id", help="Exact reviewed sample ID; never applied across samples")
     parser.add_argument("--comparison-tracks", type=Path, help="Reviewed standardized tracks; must match every bound cache observation")
+    parser.add_argument("--top-layer-only", dest="top_layer_only", action="store_true", default=True,
+                        help="Project exported clips to each mouse's highest active behavior layer (Group > Social > Individual; default)")
+    parser.add_argument("--all-layer-clips", dest="top_layer_only", action="store_false",
+                        help="Export clips from all 3 layers without top-layer presentation masking")
     args = parser.parse_args()
     mode = args.mode
     if args.render_full or args.export_clips:
@@ -64,7 +68,8 @@ def main() -> int:
                            comparison_reviews=args.comparison_reviews, comparison_sample_id=args.comparison_sample_id,
                            comparison_tracks=args.comparison_tracks, target_overlay=args.target_overlay,
                            enable_fine_cropping=enable_fine_cropping,
-                           max_events_per_behavior=args.max_events_per_behavior)
+                           max_events_per_behavior=args.max_events_per_behavior,
+                           top_layer_only=args.top_layer_only)
     logging.info("Complete: %s | events=%d clips=%d", args.output.resolve(), receipt["event_count"], receipt["clip_count"])
     return 0
 

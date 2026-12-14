@@ -60,7 +60,9 @@ def test_departure_can_be_confirmed_later_than_the_exact_five_second_frame():
     audit.resync_kinematics(f)
     candidates = group.group_rule_candidates(f, audit.confirmed_params(), (), behaviors=("dispersal",))
     assert candidates, "two departures remain close at +5 s, then separate while moving"
-    assert all(c.target_ids == tuple(map(int, f.track_ids[:2])) for c in candidates)
+    assert tuple(map(int, f.track_ids[:2])) in {c.target_ids for c in candidates}
+    full = [c for c in candidates if c.target_ids == tuple(map(int, f.track_ids))]
+    assert full and all(c.core_mouse_ids == tuple(map(int, f.track_ids[:2])) for c in full)
 
 
 def test_cluster_uses_half_second_spatial_stability_without_instantaneous_quiet_speed():

@@ -750,7 +750,11 @@ def update_segment_bounds(
         parent_id = updated.get("event_id")
         if parent_id and "parent_candidate_event_id" not in updated:
             updated["parent_candidate_event_id"] = parent_id
-        canonical = updated.get("canonical_behavior", "segment")
+        raw_canonical = updated.get("canonical_behavior")
+        if isinstance(raw_canonical, str) and raw_canonical.strip():
+            canonical = raw_canonical.strip()
+        else:
+            canonical = normalize_behavior_key(str(updated.get("behavior") or "")) or "segment"
         digest = hashlib.sha256(
             f"{canonical}_{tuple(updated.get('mouse_ids', ()))}_{new_start}_{new_end}_{suffix}".encode()
         ).hexdigest()[:10]

@@ -125,48 +125,6 @@ def test_canonical_package_recrop_refreshes_semantics_and_media(source, tmp_path
         assert annotation["role_support_frame_count"] == 3
 
 
-def test_showcase_skips_source_shorter_than_requested_window(source, tmp_path):
-    from mouse_behavior.visualization.rendering import extract_behavior_clips
-    video, _, _ = source
-    events = tmp_path / "events.csv"
-    events.write_text("start_frame,end_frame,candidate_level,behavior\n0,11,individual,stationary\n")
-    output = tmp_path / "showcase"
-    extract_behavior_clips(video, events, output, clip_seconds=5)
-    summary = json.loads((output / "behavior_clip_summary.json").read_text())
-    assert summary["total_clips"] == 0
-    assert summary["insufficient_source_policy"] == "skip_incomplete_fixed_window"
-    assert not list(output.rglob("*.mp4"))
-
-
-@pytest.mark.parametrize("four_classes", [False, True])
-def test_showcase_early_eof_leaves_no_partial_clips(source, tmp_path, monkeypatch, four_classes):
-    from mouse_behavior.visualization import rendering
-    video, _, _ = source
-    events = tmp_path / "events.csv"
-    events.write_text("start_frame,end_frame,candidate_level,behavior\n0,11,strong,attack\n")
-    original = cv2.VideoCapture
-
-    class EarlyEOF:
-        def __init__(self, *args):
-            self.capture = original(*args)
-            self.reads = 0
-
-        def __getattr__(self, name):
-            return getattr(self.capture, name)
-
-        def read(self):
-            self.reads += 1
-            return self.capture.read() if self.reads <= 5 else (False, None)
-
-    monkeypatch.setattr(rendering.cv2, "VideoCapture", EarlyEOF)
-    output = tmp_path / "showcase"
-    extractor = rendering.extract_four_class_clips if four_classes else rendering.extract_behavior_clips
-    with pytest.raises((ValueError, RuntimeError), match="frames|decode"):
-        extractor(video, events, output, clip_seconds=.5)
-    assert not list(output.rglob("*.mp4"))
-    assert not list(output.glob("*manifest.csv"))
-
-
 @pytest.mark.parametrize("provider,field", [
     ("social_heuristic_config", "approach_min_duration_s"),
     ("group_heuristic_config", "clustering_final_stability_s"),
@@ -739,9 +697,18 @@ def test_clips_reuses_verified_full_four_files_without_rendering_again(completed
     assert result["full_reused_from"] == str((prior / "full").resolve())
     assert result["full"]["sha256"] == receipt["full"]["sha256"]
     assert (output / "events.json").read_bytes() == (prior / "events.json").read_bytes()
-    assert result["clip_count"] == receipt["event_count"] > 0
+    assert result["clip_top_layer_only"] is True
+    assert result["clip_count"] == result["clip_top_layer_projection"]["output_count"] > 0
+    assert result["clip_count"] < receipt["event_count"]
     assert len(list((output / "full").iterdir())) == 4
     rows = json.loads((output / "manifest.json").read_text())["clips"]
+    assert {(row["canonical_behavior"], tuple(row["mouse_ids"])) for row in rows} == {
+        ("nose_head_contact", (1, 99)),
+        ("stationary", (1000,)),
+    }
+    hier_doc = json.loads((output / "hierarchical_events.json").read_text(encoding="utf-8"))
+    assert len(hier_doc["layers"]["social"]) == 1
+    assert len(hier_doc["layers"]["individual"]) == 3
     metadata = json.loads((Path(rows[0]["path"]) / "metadata.json").read_text())
     qualification = metadata["provenance"]["event_qualification"]
     assert qualification["export_unit"] == "standalone_candidate_process_interval"

@@ -1003,7 +1003,8 @@ def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
                  clip_context_seconds: float = 0., original_video: bool = False, clip_codec: str = "libx264",
                  comparison_reviews: Path | None = None, comparison_sample_id: str | None = None,
                  comparison_tracks: Path | None = None, target_overlay: bool = False,
-                 enable_fine_cropping: bool = True, max_events_per_behavior: int | None = None) -> dict:
+                 enable_fine_cropping: bool = True, max_events_per_behavior: int | None = None,
+                 top_layer_only: bool = True) -> dict:
     """Create a new independently inspectable run; never overwrite a prior run."""
     from mouse_behavior.visualization.behavior_packages import export_packages, render_full_package, reuse_full_package, write_manifests
     if output.exists() or output.is_symlink():
@@ -1031,6 +1032,8 @@ def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
         raise ValueError("posture_mode must be disabled, v3_review, or calibrated")
     if type(enable_fine_cropping) is not bool:
         raise ValueError("enable_fine_cropping must be a boolean")
+    if type(top_layer_only) is not bool:
+        raise ValueError("top_layer_only must be a boolean")
     if events_from is None and mode in {"all", "clips"} and not enable_fine_cropping:
         raise ValueError("enable_fine_cropping=True is required when exporting clips (mode='all' or 'clips')")
     output.mkdir(parents=True)
@@ -1127,10 +1130,30 @@ def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
                 while "inference_audit" not in context_receipt and isinstance(context_receipt.get("inference_receipt"), dict):
                     context_receipt = context_receipt["inference_receipt"]
                 context = context_receipt.get("inference_audit", {})
-                rows = export_packages(output / "clips", Path(full["video_path"]), store, events, binding, scale,
+                if top_layer_only:
+                    from mouse_behavior.behavior.segment_clipping import project_top_layer_clip_segments
+                    clip_events, clip_projection_audit = project_top_layer_clip_segments(
+                        events,
+                        float(binding["source_video"]["fps"]),
+                        binding=binding,
+                        enforce_duration=True,
+                        enforce_max_duration=True,
+                    )
+                else:
+                    clip_events = events
+                    clip_projection_audit = {
+                        "enabled": False,
+                        "input_count": len(events),
+                        "output_count": len(events),
+                        "suppressed_events": 0,
+                    }
+                receipt["clip_top_layer_only"] = top_layer_only
+                receipt["clip_top_layer_projection"] = clip_projection_audit
+                rows = export_packages(output / "clips", Path(full["video_path"]), store, clip_events, binding, scale,
                                        workers=clip_workers, qualification_context=context, clip_preset=clip_preset,
                                        clip_context_seconds=clip_context_seconds, original_video=original_video,
-                                       clip_codec=clip_codec, target_overlay=target_overlay)
+                                       clip_codec=clip_codec, target_overlay=target_overlay,
+                                       top_layer_only=False)
         write_manifests(output, rows)
         receipt.update(status="complete", event_count=len(events), clip_count=len(rows),
                        track_truncation=False, source_preserved_sha256=_sha256(video))
@@ -1169,6 +1192,7 @@ def run_all_behaviors_pipeline(
     comparison_sample_id: str | None = None,
     comparison_tracks: Path | None = None,
     target_overlay: bool = False,
+    top_layer_only: bool = True,
 ) -> dict:
     """Run the unified pipeline recognizing all 15 retained behaviors and exporting all segments."""
     return run_pipeline(
@@ -1195,4 +1219,5 @@ def run_all_behaviors_pipeline(
         target_overlay=target_overlay,
         enable_fine_cropping=True,
         max_events_per_behavior=None,
+        top_layer_only=top_layer_only,
     )

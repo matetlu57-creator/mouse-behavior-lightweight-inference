@@ -8,17 +8,12 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import pandas as pd
 
 from mouse_behavior.canonical_video_pipeline import (
     infer_all_behavior_events,
     run_all_behaviors_pipeline,
 )
 from mouse_behavior.evaluation.segment_export import _sha256
-from mouse_behavior.visualization.rendering import (
-    extract_behavior_clips,
-    extract_four_class_clips,
-)
 
 
 def _create_tracked_source(tmp_path: Path, *, frame_count: int = 45, fps: float = 15.0):
@@ -166,47 +161,3 @@ def test_infer_all_behavior_events_callable_directly(tmp_path: Path) -> None:
     assert audit["max_events_per_behavior"] is None
     assert audit["enable_fine_cropping"] is True
     assert len(events) >= 2
-
-
-def test_rendering_clip_extractors_have_no_default_200_clip_cap(tmp_path: Path) -> None:
-    # Build a 250-frame synthetic video and 210 distinct behavior events (> old 200 cap)
-    fps = 10.0
-    total_frames = 250
-    video = tmp_path / "long.mp4"
-    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), fps, (32, 32))
-    assert writer.isOpened()
-    for i in range(total_frames):
-        writer.write(np.full((32, 32, 3), i % 255, dtype=np.uint8))
-    writer.release()
-
-    rows = [
-        {"behavior": "attack", "candidate_level": "strong", "start_frame": i, "end_frame": i}
-        for i in range(215)
-    ]
-    events_csv = tmp_path / "events.csv"
-    pd.DataFrame(rows).to_csv(events_csv, index=False)
-
-    out_beh = tmp_path / "beh_clips"
-    extract_behavior_clips(
-        video,
-        events_csv,
-        out_beh,
-        behavior_names=["attack"],
-        clip_seconds=0.1,
-        min_start_interval_seconds=0.1,
-    )
-    beh_summary = json.loads((out_beh / "behavior_clip_summary.json").read_text(encoding="utf-8"))
-    assert beh_summary["max_clips_per_behavior"] is None
-    assert beh_summary["total_clips"] > 200
-
-    # Four-class showcase extractor also has no default cap
-    out_four = tmp_path / "four_clips"
-    extract_four_class_clips(
-        video,
-        events_csv,
-        out_four,
-        clip_seconds=0.1,
-        min_start_interval_seconds=0.1,
-    )
-    four_summary = json.loads((out_four / "four_class_clip_summary.json").read_text(encoding="utf-8"))
-    assert four_summary["max_clips_per_class"] is None

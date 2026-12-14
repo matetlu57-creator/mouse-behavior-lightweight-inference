@@ -19,8 +19,15 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from ..behavior.hierarchy_schema import (
+    ALL_HIERARCHY_CANONICAL_BEHAVIORS,
+    HIERARCHY_LAYERS,
+    INTRA_LAYER_PRIORITY_RANK,
+    LAYER_PRIORITY_RANK,
+    behavior_layer,
+    canonicalize_hierarchy_behavior,
+)
 from ..preprocessing.constants import (
-    BEHAVIOR_DISPLAY_PRIORITY,
     BEHAVIOR_NAMES_ZH,
     GROUP_BEHAVIORS,
     INDIVIDUAL_BEHAVIORS,
@@ -132,15 +139,23 @@ CATEGORY_NAMES_ZH = {
     "none": "个体行为",
 }
 
-# A mouse may simultaneously have one group, one social, and one individual
-# behavior. These scores select the primary behavior within each layer; they
-# must not erase events from another layer.
-DISPLAY_PRIORITY = BEHAVIOR_DISPLAY_PRIORITY
+# Authoritative top-down display priorities derived from hierarchy_schema.py:
+# Underlying data keeps up to 3 non-conflicting layers per mouse, while visual
+# presentation displays strictly the single highest active layer per mouse:
+# Group > Social > Individual (and intra-layer priority from hierarchy_schema).
+DISPLAY_PRIORITY: dict[str, int] = {
+    **{
+        beh: 100 - INTRA_LAYER_PRIORITY_RANK[beh] * 10
+        for beh in ALL_HIERARCHY_CANONICAL_BEHAVIORS
+    },
+    "locomotion": 100 - INTRA_LAYER_PRIORITY_RANK["moving"] * 10,
+    "nose_head": 100 - INTRA_LAYER_PRIORITY_RANK["nose_head_contact"] * 10,
+    "nose_tail": 100 - INTRA_LAYER_PRIORITY_RANK["nose_tail_contact"] * 10,
+}
 
-DISPLAY_CATEGORY_PRIORITY = {
-    "group": 3,
-    "social": 2,
-    "individual": 1,
+DISPLAY_CATEGORY_PRIORITY: dict[str, int] = {
+    layer: len(HIERARCHY_LAYERS) - LAYER_PRIORITY_RANK[layer]
+    for layer in HIERARCHY_LAYERS
 }
 
 
@@ -173,9 +188,16 @@ def canonical_behavior(value: Any) -> str:
     """Return one display behavior name without mutating the source event."""
 
     behavior = str(value or "").strip().lower()
+    if not behavior:
+        return ""
     if behavior == "locomotion":
         return "moving"
-    return CONTACT_ALIASES.get(behavior, behavior)
+    if behavior in CONTACT_ALIASES:
+        return CONTACT_ALIASES[behavior]
+    if behavior == "nose_head_and_nose_tail":
+        return behavior
+    normalized = canonicalize_hierarchy_behavior(str(value or ""))
+    return CONTACT_ALIASES.get(normalized, normalized or behavior)
 
 
 def normalize_focus_behavior(value: Any) -> str | None:
@@ -236,17 +258,8 @@ def focus_behavior_name_zh(value: Any) -> str:
 
 
 def event_category(event: Mapping[str, Any]) -> str | None:
-    behavior = canonical_behavior(event.get("behavior"))
-    if behavior in SOCIAL_DISPLAY_BEHAVIORS or behavior in {
-        "nose_head_contact",
-        "nose_tail_contact",
-    }:
-        return "social"
-    if behavior in GROUP_DISPLAY_BEHAVIORS:
-        return "group"
-    if behavior in INDIVIDUAL_DISPLAY_BEHAVIORS:
-        return "individual"
-    return None
+    behavior = canonical_behavior(event.get("canonical_behavior") or event.get("behavior"))
+    return behavior_layer(behavior)
 
 
 def normalize_contact_events(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -300,9 +313,14 @@ def pair_ids(value: Any) -> tuple[int, ...]:
 
 
 def event_score(event: Mapping[str, Any]) -> float:
-    for key in ("peak_score", "mean_score", "mean_behavior_confidence"):
+    for key in ("peak_score", "mean_score", "mean_behavior_confidence", "score"):
+        if key not in event:
+            continue
+        raw = event.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
         try:
-            score = float(event.get(key, 0.0))
+            score = float(raw)
         except (TypeError, ValueError):
             continue
         if np.isfinite(score):
@@ -314,15 +332,18 @@ def _deduplicate(events: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     best: dict[tuple[str, str, str, int, int], dict[str, Any]] = {}
     for source in events:
         event = dict(source)
-        behavior = canonical_behavior(event.get("behavior"))
+        behavior = canonical_behavior(event.get("canonical_behavior") or event.get("behavior"))
         category = event_category({"behavior": behavior})
         if category is None:
             continue
         event["_display_behavior"] = behavior
+        pair_key = str(event.get("pair_key", ""))
+        if not pair_key:
+            pair_key = ",".join(map(str, _event_ids(event)))
         key = (
             category,
             behavior,
-            str(event.get("pair_key", "")),
+            pair_key,
             _safe_int(event.get("actor_id")),
             _safe_int(event.get("target_id")),
         )
@@ -352,7 +373,8 @@ def _deduplicate(events: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
 def _display_priority(event: Mapping[str, Any], focus_behavior: str | None = None) -> int:
     category = event_category(event)
     category_priority = int(DISPLAY_CATEGORY_PRIORITY.get(category or "", 0))
-    behavior_priority = int(DISPLAY_PRIORITY.get(canonical_behavior(event.get("behavior")), 0))
+    beh_key = canonical_behavior(event.get("canonical_behavior") or event.get("behavior"))
+    behavior_priority = int(DISPLAY_PRIORITY.get(beh_key, 0))
     try:
         render_priority = int(event.get("_render_priority", 0) or 0)
     except (TypeError, ValueError):
@@ -420,6 +442,8 @@ def resolve_event_for_frame(
         resolved.pop("participant_ids", None)
         resolved.pop("member_ids", None)
         resolved.pop("member_ids_at_peak", None)
+        resolved.pop("mouse_ids", None)
+        resolved.pop("target_mouse_id", None)
 
     member_trace = _trace_entries(event.get("member_trace"))
     if member_trace:
@@ -435,9 +459,27 @@ def resolve_event_for_frame(
         resolved["member_ids"] = active_members
         resolved.pop("participant_ids", None)
         resolved.pop("member_ids_at_peak", None)
+        resolved.pop("mouse_ids", None)
+        resolved.pop("target_mouse_id", None)
         if canonical_behavior(resolved.get("behavior")) == "isolation" and len(active_members) == 1:
             resolved["actor_id"] = active_members[0]
     return resolved
+
+
+def _layer_for_categories(categories: set[str]) -> str:
+    if "individual" in categories and len(categories) > 1:
+        return "mixed"
+    if {"group", "social"}.issubset(categories):
+        return "social_group"
+    if "group" in categories:
+        return "group"
+    if {"social", "individual"}.issubset(categories):
+        return "mixed"
+    if "social" in categories:
+        return "social"
+    if "individual" in categories:
+        return "individual"
+    return "none"
 
 
 def select_display_events(
@@ -450,20 +492,7 @@ def select_display_events(
     selected = events
 
     categories = {event_category(event) for event in selected if event_category(event) is not None}
-    if "individual" in categories and len(categories) > 1:
-        layer = "mixed"
-    elif {"group", "social"}.issubset(categories):
-        layer = "social_group"
-    elif "group" in categories:
-        layer = "group"
-    elif {"social", "individual"}.issubset(categories):
-        layer = "mixed"
-    elif "social" in categories:
-        layer = "social"
-    elif "individual" in categories:
-        layer = "individual"
-    else:
-        layer = "none"
+    layer = _layer_for_categories(categories)
     selected.sort(
         key=lambda event: (
             -int(DISPLAY_CATEGORY_PRIORITY.get(event_category(event) or "", 0)),
@@ -485,7 +514,31 @@ def _event_role(event: Mapping[str, Any], mouse_id: int) -> str | None:
     return None
 
 
+def _group_event_ids(event: Mapping[str, Any], behavior: str) -> set[int]:
+    if behavior == "isolation":
+        target_raw = event.get("target_mouse_id")
+        if target_raw is not None and not isinstance(target_raw, bool):
+            target_id = _safe_int(target_raw)
+            if target_id >= 0:
+                return {target_id}
+    group_ids: set[int] = set()
+    for field in ("member_ids", "member_ids_at_peak", "mouse_ids", "participant_ids"):
+        group_ids.update(pair_ids(event.get(field)))
+    if behavior == "isolation" and not group_ids:
+        actor_id = _safe_int(event.get("actor_id"))
+        if actor_id >= 0:
+            group_ids.add(actor_id)
+    return group_ids
+
+
 def _event_ids(event: Mapping[str, Any]) -> tuple[int, ...]:
+    behavior = canonical_behavior(event.get("canonical_behavior") or event.get("behavior"))
+    if behavior == "isolation":
+        target_raw = event.get("target_mouse_id")
+        if target_raw is not None and not isinstance(target_raw, bool):
+            target_id = _safe_int(target_raw)
+            if target_id >= 0:
+                return (target_id,)
     ids: list[int] = []
     for value in (event.get("actor_id"), event.get("target_id")):
         number = _safe_int(value)
@@ -497,7 +550,7 @@ def _event_ids(event: Mapping[str, Any]) -> tuple[int, ...]:
     # Group events produced by the extended ethogram carry their actual
     # participants.  ``pair_ids`` also handles CSV round-trips such as
     # ``"[1, 4, 9]"`` and ``"1;4;9"`` without introducing a second schema.
-    for field in ("participant_ids", "member_ids", "member_ids_at_peak"):
+    for field in ("participant_ids", "member_ids", "member_ids_at_peak", "mouse_ids"):
         for number in pair_ids(event.get(field)):
             if number not in ids:
                 ids.append(number)
@@ -512,7 +565,7 @@ def _event_color(behavior: str, role: str | None = None) -> tuple[int, int, int]
 
 
 def _event_label(event: Mapping[str, Any], mouse_id: int) -> str:
-    behavior = canonical_behavior(event.get("behavior"))
+    behavior = canonical_behavior(event.get("canonical_behavior") or event.get("behavior"))
     role = _event_role(event, mouse_id)
     role_names = ROLE_NAMES_ZH.get(behavior)
     if role_names and role in {"actor", "target"}:
@@ -526,7 +579,13 @@ def build_mouse_overlays(
     valid_ids: Iterable[int],
     focus_behavior: str | None = None,
 ) -> dict[int, MouseOverlay]:
-    """Build an ID+behavior label for every valid track in the frame."""
+    """Build a top-layer-only ID+behavior label for every valid track in the frame.
+
+    Underlying events may contain up to 3 non-conflicting layers per mouse
+    (group / social / individual).  Visual presentation renders strictly the
+    highest active layer for each mouse (Group > Social > Individual), using
+    the intra-layer priorities from ``hierarchy_schema.py``.
+    """
 
     ids = tuple(sorted({int(value) for value in valid_ids if int(value) >= 0}))
     overlays = {
@@ -541,7 +600,7 @@ def build_mouse_overlays(
         int, dict[str, list[tuple[tuple[int, float], str, tuple[int, int, int]]]]
     ] = {mouse_id: {"group": [], "social": [], "individual": []} for mouse_id in ids}
     for event in display_events:
-        behavior = canonical_behavior(event.get("behavior"))
+        behavior = canonical_behavior(event.get("canonical_behavior") or event.get("behavior"))
         category = event_category(event)
         if category is None:
             continue
@@ -549,11 +608,11 @@ def build_mouse_overlays(
         event_ids = set(_event_ids(event))
         if category == "group":
             # Do not invent participants for a group event.  New analysis
-            # rows contain member_ids; legacy CSVs without that field remain
-            # visible in the sidebar summary but leave per-mouse labels intact.
-            group_ids = set()
-            for field in ("member_ids", "member_ids_at_peak"):
-                group_ids.update(pair_ids(event.get(field)))
+            # rows contain member_ids (or mouse_ids / participant_ids, or
+            # target_mouse_id/actor_id for isolation); legacy collective CSVs
+            # without those fields remain visible in the sidebar summary but
+            # leave per-mouse labels intact.
+            group_ids = _group_event_ids(event, behavior)
             for mouse_id in ids:
                 if mouse_id not in group_ids:
                     continue
@@ -579,19 +638,81 @@ def build_mouse_overlays(
             )
 
     for mouse_id, categories in candidates_by_mouse.items():
-        selected = [
-            max(values, key=lambda item: (item[0], item[1]))
-            for category in ("group", "social", "individual")
-            if (values := categories[category])
-        ]
-        if not selected:
+        top_choice = None
+        for category in HIERARCHY_LAYERS:
+            values = categories[category]
+            if values:
+                top_choice = max(values, key=lambda item: (item[0], item[1]))
+                break
+        if top_choice is None:
             continue
         overlays[mouse_id] = MouseOverlay(
-            text=f"{format_mouse_id(mouse_id)}｜" + "｜".join(item[1] for item in selected),
-            color_bgr=selected[0][2],
-            priority=max(item[0] for item in selected),
+            text=f"{format_mouse_id(mouse_id)}｜{top_choice[1]}",
+            color_bgr=top_choice[2],
+            priority=top_choice[0],
         )
     return overlays
+
+
+def filter_top_layer_display_events(
+    display_events: Sequence[Mapping[str, Any]],
+    valid_ids: Iterable[int],
+    focus_behavior: str | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Filter frame events to only those winning at least one mouse's top display layer.
+
+    Legacy group events with no explicit member IDs are preserved so summary
+    panels do not drop unattributed group annotations.
+    """
+
+    ids = tuple(sorted({int(value) for value in valid_ids if int(value) >= 0}))
+    events = [dict(event) for event in display_events]
+    if not events:
+        return [], "none"
+    if not ids:
+        categories = {event_category(ev) for ev in events if event_category(ev) is not None}
+        return events, _layer_for_categories(categories)
+
+    candidates_by_mouse: dict[
+        int, dict[str, list[tuple[tuple[int, float], str, int]]]
+    ] = {mouse_id: {"group": [], "social": [], "individual": []} for mouse_id in ids}
+    unattributed_group_indices: set[int] = set()
+
+    for idx, event in enumerate(events):
+        behavior = canonical_behavior(event.get("canonical_behavior") or event.get("behavior"))
+        category = event_category(event)
+        if category is None:
+            continue
+        score = event_score(event)
+        priority = (_display_priority(event, focus_behavior), score)
+        if category == "group":
+            group_ids = _group_event_ids(event, behavior)
+            if not group_ids:
+                unattributed_group_indices.add(idx)
+                continue
+            label = f"群体：{DISPLAY_NAMES_ZH.get(behavior, behavior)}"
+            for mouse_id in ids:
+                if mouse_id in group_ids:
+                    candidates_by_mouse[mouse_id][category].append((priority, label, idx))
+            continue
+        event_ids = set(_event_ids(event))
+        prefix = "社交：" if category == "social" else "个体："
+        for mouse_id in event_ids.intersection(ids):
+            label = f"{prefix}{_event_label(event, mouse_id)}"
+            candidates_by_mouse[mouse_id][category].append((priority, label, idx))
+
+    winning_indices: set[int] = set(unattributed_group_indices)
+    for categories_map in candidates_by_mouse.values():
+        for category in HIERARCHY_LAYERS:
+            values = categories_map[category]
+            if values:
+                winner = max(values, key=lambda item: (item[0], item[1]))
+                winning_indices.add(winner[2])
+                break
+
+    visible = [ev for idx, ev in enumerate(events) if idx in winning_indices]
+    categories = {event_category(ev) for ev in visible if event_category(ev) is not None}
+    return visible, _layer_for_categories(categories)
 
 
 def _summary_ids(event: Mapping[str, Any]) -> str:
@@ -610,7 +731,7 @@ def _summary_ids(event: Mapping[str, Any]) -> str:
 
 
 def event_summary(event: Mapping[str, Any]) -> str:
-    behavior = canonical_behavior(event.get("behavior"))
+    behavior = canonical_behavior(event.get("canonical_behavior") or event.get("behavior"))
     role_names = ROLE_NAMES_ZH.get(behavior)
     if (
         role_names
@@ -816,9 +937,21 @@ def draw_behavior_sidebar(
         fill=(245, 245, 245),
     )
     safe_fps = float(fps) if np.isfinite(fps) and fps > 0 else 1.0
+    ids = tuple(sorted({int(value) for value in valid_ids if int(value) >= 0}))
+    if display_events and ids:
+        visible_events, visible_layer = filter_top_layer_display_events(
+            display_events,
+            ids,
+            focus_behavior=normalized_focus,
+        )
+        shown_event_count = min(int(active_event_count), len(visible_events))
+    else:
+        visible_events = list(display_events)
+        visible_layer = display_layer
+        shown_event_count = int(active_event_count)
     progress = (
         f"帧 {int(frame_index) + 1}/{max(int(total_frames), 1)}  "
-        f"时间 {int(frame_index) / safe_fps:.2f}秒  事件 {int(active_event_count)}"
+        f"时间 {int(frame_index) / safe_fps:.2f}秒  事件 {shown_event_count}"
     )
     draw.text(
         (padding, 14 + title_size + 5),
@@ -837,7 +970,7 @@ def draw_behavior_sidebar(
             fill=(255, 190, 80) if not focus_active else (100, 235, 145),
         )
         focus_status_height = detail_size + 5
-    summary_lines = build_panel_lines(display_events, display_layer, empty_event_text)
+    summary_lines = build_panel_lines(visible_events, visible_layer, empty_event_text)
     summary_y = 14 + title_size + detail_size + 15 + focus_status_height
     for index, line in enumerate(summary_lines[:2]):
         draw.text(
@@ -847,7 +980,6 @@ def draw_behavior_sidebar(
             fill=(210, 210, 210),
         )
 
-    ids = tuple(sorted({int(value) for value in valid_ids if int(value) >= 0}))
     row_top = summary_y + 2 * (detail_size + 4) + 12
     row_height = max(38, int(round(body_size * 2.35)))
     max_rows = max((height - row_top - 8) // row_height, 0)
@@ -907,6 +1039,7 @@ __all__ = [
     "draw_text_overlay",
     "event_category",
     "event_summary",
+    "filter_top_layer_display_events",
     "focus_behavior_name_zh",
     "font_size_for_frame",
     "format_mouse_id",

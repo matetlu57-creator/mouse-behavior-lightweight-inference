@@ -163,7 +163,8 @@ def test_dispersal_candidate_scale_invariance():
     assert (100, 101) in sets1, "actively departing subset must be emitted"
     assert (100, 101, 102) in sets1, "full group candidate must be emitted when all animals displace > 0.18 * ref_body"
 
-    # Case 2: Track 2 stationary (displacement = 0.0 < 0.18 * ref_body)
+    # Case 2: Track 2 stationary at (0, 1.0) inside tight t=0 pile (displacement = 0.0 < 0.18 * ref_body)
+    # Tight-pile stationary remainer joins full_group (100, 101, 102) as peripheral, while core_mouse_ids stays active leavers.
     f2 = audit.features(300, 3, reference_body_cm=7.918)
     f2.centers_cm[:, 0, 0] = -1.0 - 2.0 * time
     f2.centers_cm[:, 1, 0] = 1.0 + 2.0 * time
@@ -173,10 +174,33 @@ def test_dispersal_candidate_scale_invariance():
     cands2 = group.group_rule_candidates(f2, audit.confirmed_params(), (), behaviors=("dispersal",))
     sets2 = {c.target_ids for c in cands2}
     assert (100, 101) in sets2, "actively departing subset must be emitted"
-    assert (100, 101, 102) not in sets2, "stationary animal must not be included in departing candidates"
+    assert (100, 101, 102) in sets2, "verified tight-pile stationary remainer joins full_group"
+    full2 = [c for c in cands2 if c.target_ids == (100, 101, 102)]
+    assert all(c.core_mouse_ids == (100, 101) for c in full2)
 
-    # Case 3: Physical scale invariance across reference_body_cm
-    # Track 2 moves 1.2 cm. For ref_body=15.0 cm, threshold is 2.7 cm -> 1.2 cm < 2.7 cm -> NOT emitted.
+    # Out-of-pile stationary bystander (20 cm away) must stay excluded.
+    f2_far = audit.features(300, 3, reference_body_cm=7.918)
+    f2_far.centers_cm[:, 0, 0] = -1.0 - 2.0 * time
+    f2_far.centers_cm[:, 1, 0] = 1.0 + 2.0 * time
+    f2_far.centers_cm[:, 2, :] = [0.0, 20.0]
+    audit.sync(f2_far)
+    audit.resync_kinematics(f2_far)
+    sets2_far = {c.target_ids for c in group.group_rule_candidates(f2_far, audit.confirmed_params(), (), behaviors=("dispersal",))}
+    assert (100, 101, 102) not in sets2_far, "out-of-pile stationary bystander must stay excluded"
+
+    # Non-majority departure (2 depart, 2 stay stationary in tight pile) must NOT admit remainers.
+    f2_min = audit.features(300, 4, reference_body_cm=7.918)
+    f2_min.centers_cm[:, 0, 0] = -1.0 - 2.0 * time
+    f2_min.centers_cm[:, 1, 0] = 1.0 + 2.0 * time
+    f2_min.centers_cm[:, 2, :] = [0.0, 1.0]
+    f2_min.centers_cm[:, 3, :] = [0.0, -1.0]
+    audit.sync(f2_min)
+    audit.resync_kinematics(f2_min)
+    sets2_min = {c.target_ids for c in group.group_rule_candidates(f2_min, audit.confirmed_params(), (), behaviors=("dispersal",))}
+    assert (100, 101, 102, 103) not in sets2_min, "non-majority departure must not swallow stationary remainers"
+
+    # Case 3: Physical scale invariance on core_mouse_ids across reference_body_cm
+    # Track 2 moves 1.2 cm. For ref_body=15.0 cm, threshold is 2.7 cm -> 1.2 cm < 2.7 cm -> remainer (peripheral only).
     f3 = audit.features(300, 3, reference_body_cm=15.0)
     f3.centers_cm[:, 0, 0] = -1.0 - 2.0 * time
     f3.centers_cm[:, 1, 0] = 1.0 + 2.0 * time
@@ -184,10 +208,12 @@ def test_dispersal_candidate_scale_invariance():
     audit.sync(f3)
     audit.resync_kinematics(f3)
     cands3 = group.group_rule_candidates(f3, audit.confirmed_params(), (), behaviors=("dispersal",))
-    sets3 = {c.target_ids for c in cands3}
-    assert (100, 101, 102) not in sets3, "1.2 cm displacement on 15 cm body is below 18% threshold"
+    full3 = [c for c in cands3 if c.target_ids == (100, 101, 102)]
+    assert full3 and all(c.core_mouse_ids == (100, 101) for c in full3), (
+        "1.2 cm displacement on 15 cm body is below 18% active-mover core threshold"
+    )
 
-    # For ref_body=5.0 cm, threshold is 0.9 cm -> 1.2 cm >= 0.9 cm -> emitted.
+    # For ref_body=5.0 cm, threshold is 0.9 cm -> 1.2 cm >= 0.9 cm -> Track 2 enters core_mouse_ids.
     f4 = audit.features(300, 3, reference_body_cm=5.0)
     f4.centers_cm[:, 0, 0] = -1.0 - 2.0 * time
     f4.centers_cm[:, 1, 0] = 1.0 + 2.0 * time
@@ -195,8 +221,10 @@ def test_dispersal_candidate_scale_invariance():
     audit.sync(f4)
     audit.resync_kinematics(f4)
     cands4 = group.group_rule_candidates(f4, audit.confirmed_params(), (), behaviors=("dispersal",))
-    sets4 = {c.target_ids for c in cands4}
-    assert (100, 101, 102) in sets4, "1.2 cm displacement on 5 cm body is above 18% threshold"
+    full4 = [c for c in cands4 if c.target_ids == (100, 101, 102)]
+    assert full4 and all(c.core_mouse_ids == (100, 101, 102) for c in full4), (
+        "1.2 cm displacement on 5 cm body is above 18% active-mover core threshold"
+    )
 
 
 def test_social_clustering_candidate_union_connected_components():

@@ -23,6 +23,8 @@ from mouse_behavior.behavior.hierarchy_schema import (
     CANONICAL_TO_DISPLAY_NAME,
     COLLECTIVE_GROUP_BEHAVIORS,
     DIRECTED_SOCIAL_BEHAVIORS,
+    DYNAMIC_COLLECTIVE_GROUP_BEHAVIORS,
+    DYNAMIC_COLLECTIVE_OVER_ISOLATION_MIN_SCORE_RATIO,
     INTRA_LAYER_PRIORITY_RANK,
     LAYER_GROUP,
     LAYER_INDIVIDUAL,
@@ -293,13 +295,34 @@ class HierarchicalBehaviorOutput:
                 if ev.start_frame < entry["start_frame"]:
                     entry["start_frame"] = int(ev.start_frame)
                     entry["event_id"] = ev.event_id
+        demote_isolation = False
+        if layer == LAYER_GROUP:
+            max_dyn_score = max(
+                (
+                    float(v["score"])
+                    for (beh, mids), v in agg.items()
+                    if beh in DYNAMIC_COLLECTIVE_GROUP_BEHAVIORS and len(mids) >= 3
+                ),
+                default=0.0,
+            )
+            max_iso_score = max(
+                (float(v["score"]) for (beh, _), v in agg.items() if beh == "isolation"),
+                default=0.0,
+            )
+            demote_isolation = (
+                max_dyn_score > 0.0
+                and max_dyn_score + 1e-12
+                >= DYNAMIC_COLLECTIVE_OVER_ISOLATION_MIN_SCORE_RATIO * max_iso_score
+            )
         best_key, best_val = min(
             agg.items(),
             key=lambda kv: (
+                1 if (demote_isolation and kv[0][0] == "isolation") else 0,
                 -round(float(kv[1]["score"]), 9),
                 INTRA_LAYER_PRIORITY_RANK.get(kv[0][0], 99),
                 -round(kv[1]["cohesion"], 9),
                 -kv[1]["core_size"],
+                -len(kv[0][1]),
                 int(kv[1]["start_frame"]),
                 kv[0][1],
             ),
@@ -698,6 +721,7 @@ def assemble_hierarchical_output(
             INTRA_LAYER_PRIORITY_RANK[g["canonical_behavior"]],
             -round(g["cohesion"] or 0.0, 9),
             -len(g["core_mouse_ids"]),
+            -len(g["mouse_ids"]),
             int(g["start_frame"]),
             g["mouse_ids"],
         )

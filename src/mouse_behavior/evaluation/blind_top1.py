@@ -18,7 +18,10 @@ from typing import Any, Mapping, Sequence
 
 from mouse_behavior.behavior.hierarchy_schema import (
     BEHAVIOR_TO_LAYER as HIERARCHY_BEHAVIOR_TO_LAYER,
+    DYNAMIC_COLLECTIVE_GROUP_BEHAVIORS,
+    DYNAMIC_COLLECTIVE_OVER_ISOLATION_MIN_SCORE_RATIO,
     INTRA_LAYER_PRIORITY_RANK,
+    LAYER_GROUP,
 )
 from .event_frames import FrameIntervals, validate_intervals
 
@@ -306,6 +309,7 @@ def select_top1(
             item.behavior,
             -round(item.cohesion or 0.0, 9),
             -len(item.core_mouse_ids or ()),
+            -len(item.target_ids),
             item.target_ids,
         ),
     )
@@ -336,13 +340,38 @@ def select_layer_top1(
     for behavior, weight in weights.items():
         if not math.isfinite(float(weight)) or float(weight) <= 0:
             raise ValueError(f"ranking weight for {behavior} must be positive and finite")
+    demote_isolation = False
+    if layer == LAYER_GROUP:
+        max_dyn_score = max(
+            (
+                float(item.evidence) * float(weights.get(item.behavior, 1.0))
+                for item in scoped
+                if item.behavior in DYNAMIC_COLLECTIVE_GROUP_BEHAVIORS and len(item.target_ids) >= 3
+            ),
+            default=0.0,
+        )
+        max_iso_score = max(
+            (
+                float(item.evidence) * float(weights.get(item.behavior, 1.0))
+                for item in scoped
+                if item.behavior == "isolation"
+            ),
+            default=0.0,
+        )
+        demote_isolation = (
+            max_dyn_score > 0.0
+            and max_dyn_score + 1e-12
+            >= DYNAMIC_COLLECTIVE_OVER_ISOLATION_MIN_SCORE_RATIO * max_iso_score
+        )
     best = min(
         scoped,
         key=lambda item: (
+            1 if (demote_isolation and item.behavior == "isolation") else 0,
             -round(item.evidence * float(weights.get(item.behavior, 1.0)), 9),
             INTRA_LAYER_PRIORITY_RANK.get(item.behavior, 99),
             -round(item.cohesion or 0.0, 9),
             -len(item.core_mouse_ids or ()),
+            -len(item.target_ids),
             item.target_ids,
         ),
     )

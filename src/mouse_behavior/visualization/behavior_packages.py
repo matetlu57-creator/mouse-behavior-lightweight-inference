@@ -22,6 +22,7 @@ import numpy as np
 from mouse_behavior.evaluation.segment_export import _sha256, _verify_video, _write_json
 from mouse_behavior.behavior.hierarchy_schema import (
     ALL_HIERARCHY_CANONICAL_BEHAVIORS,
+    DIRECTED_ROLE_LABELS,
     LAYER_GROUP,
     LAYER_INDIVIDUAL,
     LAYER_SOCIAL,
@@ -103,24 +104,91 @@ def _point(points: np.ndarray, index: int) -> tuple[int, int] | None:
     return None
 
 
+def _overlay_event_score(event: Mapping) -> float:
+    for key in ("score", "peak_score", "evidence_confidence", "confidence"):
+        value = event.get(key)
+        if isinstance(value, bool):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number):
+            return number
+    return 0.0
+
+
+def _safe_track_id(value) -> int:
+    if value is None or isinstance(value, bool):
+        return -1
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return -1
+
+
+def _overlay_event_tracks(event: Mapping) -> list[int]:
+    can_beh = canonicalize_hierarchy_behavior(
+        str(event.get("canonical_behavior") or event.get("behavior") or "")
+    )
+    if can_beh == "isolation":
+        target_id = _safe_track_id(event.get("target_mouse_id"))
+        if target_id >= 0:
+            return [target_id]
+    tracks: list[int] = []
+    for raw in event.get("mouse_ids", ()) or ():
+        tid = _safe_track_id(raw)
+        if tid >= 0 and tid not in tracks:
+            tracks.append(tid)
+    return tracks
+
+
+def _overlay_event_sort_key(event: Mapping) -> tuple[tuple[int, int], float, int, str]:
+    can_beh = canonicalize_hierarchy_behavior(
+        str(event.get("canonical_behavior") or event.get("behavior") or "")
+    )
+    return (
+        layer_display_sort_key(can_beh),
+        -_overlay_event_score(event),
+        int(event.get("start_frame", 0)),
+        str(event.get("event_id", "")),
+    )
+
+
 def draw_overlay(frame: np.ndarray, row: dict, events: list[dict], source_frame: int) -> np.ndarray:
-    """Head/body arrows use measured neck→nose and tail→neck, with no velocity fallback."""
+    """Head/body arrows use measured neck→nose and tail→neck, with no velocity fallback.
+
+    Per-mouse presentation displays strictly the single highest active layer on
+    each frame (Group > Social > Individual, using hierarchy_schema priorities):
+    a mouse covered by a Group event displays only that Group label and hides
+    its lower-layer social arrows and individual labels; a mouse covered by a
+    Social event (without Group) displays only that Social behavior and hides
+    its individual label.
+    """
     measured_positions = {}
     measured_boxes = set()
-    active_labels: dict[int, dict[str, str]] = {}
     track_labels: dict[int, str] = {}
     has_rfid = any(bool(det.get("animal_id")) for det in row["detections"])
     active_events = [event for event in events
                      if event["start_frame"] <= source_frame < event["end_frame"]]
+    top_choice_by_track: dict[int, tuple[tuple[tuple[int, int], float, int, str], dict, str]] = {}
+    event_tracks_by_obj: dict[int, list[int]] = {}
     for event in active_events:
         can_beh = canonicalize_hierarchy_behavior(
             str(event.get("canonical_behavior") or event.get("behavior") or "")
         )
         disp_beh = str(event.get("behavior") or can_beh)
-        for track in event["mouse_ids"]:
-            active_labels.setdefault(track, {})[can_beh] = disp_beh
+        sort_key = _overlay_event_sort_key(event)
+        tracks = _overlay_event_tracks(event)
+        event_tracks_by_obj[id(event)] = tracks
+        for track in tracks:
+            prev = top_choice_by_track.get(track)
+            if prev is None or sort_key < prev[0]:
+                top_choice_by_track[track] = (sort_key, event, disp_beh)
+    top_event_by_track = {track: entry[1] for track, entry in top_choice_by_track.items()}
+    top_label_by_track = {track: entry[2] for track, entry in top_choice_by_track.items()}
     for detection in row["detections"]:
-        track = detection["track_id"]
+        track = int(detection["track_id"])
         animal_id = detection.get("animal_id")
         track_label = f"M{track}({str(animal_id)[-4:]})" if animal_id else f"V{track}"
         track_labels[track] = track_label
@@ -146,52 +214,38 @@ def draw_overlay(frame: np.ndarray, row: dict, events: list[dict], source_frame:
             a, b = _point(points, start), _point(points, end)
             if a is not None and b is not None and a != b:
                 cv2.arrowedLine(frame, a, b, arrow_color, 2, cv2.LINE_AA, tipLength=.3)
-        if track in active_labels and box_valid:
+        if track in top_label_by_track and box_valid:
             # Mark only measured boxes: an inferred event never fabricates a
             # missing target's position or silently switches to another ID.
             left, top, right, bottom = np.rint(box).astype(int)
             cv2.rectangle(frame, (left, top), (right, bottom), (0, 0, 0), 6)
             cv2.rectangle(frame, (left, top), (right, bottom), (0, 255, 0), 3)
-            ordered_beh_labels = [
-                disp
-                for _, disp in sorted(
-                    active_labels[track].items(),
-                    key=lambda kv: (layer_display_sort_key(kv[0]), kv[1]),
-                )
-            ]
-            label = f"{track_label} " + ">".join(ordered_beh_labels)
+            label = f"{track_label} {top_label_by_track[track]}"
             position = (max(left, 0), max(top-7, 16))
             cv2.putText(frame, label, position, cv2.FONT_HERSHEY_SIMPLEX, .55, (0, 0, 0), 4, cv2.LINE_AA)
             cv2.putText(frame, label, position, cv2.FONT_HERSHEY_SIMPLEX, .55, (0, 255, 0), 2, cv2.LINE_AA)
-    displayed = sorted(
-        active_events,
-        key=lambda event: (
-            layer_display_sort_key(str(event.get("canonical_behavior") or event.get("behavior") or "")),
-            event["start_frame"],
-            event["event_id"],
-        ),
-    )
-    _role_names = {
-        "approach": ("Approaching", "Approached"),
-        "attack": ("Attacker", "Attacked"),
-        "chase": ("Chasing", "Chased"),
-        "chasing": ("Chasing", "Chased"),
-        "nose_head_contact": ("Snout_contacting", "Head_contacted"),
-        "head_contact": ("Snout_contacting", "Head_contacted"),
-        "nose_tail_contact": ("Snout_contacting", "Rear_contacted"),
-        "tail_contact": ("Snout_contacting", "Rear_contacted"),
-    }
+    winning_event_ids = {id(ev) for ev in top_event_by_track.values()}
+    visible_events = [
+        event for event in active_events
+        if id(event) in winning_event_ids or not event_tracks_by_obj.get(id(event))
+    ]
+    displayed = sorted(visible_events, key=_overlay_event_sort_key)
     for event in displayed:
-        beh_cb = str(event.get("canonical_behavior", "")).lower()
-        if beh_cb == "together":
+        beh_cb = canonicalize_hierarchy_behavior(
+            str(event.get("canonical_behavior") or event.get("behavior") or "")
+        )
+        if beh_cb == "together" or behavior_layer(beh_cb) in {LAYER_GROUP, LAYER_INDIVIDUAL}:
             continue
-        actor, target = event.get("actor_id", -1), event.get("target_id", -1)
+        actor = _safe_track_id(event.get("actor_id"))
+        target = _safe_track_id(event.get("target_id"))
         support = event.get("role_support_frame_intervals", [])
         a, b = measured_positions.get(actor), measured_positions.get(target)
         if (actor < 0 or target < 0 or a is None or b is None
+                or top_event_by_track.get(actor) is not event
+                or top_event_by_track.get(target) is not event
                 or not any(start <= source_frame < end for start, end in support)):
             continue
-        names = _role_names.get(beh_cb, ("Actor", "Target"))
+        names = DIRECTED_ROLE_LABELS.get(beh_cb, ("Actor", "Target"))
         relation_color = (0, 165, 255)
         cv2.arrowedLine(frame, a, b, relation_color, 2, cv2.LINE_AA, tipLength=.15)
         for position, name, track in zip((a, b), names, (actor, target)):
@@ -210,27 +264,32 @@ def draw_overlay(frame: np.ndarray, row: dict, events: list[dict], source_frame:
         LAYER_INDIVIDUAL: "Individual",
     }
     for event in displayed[:8]:
-        ids = ",".join(map(str, event["mouse_ids"]))
-        ev_layer = event.get("layer") or behavior_layer(
+        ev_tracks = event_tracks_by_obj.get(id(event), [])
+        ids = ",".join(map(str, ev_tracks))
+        can_beh = canonicalize_hierarchy_behavior(
             str(event.get("canonical_behavior") or event.get("behavior") or "")
         )
+        ev_layer = event.get("layer") or behavior_layer(can_beh)
         tag = _layer_tag.get(str(ev_layer), "Review")
         relation = ""
-        if event.get("actor_id", -1) >= 0:
-            relation = f" {event['actor_id']}->{event['target_id']}"
+        actor = _safe_track_id(event.get("actor_id"))
+        target = _safe_track_id(event.get("target_id"))
+        if actor >= 0 and target >= 0:
+            relation = f" {actor}->{target}"
             support = event.get("role_support_frame_intervals", [])
             if not any(start <= source_frame < end for start, end in support):
                 relation += " (event role; frame unmeasured)"
-        elif str(event.get("canonical_behavior", "")).lower() in _role_names:
+        elif can_beh in DIRECTED_ROLE_LABELS:
             relation = " role unknown"
-        missing = [f"V{track}" for track in event["mouse_ids"] if track not in measured_boxes]
+        missing = [f"V{track}" for track in ev_tracks if track not in measured_boxes]
         if event.get("has_visual_id_switch"):
             relation += " (ID-switch bout; raw visual IDs)"
         elif missing:
             relation += f" ({','.join(missing)} not detected)"
-        lines.append(f"{event['behavior']} [{ids}]{relation} | {tag}")
-    if len(active_events) > 8:
-        lines.append(f"+ {len(active_events) - 8} further active events in annotation/events.json")
+        disp_beh = str(event.get("behavior") or can_beh)
+        lines.append(f"{disp_beh} [{ids}]{relation} | {tag}")
+    if len(displayed) > 8:
+        lines.append(f"+ {len(displayed) - 8} further active events in annotation/events.json")
     height, width = frame.shape[:2]
     panel_height = min(height, 18 * len(lines) + 8)
     panel_width = min(width, 850)
@@ -928,8 +987,16 @@ def export_packages(root: Path, rendered: Path, store, events: list[dict], bindi
                     clip_preset: str = "veryfast", clip_context_seconds: float = 0.,
                     original_video: bool = False, clip_codec: str = "libx264",
                     target_overlay: bool = False,
-                    reject_same_behavior_target_overlaps: bool = True) -> list[dict]:
-    """Export every event, with bounded FFmpeg concurrency and stable order."""
+                    reject_same_behavior_target_overlaps: bool = True,
+                    top_layer_only: bool = True) -> list[dict]:
+    """Export every event, with bounded FFmpeg concurrency and stable order.
+
+    When ``top_layer_only=True`` (default), lower-layer events are masked out
+    on frames where all participant mice are covered by a higher-layer event
+    (Group > Social > Individual; cross-boundary social events with an
+    uncovered participant survive half-displayed, matching ``full/clip.mp4``),
+    while full 3-layer records remain in ``hierarchical_events.json`` / ``events.json``.
+    """
     _verify_rule_binding(binding, events)
     if type(workers) is not int or workers < 1:
         raise ValueError("clip workers must be a positive integer")
@@ -942,6 +1009,8 @@ def export_packages(root: Path, rendered: Path, store, events: list[dict], bindi
         raise ValueError("original_video must be a boolean")
     if type(target_overlay) is not bool:
         raise ValueError("target_overlay must be a boolean")
+    if type(top_layer_only) is not bool:
+        raise ValueError("top_layer_only must be a boolean")
     if original_video and target_overlay:
         raise ValueError("original_video and target_overlay are mutually exclusive")
     if clip_codec not in ("libx264", "h264_nvenc"):
@@ -979,6 +1048,16 @@ def export_packages(root: Path, rendered: Path, store, events: list[dict], bindi
                 f"overlapping events for same behavior and target mouse IDs: "
                 f"{beh} mouse_ids={mids} ({id_a} vs {id_b})"
             )
+    if top_layer_only and events:
+        from mouse_behavior.behavior.segment_clipping import project_top_layer_clip_segments
+        events, _ = project_top_layer_clip_segments(
+            events,
+            float(info["fps"]),
+            parameters=_duration_parameters(binding),
+            binding=binding,
+            enforce_duration=True,
+            enforce_max_duration=True,
+        )
     capture = cv2.VideoCapture(str(rendered))
     try:
         seek_fps = float(capture.get(cv2.CAP_PROP_FPS))

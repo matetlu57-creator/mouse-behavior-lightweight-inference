@@ -68,9 +68,20 @@ def test_departure_keeps_later_confirmed_members_without_union_of_incompatible_e
     assert tuple(map(int, f.track_ids[:2])) in sets, 'earlier departure remains a candidate'
     assert tuple(map(int, f.track_ids)) in sets, 'later real departure must not be lost to first-success return'
     assert len({(c.target_ids, c.frame_intervals) for c in candidates}) == len(candidates)
-    # A stationary in-origin member may not be copied into a departing subset.
-    f.centers_cm[:, 2, 1] = 1.
+    # Stationary tight-pile Track 2 stays at (0, 1.0): included in full_group with core=(100, 101).
+    f.centers_cm[:, 2, :] = [0.0, 1.0]
     audit.sync(f)
     audit.resync_kinematics(f)
     candidates = group.group_rule_candidates(f, audit.confirmed_params(), (), behaviors=('dispersal',))
-    assert candidates and all(int(f.track_ids[2]) not in c.target_ids for c in candidates)
+    full = [c for c in candidates if c.target_ids == tuple(map(int, f.track_ids))]
+    assert full and all(c.core_mouse_ids == tuple(map(int, f.track_ids[:2])) for c in full)
+    # An out-of-pile stationary bystander (20 cm away from a 3-mouse pile) must stay excluded.
+    f_far = audit.features(300, 4, reference_body_cm=7.918)
+    f_far.centers_cm[:, 0, 0] = -1. - 2. * time
+    f_far.centers_cm[:, 1, 0] = 1. + 2. * time
+    f_far.centers_cm[:, 2, 1] = 1. + .5 * time
+    f_far.centers_cm[:, 3, :] = [0.0, 20.0]
+    audit.sync(f_far)
+    audit.resync_kinematics(f_far)
+    candidates = group.group_rule_candidates(f_far, audit.confirmed_params(), (), behaviors=('dispersal',))
+    assert candidates and all(int(f_far.track_ids[3]) not in c.target_ids for c in candidates)

@@ -8,8 +8,7 @@ param(
     [double]$Fps = 29.329,
     [int]$ExpectedMice = 20,
     [int]$SampleStride = 1,
-    [switch]$RenderVideo,
-    [switch]$ExtractBehaviorClips
+    [switch]$RenderVideo
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,7 +36,6 @@ foreach ($Path in @($Script, $Config, $Video, $YoloCache)) {
 
 New-Item -ItemType Directory -Force -Path $Output | Out-Null
 $RenderOutput = Join-Path $Output "轻量行为推理_渲染.mp4"
-$BehaviorClipsOutput = Join-Path $Output "behavior_clips"
 $AnalysisArguments = @(
     $Script,
     "--video", $Video,
@@ -49,25 +47,12 @@ $AnalysisArguments = @(
     "--sample-stride", $SampleStride
 )
 
-$BehaviorClipArguments = @(
-    $Script,
-    "--video", $Video,
-    "--yolo-cache", $YoloCache,
-    "--output-dir", $Output,
-    "--extract-behavior-clips",
-    "--behavior-level", "all",
-    "--behavior-clip-seconds", "5",
-    "--max-clips-per-behavior", "200",
-    "--behavior-clips-output", $BehaviorClipsOutput
-)
-
 Write-Host "=== Lightweight behavior inference ==="
 Write-Host ("Video: " + $Video)
 Write-Host ("YOLO cache: " + $YoloCache)
 Write-Host ("Output: " + $Output)
 Write-Host ("Sample stride: " + $SampleStride)
 Write-Host ("Render: " + $(if ($RenderVideo) { "enabled" } else { "disabled" }))
-Write-Host ("Behavior clips: " + $(if ($ExtractBehaviorClips) { "enabled" } else { "disabled" }))
 & $Python @AnalysisArguments
 if ($LASTEXITCODE -ne 0) {
     throw ("Lightweight behavior inference failed; exit code: " + $LASTEXITCODE)
@@ -78,14 +63,6 @@ if ($RenderVideo) {
     & $Python $Script --video $Video --yolo-cache $YoloCache --output-dir $Output --render-only --events (Join-Path $Output "lightweight_behavior_events.csv") --render-output $RenderOutput
     if ($LASTEXITCODE -ne 0) {
         throw ("Behavior video rendering failed; exit code: " + $LASTEXITCODE)
-    }
-}
-
-if ($ExtractBehaviorClips) {
-    Write-Host "=== Extracting behavior-specific raw clips ==="
-    & $Python @BehaviorClipArguments
-    if ($LASTEXITCODE -ne 0) {
-        throw ("Behavior clip extraction failed; exit code: " + $LASTEXITCODE)
     }
 }
 

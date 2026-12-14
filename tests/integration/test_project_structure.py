@@ -40,7 +40,7 @@ def test_reusable_modules_live_in_package():
         "_pair_prefilter",
         "_pair_metrics",
         "_extended_individual_and_group_events",
-        "extract_behavior_clips",
+        "render_behavior_video",
     ):
         assert hasattr(lightweight, name), name
 

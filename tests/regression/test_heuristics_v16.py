@@ -257,14 +257,18 @@ def test_dispersal_backfill_preserves_initial_group_but_requires_departure_bound
         9.8975,
     )
     candidates = group_rule_candidates(features, params, ())
-    # V21 admits ID103 from its own observed in-origin boundary;
-    # ID102 remains in the pile and cannot become a departed target.
+    # V21 admits ID103 from its own observed in-origin boundary, and Option 1
+    # keeps stationary tight-pile remainer ID102 in the full dispersal group
+    # while preserving core_mouse_ids strictly for active movers (100, 101, 103).
     assert any(candidate.behavior == "dispersal"
                and candidate.target_ids == (100, 101)
                for candidate in candidates)
     assert any(candidate.behavior == "dispersal"
                and candidate.target_ids == (100, 101, 103) for candidate in candidates)
-    assert not any(candidate.behavior == "dispersal" and 102 in candidate.target_ids
-                   for candidate in candidates)
+    full_cands = [
+        candidate for candidate in candidates
+        if candidate.behavior == "dispersal" and candidate.target_ids == (100, 101, 102, 103)
+    ]
+    assert full_cands and all(candidate.core_mouse_ids == (100, 101, 103) for candidate in full_cands)
 
 

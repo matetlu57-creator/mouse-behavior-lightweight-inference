@@ -145,7 +145,11 @@ def test_neighbor_pair_or_triple_reconnection_cannot_cut_ongoing_departure(tmp_p
     centers[134:139, 0, 0] = [-10.2, -10.2, -9.8, -10.2, -10.2]
     candidates = _departures(tmp_path, _pose_rows(centers))
     assert candidates, "a transient graph edge before5s erased the actual8s departure"
-    assert all(c.target_ids == (100, 101) for c in candidates)
+    if stationary_members == 1:
+        assert {c.target_ids for c in candidates} == {(100, 101), (100, 101, 102)}
+        assert all(c.core_mouse_ids == (100, 101) for c in candidates)
+    else:
+        assert all(c.target_ids == (100, 101) for c in candidates)
     assert all(c.evidence > 7.5 for c in candidates)
 
 
@@ -266,7 +270,8 @@ def test_late_member_admission_uses_first_observation_in_same_origin(tmp_path, f
     if first_seen_far:
         assert not candidates, "entering later cannot reset the original first-observation gate"
     else:
-        assert candidates and all(c.target_ids == (100, 101) for c in candidates)
+        assert candidates and {c.target_ids for c in candidates} == {(100, 101), (100, 101, 102)}
+        assert all(c.core_mouse_ids == (100, 101) for c in candidates)
 
 
 @pytest.mark.parametrize("options", [dict(never_compact=True), dict(departure_seconds=4.)])

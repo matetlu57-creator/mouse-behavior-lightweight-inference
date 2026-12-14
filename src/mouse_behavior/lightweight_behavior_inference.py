@@ -47,7 +47,6 @@ from .utils.timer import Timer
 from .preprocessing.constants import (  # noqa: F401
     BEHAVIOR_NAMES_ZH,
     EXTENDED_BEHAVIORS,
-    FOUR_CLASS_NAMES,
     GROUP_BEHAVIORS,
     INDIVIDUAL_BEHAVIORS,
     KEYPOINTS,
@@ -116,11 +115,7 @@ from .behavior.pair_analysis import (
     _analyze_candidate_pairs,
     _finalize_event_records_in_place,
 )  # noqa: F401
-from .visualization.rendering import (
-    extract_behavior_clips,
-    extract_four_class_clips,
-    render_behavior_video,
-)  # noqa: F401
+from .visualization.rendering import render_behavior_video  # noqa: F401
 from .io.csv import _write_csv  # noqa: F401
 
 LOGGER = logging.getLogger(__name__)
@@ -141,7 +136,6 @@ __all__ = [
     "KP_TAIL",
     "KEYPOINTS",
     "SKELETON_EDGES",
-    "FOUR_CLASS_NAMES",
     "_finite_point",
     "_unit",
     "_cosine",
@@ -178,8 +172,6 @@ __all__ = [
     "_analyze_candidate_pairs",
     "_finalize_event_records_in_place",
     "render_behavior_video",
-    "extract_four_class_clips",
-    "extract_behavior_clips",
     "_write_csv",
     "_rolling_corr",
     "_rolling_sum",
@@ -755,70 +747,6 @@ def main() -> int:
         help="渲染中文标签使用的字体文件；默认自动寻找系统中文字体。",
     )
     parser.add_argument(
-        "--extract-four-class-clips",
-        action="store_true",
-        help="兼容旧接口：只从已有事件 CSV 裁剪四类原始视频，不生成渲染视频。",
-    )
-    parser.add_argument(
-        "--extract-behavior-clips",
-        action="store_true",
-        help="按 lightweight_behavior_events.csv 中的行为名称分别裁剪原始视频。",
-    )
-    parser.add_argument(
-        "--behaviors",
-        nargs="+",
-        default=None,
-        help="行为切片名称；默认输出事件 CSV 中出现的全部行为。",
-    )
-    parser.add_argument(
-        "--behavior-level",
-        choices=("all", "weak", "strong"),
-        default="all",
-        help="行为切片保留的 candidate_level；默认 all，也包含扩展 ethogram 行。",
-    )
-    parser.add_argument(
-        "--behavior-clips-output",
-        type=Path,
-        default=None,
-        help="按行为切片的输出目录；默认 output-dir/behavior_clips。",
-    )
-    parser.add_argument(
-        "--behavior-clip-seconds",
-        type=float,
-        default=5.0,
-        help="每个行为切片的长度，默认 5 秒。",
-    )
-    parser.add_argument(
-        "--max-clips-per-behavior",
-        type=int,
-        default=None,
-        help="每种行为最多输出的片段数；默认不限制（输出全部行为片段）。",
-    )
-    parser.add_argument(
-        "--clip-level",
-        choices=("weak", "strong"),
-        default="strong",
-        help="四类裁剪使用 weak 或 strong 事件层，默认 strong。",
-    )
-    parser.add_argument(
-        "--clips-output",
-        type=Path,
-        default=None,
-        help="四类视频输出目录；默认 output-dir/四类视频。",
-    )
-    parser.add_argument(
-        "--clip-seconds",
-        type=float,
-        default=5.0,
-        help="每个原始视频片段的长度，默认 5 秒。",
-    )
-    parser.add_argument(
-        "--max-clips-per-class",
-        type=int,
-        default=None,
-        help="每类最多输出的片段数；默认不限制（输出全部行为片段）。",
-    )
-    parser.add_argument(
         "--log-level",
         choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
         default="INFO",
@@ -843,43 +771,6 @@ def main() -> int:
             identity_map_path=args.identity_map,
         )
         LOGGER.info("render_output=%s", render_output)
-        return 0
-
-    if args.extract_behavior_clips:
-        events_path = args.events or (args.output_dir / "lightweight_behavior_events.csv")
-        clips_output = args.behavior_clips_output or (args.output_dir / "behavior_clips")
-        extract_behavior_clips(
-            args.video,
-            events_path,
-            clips_output,
-            behavior_names=args.behaviors,
-            event_level=args.behavior_level,
-            clip_seconds=max(float(args.behavior_clip_seconds), 0.1),
-            max_clips_per_behavior=(
-                max(int(args.max_clips_per_behavior), 1)
-                if args.max_clips_per_behavior is not None
-                else None
-            ),
-        )
-        LOGGER.info("behavior_clips_output=%s", clips_output)
-        return 0
-
-    if args.extract_four_class_clips:
-        events_path = args.events or (args.output_dir / "lightweight_behavior_events.csv")
-        clips_output = args.clips_output or (args.output_dir / "四类视频")
-        extract_four_class_clips(
-            args.video,
-            events_path,
-            clips_output,
-            expected_level=args.clip_level,
-            clip_seconds=max(float(args.clip_seconds), 0.1),
-            max_clips_per_class=(
-                max(int(args.max_clips_per_class), 1)
-                if args.max_clips_per_class is not None
-                else None
-            ),
-        )
-        LOGGER.info("clips_output=%s", clips_output)
         return 0
 
     if args.config is None or args.fps is None:

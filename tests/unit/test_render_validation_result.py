@@ -272,7 +272,7 @@ def test_auxiliary_isolation_does_not_replace_target_locomotion_behavior() -> No
     )
 
 
-def test_social_event_remains_visible_with_group_context_for_shared_members() -> None:
+def test_group_overlay_supersedes_lower_social_for_shared_members_while_keeping_selected() -> None:
     social = {
         "behavior": "nose_head_contact",
         "event_scope": "pair",
@@ -294,14 +294,15 @@ def test_social_event_remains_visible_with_group_context_for_shared_members() ->
     overlays = build_mouse_overlays(selected, layer, [5, 6, 7])
 
     assert layer == "social_group"
-    assert "群体：社会聚集" in overlays[5].text
-    assert "群体：社会聚集" in overlays[6].text
-    assert "社交：鼻头接触" in overlays[5].text
-    assert "社交：鼻头接触" in overlays[6].text
+    assert {event["behavior"] for event in selected} == {"social_clustering", "nose_head_contact"}
+    assert overlays[5].text == "ID 05｜群体：社会聚集"
+    assert overlays[6].text == "ID 06｜群体：社会聚集"
+    assert "社交：鼻头接触" not in overlays[5].text
+    assert "社交：鼻头接触" not in overlays[6].text
     assert "社会聚集" in overlays[7].text
 
 
-def test_group_social_and_individual_behavior_are_all_shown_for_same_mouse() -> None:
+def test_group_overlay_displays_only_top_layer_when_three_layers_cooccur_for_same_mouse() -> None:
     events = [
         {
             "behavior": "huddle",
@@ -335,9 +336,12 @@ def test_group_social_and_individual_behavior_are_all_shown_for_same_mouse() -> 
     overlays = build_mouse_overlays(selected, layer, [5, 6, 7])
 
     assert layer == "mixed"
-    assert "群体：扎堆" in overlays[5].text
-    assert "社交：主动接近" in overlays[5].text
-    assert "个体：静止" in overlays[5].text
+    assert {event["behavior"] for event in selected} == {"huddle", "approach", "stationary"}
+    assert overlays[5].text == "ID 05｜群体：扎堆"
+    assert "社交：主动接近" not in overlays[5].text
+    assert "个体：静止" not in overlays[5].text
+    assert overlays[6].text == "ID 06｜群体：扎堆"
+    assert overlays[7].text == "ID 07｜群体：扎堆"
 
 
 def test_group_overlay_uses_documented_huddling_first_priority() -> None:

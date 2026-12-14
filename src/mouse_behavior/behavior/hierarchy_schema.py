@@ -58,6 +58,10 @@ GROUP_BEHAVIORS: frozenset[str] = frozenset(GROUP_PRIORITY_ORDER)
 COLLECTIVE_GROUP_BEHAVIORS: frozenset[str] = frozenset(
     {"huddle", "social_clustering", "dispersal", "group_locomotion"}
 )
+DYNAMIC_COLLECTIVE_GROUP_BEHAVIORS: frozenset[str] = frozenset(
+    {"social_clustering", "dispersal", "group_locomotion"}
+)
+DYNAMIC_COLLECTIVE_OVER_ISOLATION_MIN_SCORE_RATIO: float = 0.40
 SOCIAL_BEHAVIORS: frozenset[str] = frozenset(SOCIAL_PRIORITY_ORDER)
 DIRECTED_SOCIAL_BEHAVIORS: frozenset[str] = frozenset(
     {"attack", "chase", "nose_head_contact", "nose_tail_contact", "approach"}
@@ -130,11 +134,13 @@ _ALIAS_MAP: dict[str, str] = {
     "chasing": "chase",
     "追逐": "chase",
     "nose_head_contact": "nose_head_contact",
+    "nose_head": "nose_head_contact",
     "head_contact": "nose_head_contact",
     "snout_head_contact": "nose_head_contact",
     "鼻头接触": "nose_head_contact",
     "嗅闻头部": "nose_head_contact",
     "nose_tail_contact": "nose_tail_contact",
+    "nose_tail": "nose_tail_contact",
     "tail_contact": "nose_tail_contact",
     "snout_rear_contact": "nose_tail_contact",
     "snout_tail_contact": "nose_tail_contact",
@@ -149,6 +155,7 @@ _ALIAS_MAP: dict[str, str] = {
     "理毛": "grooming",
     "rearing": "rearing",
     "站立": "rearing",
+    "站立攀爬": "rearing",
     "爬墙": "rearing",
     "moving": "moving",
     "locomotion": "moving",

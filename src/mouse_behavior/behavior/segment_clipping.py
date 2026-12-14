@@ -16,8 +16,18 @@ from __future__ import annotations
 import copy
 import math
 from collections.abc import Mapping, Sequence
+from numbers import Integral, Real
 from typing import Any
 
+from mouse_behavior.behavior.duration_policy import qualify_event_duration
+from mouse_behavior.behavior.hierarchy_schema import (
+    INTRA_LAYER_PRIORITY_RANK,
+    LAYER_GROUP,
+    LAYER_INDIVIDUAL,
+    LAYER_SOCIAL,
+    behavior_layer,
+    canonicalize_hierarchy_behavior,
+)
 from mouse_behavior.behavior.segment_clipping_common import (
     InMemoryTrackStore,
     MIN_CLIP_DURATION_S_BY_BEHAVIOR,
@@ -69,6 +79,7 @@ __all__ = [
     "min_clip_duration_policy_for_behavior",
     "min_clip_duration_s_for_behavior",
     "min_participants_for_behavior",
+    "project_top_layer_clip_segments",
     "qualify_clip_duration",
     "refine_approach_segments",
     "refine_attack_segments",
@@ -343,6 +354,516 @@ def _segment_priority_key(
     )
 
 
+def _merge_half_open_intervals(
+    intervals: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    ordered = sorted((int(s), int(e)) for s, e in intervals if int(s) < int(e))
+    if not ordered:
+        return []
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for bs, be in ordered[1:]:
+        ps, pe = merged[-1]
+        if bs <= pe:
+            merged[-1] = (ps, max(pe, be))
+        else:
+            merged.append((bs, be))
+    return merged
+
+
+def _intersect_two_half_open_interval_lists(
+    left: Sequence[tuple[int, int]],
+    right: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    i = 0
+    j = 0
+    while i < len(left) and j < len(right):
+        a0, a1 = left[i]
+        b0, b1 = right[j]
+        s = max(a0, b0)
+        e = min(a1, b1)
+        if s < e:
+            out.append((s, e))
+        if a1 <= b1:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def _intersect_half_open_interval_lists(
+    interval_lists: Sequence[Sequence[tuple[int, int]]],
+) -> list[tuple[int, int]]:
+    if not interval_lists:
+        return []
+    current = _merge_half_open_intervals(interval_lists[0])
+    if not current:
+        return []
+    for raw in interval_lists[1:]:
+        nxt = _merge_half_open_intervals(raw)
+        if not nxt:
+            return []
+        current = _intersect_two_half_open_interval_lists(current, nxt)
+        if not current:
+            return []
+    return current
+
+
+def _subtract_half_open_intervals(
+    start: int,
+    end: int,
+    blocked: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Return half-open sub-intervals of ``[start, end)`` uncovered by ``blocked``."""
+    if end <= start:
+        return []
+    if not blocked:
+        return [(start, end)]
+    clipped = sorted(
+        (max(start, int(bs)), min(end, int(be)))
+        for bs, be in blocked
+        if int(bs) < int(be) and int(be) > start and int(bs) < end
+    )
+    if not clipped:
+        return [(start, end)]
+    merged: list[tuple[int, int]] = [clipped[0]]
+    for bs, be in clipped[1:]:
+        ps, pe = merged[-1]
+        if bs <= pe:
+            merged[-1] = (ps, max(pe, be))
+        else:
+            merged.append((bs, be))
+    out: list[tuple[int, int]] = []
+    cursor = start
+    for bs, be in merged:
+        if bs > cursor:
+            out.append((cursor, bs))
+        cursor = max(cursor, be)
+    if cursor < end:
+        out.append((cursor, end))
+    return out
+
+
+def _projection_participant_ids(event: Mapping[str, Any]) -> list[int]:
+    ids = event_participant_ids(event)
+    if ids:
+        return ids
+    seen: set[int] = set()
+    for field in ("member_ids", "member_ids_at_peak"):
+        raw = event.get(field)
+        if isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                if not isinstance(item, bool):
+                    seen.add(int(item))
+    for field in ("actor_id", "target_id"):
+        val = event.get(field)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            seen.add(val)
+    return sorted(seen)
+
+
+def _projection_event_score(event: Mapping[str, Any]) -> float:
+    for key in ("score", "peak_score", "mean_score", "evidence_confidence", "confidence"):
+        if key not in event:
+            continue
+        raw = event.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value):
+            return value
+    return 0.0
+
+
+def _validate_projection_bounds(event: Mapping[str, Any]) -> tuple[int, int]:
+    start = event.get("start_frame")
+    end = event.get("end_frame")
+    if (
+        isinstance(start, bool)
+        or isinstance(end, bool)
+        or not isinstance(start, Integral)
+        or not isinstance(end, Integral)
+        or not 0 <= int(start) < int(end)
+    ):
+        raise ValueError(
+            f"event bounds must be nonnegative half-open integer frame indices: "
+            f"start_frame={start!r}, end_frame={end!r} (event_id={event.get('event_id')!r})"
+        )
+    return int(start), int(end)
+
+
+def _has_nonempty_intervals(event: Mapping[str, Any], key: str) -> bool:
+    raw = event.get(key)
+    return isinstance(raw, list) and len(raw) > 0
+
+
+def _fragment_preserves_evidence(
+    frag: Mapping[str, Any],
+    *,
+    had_observed_intervals: bool,
+    had_support_intervals: bool,
+) -> bool:
+    if had_observed_intervals and int(frag.get("observed_all_participants_frame_count", 0)) <= 0:
+        return False
+    if had_support_intervals and int(frag.get("canonical_support_frame_count", 0)) <= 0:
+        return False
+    return True
+
+
+def _clip_projected_fragment(
+    event: Mapping[str, Any],
+    new_start: int,
+    new_end: int,
+    fps: float,
+    seen_event_ids: set[str],
+) -> dict[str, Any]:
+    old_start, old_end = int(event["start_frame"]), int(event["end_frame"])
+    frag = update_segment_bounds(event, new_start, new_end, fps, suffix="top_layer")
+    # Clip any remaining event-local *_frame_intervals (e.g. role_unknown_frame_intervals,
+    # measured_frame_intervals) while leaving parent provenance intervals intact.
+    already_clipped = {
+        "canonical_support_frame_intervals",
+        "observed_all_participants_frame_intervals",
+        "role_support_frame_intervals",
+        "parent_candidate_frame_intervals",
+    }
+    for key, value in list(frag.items()):
+        if key.endswith("_frame_intervals") and key not in already_clipped and isinstance(value, list):
+            clipped = []
+            for interval in value:
+                if not isinstance(interval, (list, tuple)) or len(interval) != 2:
+                    continue
+                a, b = int(interval[0]), int(interval[1])
+                ca, cb = max(int(new_start), a), min(int(new_end), b)
+                if ca < cb:
+                    clipped.append([ca, cb])
+            frag[key] = clipped
+            count_key = key.replace("_intervals", "_count")
+            if count_key in frag:
+                frag[count_key] = int(sum(b - a for a, b in clipped))
+    status = frag.get("process_boundary_status")
+    if isinstance(status, dict):
+        if new_start != old_start:
+            if "starts_at_source_boundary" in status:
+                status["starts_at_source_boundary"] = int(new_start) == 0
+            status["start_trimmed_by_top_layer"] = True
+        if new_end != old_end:
+            if "ends_at_source_boundary" in status:
+                status["ends_at_source_boundary"] = False
+            status["end_trimmed_by_top_layer"] = True
+        status["top_layer_projected"] = True
+    base_id = str(frag.get("event_id") or "")
+    candidate_id = base_id
+    disambig = 1
+    while candidate_id in seen_event_ids:
+        candidate_id = f"{base_id}_{disambig}"
+        disambig += 1
+    frag["event_id"] = candidate_id
+    seen_event_ids.add(candidate_id)
+    return frag
+
+
+def project_top_layer_clip_segments(
+    events: Sequence[Mapping[str, Any]],
+    fps: float,
+    *,
+    parameters: HeuristicParameters | None = None,
+    binding: Mapping[str, Any] | None = None,
+    enforce_duration: bool = True,
+    enforce_max_duration: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Project 3-layer behavior events into top-layer-only presentation clip segments.
+
+    Strict top-down masking per participant mouse aligned 1:1 with ``hierarchy_schema.py``
+    and per-mouse top-layer rendering in ``draw_overlay`` / ``overlay.py``:
+      - An event is masked on a frame **if and only if every participant mouse
+        in the event is covered on that frame** by a higher-layer or strictly
+        higher intra-layer priority event (equivalently, an event survives on
+        every frame where at least one participant displays it as top layer).
+      - Layer 1 (group) events are arbitrated in intra-layer priority order
+        and mask covered frames for their member mice.
+      - Layer 2 (social) events have any frames where *every* participant mouse
+        is covered by Layer 1 (group) or a strictly higher-priority Layer 2
+        (social) event subtracted; cross-boundary social events (where one
+        participant is in Group and another is outside Group) remain
+        half-displayed for the uncovered participant and mask that participant's
+        Layer 3 individual clips.
+      - Layer 3 (individual) events have any frames covered by Layer 1 group,
+        surviving Layer 2 social, or strictly higher-priority Layer 3
+        individual events subtracted; surviving residual pieces that meet
+        standalone duration qualification and preserve measured evidence are
+        retained.
+      - Non-canonical review events (``behavior_layer(...) is None``) pass through
+        unchanged.
+
+    Underlying full 3-layer events in ``hierarchical_events.json`` / ``events.json``
+    are never mutated; this projection operates strictly on deep copies for
+    clip presentation/export.
+    """
+    if isinstance(fps, bool) or not isinstance(fps, Real) or not math.isfinite(float(fps)) or float(fps) <= 0.0:
+        raise ValueError("fps must be finite and positive")
+    fps_val = float(fps)
+    eff_params = _resolve_parameters(binding, parameters)
+    use_calibrated_clip = (
+        binding is None
+        or (isinstance(binding, Mapping) and binding.get("clipping_duration_policy") == "calibrated_clip_v1")
+    )
+
+    def _duration_qualifies(ev: Mapping[str, Any]) -> bool:
+        if not enforce_duration:
+            return True
+        if use_calibrated_clip:
+            return bool(
+                qualify_clip_duration(
+                    ev,
+                    fps_val,
+                    parameters=eff_params,
+                    enforce_max_duration=enforce_max_duration,
+                )["ok"]
+            )
+        return bool(qualify_event_duration(ev, fps_val, parameters=eff_params)["ok"])
+
+    indexed: list[tuple[int, dict[str, Any], str | None, str]] = []
+    seen_event_ids: set[str] = set()
+    for idx, raw in enumerate(events):
+        ev = copy.deepcopy(dict(raw))
+        beh_raw = str(ev.get("canonical_behavior") or ev.get("behavior") or "")
+        can_beh = canonicalize_hierarchy_behavior(beh_raw)
+        layer = behavior_layer(can_beh)
+        if layer is not None:
+            _validate_projection_bounds(ev)
+        if ev.get("event_id"):
+            seen_event_ids.add(str(ev["event_id"]))
+        indexed.append((idx, ev, layer, can_beh))
+
+    def _intra_sort_key(item: tuple[int, dict[str, Any], str | None, str]) -> tuple[int, float, int, int, int]:
+        idx, ev, _, can_beh = item
+        s, e = int(ev["start_frame"]), int(ev["end_frame"])
+        return (
+            INTRA_LAYER_PRIORITY_RANK.get(can_beh, 99),
+            -_projection_event_score(ev),
+            -(e - s),
+            s,
+            idx,
+        )
+
+    projected_by_index: dict[int, list[dict[str, Any]]] = {idx: [] for idx in range(len(indexed))}
+    group_covered: dict[int, list[tuple[int, int]]] = {}
+    social_covered: dict[int, list[tuple[int, int]]] = {}
+    individual_covered: dict[int, list[tuple[int, int]]] = {}
+
+    audit: dict[str, Any] = {
+        "enabled": True,
+        "input_count": len(indexed),
+        "output_count": 0,
+        "retained_group": 0,
+        "retained_social": 0,
+        "retained_cross_boundary_social": 0,
+        "retained_individual": 0,
+        "passthrough_non_canonical": 0,
+        "suppressed_events": 0,
+        "suppressed_social_by_group": 0,
+        "trimmed_or_split_social_by_group": 0,
+        "suppressed_individual_by_upper": 0,
+        "trimmed_or_split_individual_by_upper": 0,
+        "suppressed_intra_layer": 0,
+        "trimmed_or_split_intra_layer": 0,
+        "dropped_short_residuals_after_projection": 0,
+        "dropped_unsupported_residuals_after_projection": 0,
+    }
+
+    # Pass 0: Non-canonical passthrough.
+    for idx, ev, layer, _ in indexed:
+        if layer is None:
+            projected_by_index[idx].append(ev)
+            audit["passthrough_non_canonical"] += 1
+
+    # Pass 1: Layer 1 (group) — higher-priority group behaviors mask lower-priority group behaviors
+    # per mouse (strictly higher rank only, so explicit same-behavior overlap settings are honored).
+    group_by_rank: dict[int, list[tuple[int, dict[str, Any], str | None, str]]] = {}
+    for item in indexed:
+        if item[2] == LAYER_GROUP:
+            group_by_rank.setdefault(INTRA_LAYER_PRIORITY_RANK.get(item[3], 99), []).append(item)
+    for rank in sorted(group_by_rank):
+        rank_claims: list[tuple[list[int], int, int]] = []
+        for idx, ev, _, _ in sorted(group_by_rank[rank], key=_intra_sort_key):
+            s, e = int(ev["start_frame"]), int(ev["end_frame"])
+            mids = _projection_participant_ids(ev)
+            blocked = (
+                _intersect_half_open_interval_lists([group_covered.get(mid, ()) for mid in mids])
+                if mids
+                else []
+            )
+            pieces = _subtract_half_open_intervals(s, e, blocked)
+            if not pieces:
+                audit["suppressed_intra_layer"] += 1
+                audit["suppressed_events"] += 1
+                continue
+            if pieces == [(s, e)]:
+                projected_by_index[idx].append(ev)
+                rank_claims.append((mids, s, e))
+                audit["retained_group"] += 1
+                continue
+            audit["trimmed_or_split_intra_layer"] += 1
+            had_obs = _has_nonempty_intervals(ev, "observed_all_participants_frame_intervals")
+            had_sup = _has_nonempty_intervals(ev, "canonical_support_frame_intervals")
+            kept_any = False
+            for ps, pe in pieces:
+                frag = _clip_projected_fragment(ev, ps, pe, fps_val, seen_event_ids)
+                if not _fragment_preserves_evidence(frag, had_observed_intervals=had_obs, had_support_intervals=had_sup):
+                    audit["dropped_unsupported_residuals_after_projection"] += 1
+                    continue
+                if _duration_qualifies(frag):
+                    projected_by_index[idx].append(frag)
+                    rank_claims.append((mids, ps, pe))
+                    audit["retained_group"] += 1
+                    kept_any = True
+                else:
+                    audit["dropped_short_residuals_after_projection"] += 1
+            if not kept_any:
+                audit["suppressed_events"] += 1
+        for mids, cs, ce in rank_claims:
+            for mid in mids:
+                group_covered.setdefault(mid, []).append((cs, ce))
+
+    # Pass 2: Layer 2 (social) masked only on frames where ALL participant mice
+    # are covered by Layer 1 (group) or strictly higher-priority Layer 2 (social)
+    # events (aligned 1:1 with per-mouse top-layer rendering / half-display).
+    def _is_cross_boundary_social(mids: Sequence[int], cs: int, ce: int) -> bool:
+        return bool(mids) and any(
+            any(bs < ce and be > cs for bs, be in group_covered.get(mid, ()))
+            for mid in mids
+        )
+
+    social_by_rank: dict[int, list[tuple[int, dict[str, Any], str | None, str]]] = {}
+    for item in indexed:
+        if item[2] == LAYER_SOCIAL:
+            social_by_rank.setdefault(INTRA_LAYER_PRIORITY_RANK.get(item[3], 99), []).append(item)
+    for rank in sorted(social_by_rank):
+        rank_claims_social: list[tuple[list[int], int, int]] = []
+        for idx, ev, _, _ in sorted(social_by_rank[rank], key=_intra_sort_key):
+            s, e = int(ev["start_frame"]), int(ev["end_frame"])
+            mids = _projection_participant_ids(ev)
+            group_blocked = (
+                _intersect_half_open_interval_lists([group_covered.get(mid, ()) for mid in mids])
+                if mids
+                else []
+            )
+            blocked = (
+                _intersect_half_open_interval_lists(
+                    [(*group_covered.get(mid, ()), *social_covered.get(mid, ())) for mid in mids]
+                )
+                if mids
+                else []
+            )
+            pieces = _subtract_half_open_intervals(s, e, blocked)
+            group_overlaps = any(bs < e and be > s for bs, be in group_blocked)
+            if not pieces:
+                if group_overlaps:
+                    audit["suppressed_social_by_group"] += 1
+                else:
+                    audit["suppressed_intra_layer"] += 1
+                audit["suppressed_events"] += 1
+                continue
+            if pieces == [(s, e)]:
+                projected_by_index[idx].append(ev)
+                rank_claims_social.append((mids, s, e))
+                audit["retained_social"] += 1
+                if _is_cross_boundary_social(mids, s, e):
+                    audit["retained_cross_boundary_social"] += 1
+                continue
+            if group_overlaps:
+                audit["trimmed_or_split_social_by_group"] += 1
+            else:
+                audit["trimmed_or_split_intra_layer"] += 1
+            had_obs = _has_nonempty_intervals(ev, "observed_all_participants_frame_intervals")
+            had_sup = _has_nonempty_intervals(ev, "canonical_support_frame_intervals")
+            kept_any = False
+            for ps, pe in pieces:
+                frag = _clip_projected_fragment(ev, ps, pe, fps_val, seen_event_ids)
+                if not _fragment_preserves_evidence(frag, had_observed_intervals=had_obs, had_support_intervals=had_sup):
+                    audit["dropped_unsupported_residuals_after_projection"] += 1
+                    continue
+                if _duration_qualifies(frag):
+                    projected_by_index[idx].append(frag)
+                    rank_claims_social.append((mids, ps, pe))
+                    audit["retained_social"] += 1
+                    if _is_cross_boundary_social(mids, ps, pe):
+                        audit["retained_cross_boundary_social"] += 1
+                    kept_any = True
+                else:
+                    audit["dropped_short_residuals_after_projection"] += 1
+            if not kept_any:
+                audit["suppressed_events"] += 1
+        for mids, cs, ce in rank_claims_social:
+            for mid in mids:
+                social_covered.setdefault(mid, []).append((cs, ce))
+
+    # Pass 3: Layer 3 (individual) masked by Layer 1 (group) + surviving Layer 2 (social)
+    # + strictly higher-priority Layer 3 individual behaviors per mouse.
+    individual_by_rank: dict[int, list[tuple[int, dict[str, Any], str | None, str]]] = {}
+    for item in indexed:
+        if item[2] == LAYER_INDIVIDUAL:
+            individual_by_rank.setdefault(INTRA_LAYER_PRIORITY_RANK.get(item[3], 99), []).append(item)
+    for rank in sorted(individual_by_rank):
+        rank_claims_ind: list[tuple[list[int], int, int]] = []
+        for idx, ev, _, _ in sorted(individual_by_rank[rank], key=_intra_sort_key):
+            s, e = int(ev["start_frame"]), int(ev["end_frame"])
+            mids = _projection_participant_ids(ev)
+            upper_blocked = [
+                iv
+                for mid in mids
+                for iv in (*group_covered.get(mid, ()), *social_covered.get(mid, ()))
+            ]
+            intra_blocked = [iv for mid in mids for iv in individual_covered.get(mid, ())]
+            blocked = [*upper_blocked, *intra_blocked]
+            pieces = _subtract_half_open_intervals(s, e, blocked)
+            upper_overlaps = any(bs < e and be > s for bs, be in upper_blocked)
+            if not pieces:
+                if upper_overlaps:
+                    audit["suppressed_individual_by_upper"] += 1
+                else:
+                    audit["suppressed_intra_layer"] += 1
+                audit["suppressed_events"] += 1
+                continue
+            if pieces == [(s, e)]:
+                projected_by_index[idx].append(ev)
+                rank_claims_ind.append((mids, s, e))
+                audit["retained_individual"] += 1
+                continue
+            if upper_overlaps:
+                audit["trimmed_or_split_individual_by_upper"] += 1
+            else:
+                audit["trimmed_or_split_intra_layer"] += 1
+            had_obs = _has_nonempty_intervals(ev, "observed_all_participants_frame_intervals")
+            had_sup = _has_nonempty_intervals(ev, "canonical_support_frame_intervals")
+            kept_any = False
+            for ps, pe in pieces:
+                frag = _clip_projected_fragment(ev, ps, pe, fps_val, seen_event_ids)
+                if not _fragment_preserves_evidence(frag, had_observed_intervals=had_obs, had_support_intervals=had_sup):
+                    audit["dropped_unsupported_residuals_after_projection"] += 1
+                    continue
+                if _duration_qualifies(frag):
+                    projected_by_index[idx].append(frag)
+                    rank_claims_ind.append((mids, ps, pe))
+                    audit["retained_individual"] += 1
+                    kept_any = True
+                else:
+                    audit["dropped_short_residuals_after_projection"] += 1
+            if not kept_any:
+                audit["suppressed_events"] += 1
+        for mids, cs, ce in rank_claims_ind:
+            for mid in mids:
+                individual_covered.setdefault(mid, []).append((cs, ce))
+
+    output = [ev for idx in range(len(indexed)) for ev in projected_by_index[idx]]
+    audit["output_count"] = len(output)
+    return output, audit
+
+
 def select_behavior_segments(
     events: Sequence[Mapping[str, Any]],
     store: Any = None,
@@ -355,6 +876,7 @@ def select_behavior_segments(
     strict_non_overlapping_same_ids: bool = True,
     strict_non_overlapping_shared_mouse: bool = True,
     time_bucket_seconds: float | None = None,
+    top_layer_only: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Select and deduplicate behavior segments without any default output count limit.
 
@@ -394,6 +916,8 @@ def select_behavior_segments(
         raise ValueError("max_per_behavior must be None or a positive integer")
     if time_bucket_seconds is not None and (not math.isfinite(time_bucket_seconds) or time_bucket_seconds <= 0):
         raise ValueError("time_bucket_seconds must be None or a positive finite number")
+    if type(top_layer_only) is not bool:
+        raise ValueError("top_layer_only must be a boolean")
 
     fps = _resolve_fps(binding)
     video_info = _resolve_video_info(binding)
@@ -499,6 +1023,21 @@ def select_behavior_segments(
             counts_by_behavior[c_key] = counts_by_behavior.get(c_key, 0) + 1
         selected_all.extend(chosen)
 
+    top_layer_audit: dict[str, Any] | None = None
+    if top_layer_only:
+        selected_all, top_layer_audit = project_top_layer_clip_segments(
+            selected_all,
+            fps,
+            parameters=params,
+            binding=binding,
+            enforce_duration=True,
+            enforce_max_duration=True,
+        )
+        counts_by_behavior = {}
+        for ev in selected_all:
+            c_key = str(ev.get("canonical_behavior") or ev.get("behavior") or "")
+            counts_by_behavior[c_key] = counts_by_behavior.get(c_key, 0) + 1
+
     selected_all.sort(
         key=lambda ev: (
             int(ev["start_frame"]),
@@ -507,11 +1046,13 @@ def select_behavior_segments(
             str(ev.get("event_id", "")),
         )
     )
-    summary = {
+    summary: dict[str, Any] = {
         "total_input_events": len(events),
         "total_selected_events": len(selected_all),
         "max_per_behavior": max_per_behavior,
         "counts_by_behavior": counts_by_behavior,
         "rejected_counts": rejected_counts,
     }
+    if top_layer_audit is not None:
+        summary["top_layer_projection"] = top_layer_audit
     return selected_all, summary

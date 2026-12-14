@@ -405,3 +405,54 @@ def test_group_locomotion_neighbor_gate_lagged_corridor_and_dispersal_remainer()
     occ_cand = next((c for c in dp_cands if c.target_ids == ids_dp[:4]), None)
     assert occ_cand is not None, "Partially occluded (<60% visible) departing origin member must be recovered"
     assert occ_cand.core_mouse_ids == ids_dp[:3]
+
+    # 4) Un-occluded bottom-of-pile stationary remainer (larger ID=103 under mover 100 for 2.2s)
+    #    joins full_group (100..103) and beats 3-mouse subset (100..102), while 6-frame ghost & distant mouse stay out.
+    from mouse_behavior.behavior.hierarchy_assembler import assemble_hierarchical_output
+    from mouse_behavior.behavior.hierarchy_schema import LAYER_GROUP
+    from mouse_behavior.evaluation.blind_top1 import select_top1
+
+    f_rem = audit.features(240, 6)
+    ramp_r = np.maximum(0.0, (np.arange(240) - 20) / f_rem.fps)
+    f_rem.centers_cm[:, 0] = [-1.5, 0.0]
+    f_rem.centers_cm[:, 1] = [1.5, 0.0]
+    f_rem.centers_cm[:, 2] = [0.0, 2.0]
+    f_rem.centers_cm[:, 3] = [-1.4, 0.1]  # stationary remainer right under mouse 0 (0.14 cm)
+    f_rem.centers_cm[:, 4] = [0.0, 0.5]
+    f_rem.centers_cm[:, 5] = [45.0, 45.0]  # distant bystander
+    f_rem.centers_cm[:, 0, 0] -= 6.5 * ramp_r
+    f_rem.centers_cm[:, 1, 0] += 6.5 * ramp_r
+    f_rem.centers_cm[:, 2, 1] += 6.5 * ramp_r
+    f_rem.valid[:66, 3] = False  # un-occluded at 2.2s (> 1.5s max_late_origin) when mouse 0 moves off
+    f_rem.valid[:, 4] = False
+    f_rem.valid[10:16, 4] = True  # brief 6-frame ghost fragment
+    _sync_features(f_rem)
+    ids_r = tuple(map(int, f_rem.track_ids))
+    cands_rem = group.group_rule_candidates(f_rem, p, (), behaviors=("dispersal",))
+    sets_rem = {c.target_ids for c in cands_rem}
+    assert ids_r[:4] in sets_rem, f"Un-occluded stationary remainer {ids_r[3]} must join full_group, got {sets_rem}"
+    assert not any(ids_r[4] in s or ids_r[5] in s for s in sets_rem)
+    full_rem = next(c for c in cands_rem if c.target_ids == ids_r[:4])
+    assert full_rem.core_mouse_ids == ids_r[:3]
+    assert select_layer_top1(cands_rem, LAYER_GROUP).target_ids == ids_r[:4]
+    assert select_top1(cands_rem).target_ids == ids_r[:4]
+
+    raw_hier = [
+        {
+            "canonical_behavior": c.behavior,
+            "mouse_ids": list(c.target_ids),
+            "start_frame": int(c.frame_intervals[0][0]),
+            "end_frame": int(c.frame_intervals[-1][1]),
+            "score": float(c.evidence),
+            "cohesion": c.cohesion,
+            "core_mouse_ids": list(c.core_mouse_ids or ()),
+        }
+        for c in cands_rem
+        if c.frame_intervals
+    ]
+    hout = assemble_hierarchical_output(raw_hier, fps=f_rem.fps, total_frames=240)
+    assert len(hout.group_events) == 1
+    assert hout.group_events[0].mouse_ids == ids_r[:4]
+    assert hout.group_events[0].core_mouse_ids == ids_r[:3]
+    assert hout.group_events[0].peripheral_mouse_ids == (ids_r[3],)
+    assert hout.select_layer_blind_top1(LAYER_GROUP).mouse_ids == ids_r[:4]

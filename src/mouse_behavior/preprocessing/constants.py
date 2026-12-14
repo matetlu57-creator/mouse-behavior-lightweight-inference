@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from mouse_behavior.behavior.hierarchy_schema import (
+    ALL_HIERARCHY_CANONICAL_BEHAVIORS,
+    INTRA_LAYER_PRIORITY_RANK,
+)
+
 PROJECT_NAME = "mouse-behavior-lightweight-inference"
 
 SOCIAL_BEHAVIORS = (
@@ -31,34 +36,19 @@ BEHAVIOR_LAYERS = {
     "group": GROUP_BEHAVIORS,
 }
 BEHAVIOR_LAYER_ORDER = ("individual", "social", "group")
-# Rendering consumes these only within a layer. Category priority is applied
-# separately so a group event never destroys co-occurring lower-layer output.
+# Authoritative intra-layer display priority derived from hierarchy_schema.py
+# (higher score = higher priority within its layer).
+# Group: Huddling > Social clustering > Dispersal > Group locomotion > Isolation
+# Social: Attack > Chasing > Snout-head_contact > Snout-rear_contact > Approach > Together
+# Individual: Grooming > Rearing > Moving > Static
 BEHAVIOR_DISPLAY_PRIORITY = {
-    # The user's explicit within-group order.
-    "huddle": 115,
-    "social_clustering": 110,
-    "dispersal": 105,
-    "group_locomotion": 100,
-    "isolation": 95,
-    # Social order is a display order; train-calibrated Top-1 scoring is free
-    # to prefer a more specific event such as Attack over Approach.
-    "approach": 190,
-    "together": 180,
-    "chase": 170,
-    # [SUSPENDED-STEP3 2026-10-04] Following/Avoiding 暂停（用户决策），保留待恢复
-    # "avoidance": 160,
-    "attack": 150,
-    "nose_head_contact": 140,
-    "nose_tail_contact": 130,
-    # [SUSPENDED-STEP3 2026-10-04] Following/Avoiding 暂停（用户决策），保留待恢复
-    # "following": 120,
-    # Individual labels have no biological precedence over one another.
-    # [STEP4 2026-10-04] 个体层合并：Walking+Running -> Locomotion（用户决策/文档）
-    "moving": 55,
-    "locomotion": 55,
-    "stationary": 55,
-    "grooming": 55,
-    "rearing": 55,
+    **{
+        beh: 100 - INTRA_LAYER_PRIORITY_RANK[beh] * 10
+        for beh in ALL_HIERARCHY_CANONICAL_BEHAVIORS
+    },
+    "locomotion": 100 - INTRA_LAYER_PRIORITY_RANK["moving"] * 10,
+    "nose_head": 100 - INTRA_LAYER_PRIORITY_RANK["nose_head_contact"] * 10,
+    "nose_tail": 100 - INTRA_LAYER_PRIORITY_RANK["nose_tail_contact"] * 10,
 }
 BEHAVIOR_NAMES_ZH = {
     "together": "一起",
@@ -104,13 +94,6 @@ SKELETON_EDGES = (
     (KP_RIGHT_HIP, KP_TAIL),
 )
 
-FOUR_CLASS_NAMES = {
-    0: "00_非追逐非攻击",
-    1: "01_非攻击性追逐",
-    2: "02_非追逐攻击",
-    3: "03_攻击性追逐",
-}
-
 __all__ = [
     "PROJECT_NAME",
     "SOCIAL_BEHAVIORS",
@@ -130,5 +113,4 @@ __all__ = [
     "KP_TAIL",
     "KEYPOINTS",
     "SKELETON_EDGES",
-    "FOUR_CLASS_NAMES",
 ]

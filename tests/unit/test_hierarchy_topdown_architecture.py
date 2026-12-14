@@ -238,3 +238,64 @@ def test_entity_timelines_physical_confidence_ambiguity_and_eval_window() -> Non
     assert ind_t0["start_frame"] == 0 and ind_t0["end_frame"] == 36
     assert ind_t0["confidence"] > ind_t1["confidence"] + 0.15
     assert any(a["canonical_behavior"] == "stationary" for a in ind_t1["ambiguous_alternatives"])
+
+
+def test_group_layer_top1_prefers_dynamic_collective_events_over_passive_isolation() -> None:
+    """Verify Option 1B: >=3-mouse dynamic collective events beat passive corner isolation
+    when score >= 0.40 * max_isolation_score, while isolation still beats passive huddle
+    when iso > huddle and still wins when dynamic collective events are too brief (< 0.40x)."""
+    from mouse_behavior.evaluation.blind_top1 import Candidate, select_layer_top1
+
+    # 1) Dispersal (10.76s) beats passive corner Isolation (10.83s) even without exact score win
+    out_disp = assemble_hierarchical_output(
+        [
+            {"event_id": "g_iso", "canonical_behavior": "isolation", "mouse_ids": [6], "start_frame": 0, "end_frame": 325, "score": 10.83},
+            {"event_id": "g_disp", "canonical_behavior": "dispersal", "mouse_ids": [10, 11, 12], "start_frame": 0, "end_frame": 323, "score": 10.76, "cohesion": 1.0, "core_mouse_ids": [10, 11, 12]},
+        ],
+        fps=30.0,
+        total_frames=325,
+    )
+    assert out_disp.select_layer_blind_top1(LAYER_GROUP).canonical_behavior == "dispersal"
+    cands_disp = (
+        Candidate("isolation", (6,), 10.83),
+        Candidate("dispersal", (10, 11, 12), 10.76, cohesion=1.0, core_mouse_ids=(10, 11, 12)),
+    )
+    assert select_layer_top1(cands_disp, LAYER_GROUP).behavior == "dispersal"
+
+    # 2) Social clustering & Group locomotion (>=3 mice, >=0.40x) also beat passive Isolation
+    for beh in ("social_clustering", "group_locomotion"):
+        out_dyn = assemble_hierarchical_output(
+            [
+                {"event_id": "g_iso", "canonical_behavior": "isolation", "mouse_ids": [6], "start_frame": 0, "end_frame": 360, "score": 12.0},
+                {"event_id": "g_dyn", "canonical_behavior": beh, "mouse_ids": [1, 2, 3], "start_frame": 0, "end_frame": 165, "score": 5.5, "cohesion": 0.9, "core_mouse_ids": [1, 2, 3]},
+            ],
+            fps=30.0,
+            total_frames=360,
+        )
+        assert out_dyn.select_layer_blind_top1(LAYER_GROUP).canonical_behavior == beh
+        assert select_layer_top1(
+            (Candidate("isolation", (6,), 12.0), Candidate(beh, (1, 2, 3), 5.5, cohesion=0.9, core_mouse_ids=(1, 2, 3))),
+            LAYER_GROUP,
+        ).behavior == beh
+
+    # 3) Passive Huddling does NOT unconditionally beat longer Isolation
+    out_hud = assemble_hierarchical_output(
+        [
+            {"event_id": "g_iso", "canonical_behavior": "isolation", "mouse_ids": [1], "start_frame": 0, "end_frame": 450, "score": 15.0},
+            {"event_id": "g_hud", "canonical_behavior": "huddle", "mouse_ids": [2, 3, 4], "start_frame": 0, "end_frame": 270, "score": 9.0, "cohesion": 1.0, "core_mouse_ids": [2, 3, 4]},
+        ],
+        fps=30.0,
+        total_frames=450,
+    )
+    assert out_hud.select_layer_blind_top1(LAYER_GROUP).canonical_behavior == "isolation"
+
+    # 4) Brief (< 0.40x) dynamic event does NOT steal a long Isolation clip
+    out_long_iso = assemble_hierarchical_output(
+        [
+            {"event_id": "g_iso", "canonical_behavior": "isolation", "mouse_ids": [1], "start_frame": 0, "end_frame": 1050, "score": 35.0},
+            {"event_id": "g_disp", "canonical_behavior": "dispersal", "mouse_ids": [2, 3, 4], "start_frame": 0, "end_frame": 240, "score": 8.0, "cohesion": 1.0, "core_mouse_ids": [2, 3, 4]},
+        ],
+        fps=30.0,
+        total_frames=1050,
+    )
+    assert out_long_iso.select_layer_blind_top1(LAYER_GROUP).canonical_behavior == "isolation"
