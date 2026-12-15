@@ -4,6 +4,7 @@
 
 - **GitHub 仓库**：`https://github.com/matetlu57-creator/mouse-behavior-lightweight-inference`
 - **推荐拉取分支**：`release/all-15-behaviors-clipping-20261125`
+- **本次裁剪升级告知与使用指南（群体同步运动 / 孤立 / 追逐）**：[`docs/clipping-upgrade-usage-notice.md`](clipping-upgrade-usage-notice.md)
 - **模块架构参考**：[`docs/heuristic-and-clipping-architecture.md`](heuristic-and-clipping-architecture.md)
 - **数据契约参考**：[`docs/index.md`](index.md)
 
@@ -290,6 +291,8 @@ scale = {"cm_per_pixel": 0.08, "reference_body_cm": 7.918}
 params = HeuristicParameters()
 
 # 2. 对全部分段执行精细边界裁剪（自动按行为最低/最高时长及最少参与鼠数校验）
+#    注：Group locomotion 默认允许放宽 ID 成员、Isolation 默认 min_isolated_fraction=0.70、
+#    Chasing 默认启用高速丢帧/毛刺容忍及局部 ID 跳变恢复；若需全库补充发现 ID 跳变追逐可开启 discover_id_switch_chasing=True
 refined_events, refine_audit = refine_behavior_segments(
     raw_events,
     store,
@@ -298,7 +301,9 @@ refined_events, refine_audit = refine_behavior_segments(
     parameters=params,
     enable_huddle_sliding=True,
     enable_fine_cropping=True,
+    discover_id_switch_chasing=True,
 )
+# 详细升级参数与输出字段示例见 docs/clipping-upgrade-usage-notice.md
 
 # 3. 质量筛选与同鼠防重叠去重（max_per_behavior=None 表示不限制每类输出数量）
 selected_events, select_summary = select_behavior_segments(

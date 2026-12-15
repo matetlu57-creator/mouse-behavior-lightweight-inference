@@ -1302,3 +1302,207 @@ def test_isolation_duration_min_override_duplicate_frames_and_display_label_bypa
     # Invalid max_duration_s in refine_dispersal_segments raises ValueError
     with pytest.raises(ValueError, match="max_duration_s"):
         refine_dispersal_segments([], InMemoryTrackStore([]), binding, max_duration_s=-1.0)
+
+
+def test_refine_group_locomotion_relaxed_id_membership_cases() -> None:
+    fps = 30.0
+    scale = {"cm_per_pixel": 0.1}
+    binding = {"source_video": {"fps": fps, "frame_count": 150}}
+
+    rows: list[dict] = []
+    for f in range(150):
+        x = 80.0 + f * 3.0  # 9.0 cm/s coherent group movement
+        rows.append(
+            _row(
+                f,
+                fps,
+                [
+                    _det(1, (x, 120.0)),
+                    _det(2, (x + 20.0, 125.0)),
+                    _det(3, (x + 10.0, 140.0)),
+                    _det(99, (700.0, 700.0)),  # Stationary far bystander
+                ],
+            )
+        )
+    store = InMemoryTrackStore(rows)
+
+    # 1. Extra stray/stationary ID [1, 2, 3, 99] -> drops 99 and crops [1, 2, 3]
+    res_extra = refine_group_locomotion_segments(
+        [
+            {
+                "event_id": "gl_extra_id",
+                "canonical_behavior": "group_locomotion",
+                "behavior": "Group locomotion",
+                "mouse_ids": [1, 2, 3, 99],
+                "start_frame": 0,
+                "end_frame": 150,
+            }
+        ],
+        store,
+        binding,
+        scale=scale,
+    )
+    assert len(res_extra) == 1
+    assert res_extra[0]["mouse_ids"] == [1, 2, 3]
+    assert res_extra[0]["id_membership_relaxed"] is True
+    assert res_extra[0]["original_candidate_mouse_ids"] == [1, 2, 3, 99]
+
+    # 2. Missing ID [1, 2] -> recovers missing moving member [1, 2, 3]
+    res_missing = refine_group_locomotion_segments(
+        [
+            {
+                "event_id": "gl_missing_id",
+                "canonical_behavior": "group_locomotion",
+                "behavior": "Group locomotion",
+                "mouse_ids": [1, 2],
+                "start_frame": 0,
+                "end_frame": 150,
+            }
+        ],
+        store,
+        binding,
+        scale=scale,
+    )
+    assert len(res_missing) == 1
+    assert res_missing[0]["mouse_ids"] == [1, 2, 3]
+    assert res_missing[0]["id_membership_relaxed"] is True
+    assert res_missing[0]["original_candidate_mouse_ids"] == [1, 2]
+
+    # 3. Wrong IDs [98, 99] -> recovers coherent moving flock [1, 2, 3]
+    res_wrong = refine_group_locomotion_segments(
+        [
+            {
+                "event_id": "gl_wrong_ids",
+                "canonical_behavior": "group_locomotion",
+                "behavior": "Group locomotion",
+                "mouse_ids": [98, 99],
+                "start_frame": 0,
+                "end_frame": 150,
+            }
+        ],
+        store,
+        binding,
+        scale=scale,
+    )
+    assert len(res_wrong) == 1
+    assert res_wrong[0]["mouse_ids"] == [1, 2, 3]
+    assert res_wrong[0]["id_membership_relaxed"] is True
+
+    # 4. Negative guard: stationary/opposite-direction dispersing mice must still be rejected
+    disp_rows = [
+        _row(
+            f,
+            fps,
+            [
+                _det(1, (200.0 + f * 3.0, 200.0)),
+                _det(2, (210.0 - f * 3.0, 200.0)),
+                _det(3, (205.0, 210.0 + f * 3.0)),
+            ],
+        )
+        for f in range(150)
+    ]
+    assert (
+        refine_group_locomotion_segments(
+            [
+                {
+                    "event_id": "gl_disp_neg",
+                    "canonical_behavior": "group_locomotion",
+                    "behavior": "Group locomotion",
+                    "mouse_ids": [98, 99],
+                    "start_frame": 0,
+                    "end_frame": 150,
+                }
+            ],
+            InMemoryTrackStore(disp_rows),
+            binding,
+            scale=scale,
+        )
+        == []
+    )
+
+
+def test_refine_isolation_relaxed_trimming_and_comparable_denominator() -> None:
+    fps = 30.0
+    scale = {"cm_per_pixel": 0.1}
+    binding = {"source_video": {"fps": fps, "frame_count": 510}}
+
+    # 1. 4s non-isolated prefix (8cm) + 13s clean isolation (30cm) -> trims prefix to [120, 510)
+    rows_trim = [
+        _row(
+            f,
+            fps,
+            [
+                _det(1, (180.0, 100.0) if f < 120 else (400.0, 100.0)),
+                _det(2, (100.0, 100.0)),
+            ],
+        )
+        for f in range(510)
+    ]
+    res_trim = refine_isolation_segments(
+        [
+            {
+                "event_id": "iso_trim_prefix",
+                "canonical_behavior": "isolation",
+                "behavior": "Isolation",
+                "mouse_ids": [1],
+                "target_mouse_id": 1,
+                "start_frame": 0,
+                "end_frame": 510,
+            }
+        ],
+        InMemoryTrackStore(rows_trim),
+        binding,
+        scale=scale,
+    )
+    assert len(res_trim) == 1
+    assert (res_trim[0]["start_frame"], res_trim[0]["end_frame"]) == (120, 510)
+    assert res_trim[0]["canonical_support_frame_count"] == 390
+
+    # 2. 16s span with 2.0s conspecific occlusion + 1.5s brief pass-by -> retained on comparable denominator,
+    #    never crediting unobserved-conspecific frames into canonical_support_frame_count
+    rows_occ = []
+    for f in range(480):
+        dets = [_det(1, (180.0, 100.0) if 250 <= f < 295 else (400.0, 100.0))]
+        if not (100 <= f < 160):
+            dets.append(_det(2, (100.0, 100.0)))
+        rows_occ.append(_row(f, fps, dets))
+    res_occ = refine_isolation_segments(
+        [
+            {
+                "event_id": "iso_occ_passby",
+                "canonical_behavior": "isolation",
+                "behavior": "Isolation",
+                "mouse_ids": [1],
+                "target_mouse_id": 1,
+                "start_frame": 0,
+                "end_frame": 480,
+            }
+        ],
+        InMemoryTrackStore(rows_occ),
+        {"source_video": {"fps": fps, "frame_count": 480}},
+        scale=scale,
+    )
+    assert len(res_occ) == 1
+    assert res_occ[0]["canonical_support_frame_count"] == 375
+
+    # 3. Negative guard: zero conspecific detections -> 0% comparable ratio -> REJECTED
+    solo_rows = [_row(f, fps, [_det(1, (400.0, 100.0))]) for f in range(360)]
+    assert (
+        refine_isolation_segments(
+            [
+                {
+                    "event_id": "iso_solo_neg",
+                    "canonical_behavior": "isolation",
+                    "behavior": "Isolation",
+                    "mouse_ids": [1],
+                    "target_mouse_id": 1,
+                    "start_frame": 0,
+                    "end_frame": 360,
+                }
+            ],
+            InMemoryTrackStore(solo_rows),
+            {"source_video": {"fps": fps, "frame_count": 360}},
+            scale=scale,
+        )
+        == []
+    )

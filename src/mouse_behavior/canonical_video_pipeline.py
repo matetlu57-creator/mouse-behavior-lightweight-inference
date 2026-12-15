@@ -840,18 +840,20 @@ def infer_video_events(store: TrackStore, binding: dict, scale: dict, params, *,
                 enable_huddle_sliding=(scale is not None),
                 enable_approach_requalification=False,
                 enable_fine_cropping=True,
+                discover_id_switch_chasing=True,
                 deduplicate_overlapping=True,
             )
             for event in merged:
-                if "parent_candidate_event_id" in event:
+                if "parent_candidate_event_id" in event or event.get("id_membership_relaxed"):
                     s_ev, e_ev = int(event["start_frame"]), int(event["end_frame"])
                     mids_ev = {int(m) for m in event.get("mouse_ids", ())}
+                    is_idsw = bool(event.get("has_visual_id_switch"))
                     obs_mask = np.zeros(max(0, e_ev - s_ev), dtype=bool)
                     for row in store.rows(s_ev, e_ev):
                         fn = int(row.get("source_frame", row.get("frame", -1)))
                         if s_ev <= fn < e_ev:
                             present = {int(d["track_id"]) for d in row.get("detections", ()) if "track_id" in d}
-                            obs_mask[fn - s_ev] = mids_ev.issubset(present)
+                            obs_mask[fn - s_ev] = (len(mids_ev & present) >= 2) if is_idsw else mids_ev.issubset(present)
                     obs_intervals = _observed_support_intervals(obs_mask, s_ev)
                     obs_count = int(obs_mask.sum())
                     event["observed_all_participants_frame_intervals"] = obs_intervals

@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 
 from mouse_behavior.behavior.duration_policy import qualify_event_duration, resolve_duration_policy
+from mouse_behavior.behavior.event_boundaries import EventBoundary
 from mouse_behavior.behavior.segment_clipping_common import (
     MIN_CLIP_DURATION_S_BY_BEHAVIOR,
     _detection_map,
@@ -696,38 +697,40 @@ def refine_chasing_segments(
     scale: Mapping[str, Any] | None = None,
     parameters: HeuristicParameters | None = None,
     min_duration_s: float | None = 0.7,
-    max_separation_cm: float = 20.0,
-    max_median_separation_cm: float = 14.5,
-    max_gap_widening_cm: float = 4.0,
-    min_follower_speed_cm_s: float = 36.0,
-    min_leader_speed_cm_s: float = 36.0,
-    min_mean_speed_cm_s: float = 36.0,
-    min_both_p25_speed_cm_s: float = 28.0,
-    min_both_fast_fraction: float = 0.70,
-    both_fast_frame_speed_cm_s: float = 30.0,
-    min_both_peak_speed_cm_s: float = 43.5,
-    max_trail_error_cm: float = 2.6,
+    max_separation_cm: float = 24.0,
+    max_median_separation_cm: float = 16.5,
+    max_gap_widening_cm: float = 6.5,
+    min_follower_speed_cm_s: float = 34.0,
+    min_leader_speed_cm_s: float = 34.0,
+    min_mean_speed_cm_s: float = 34.0,
+    min_both_p25_speed_cm_s: float = 24.0,
+    min_both_fast_fraction: float = 0.58,
+    both_fast_frame_speed_cm_s: float = 28.0,
+    min_both_peak_speed_cm_s: float = 38.0,
+    max_trail_error_cm: float = 3.8,
     max_intervening_mouse_fraction: float = 0.12,
     max_trailing_bystander_fraction: float = 0.35,
-    min_net_displacement_cm: float = 22.0,
-    min_vel_alignment_cos: float = 0.85,
-    min_vel_alignment_p25_cos: float = 0.78,
+    min_net_displacement_cm: float = 18.0,
+    min_vel_alignment_cos: float = 0.82,
+    min_vel_alignment_p25_cos: float = 0.75,
     min_vel_aligned_fraction: float = 0.80,
-    vel_aligned_frame_cos: float = 0.78,
-    min_pursuit_cos: float = 0.78,
-    min_pursuit_p25_cos: float = 0.65,
-    min_body_heading_cos: float = 0.75,
-    max_jump_speed_cm_s: float = 280.0,
+    vel_aligned_frame_cos: float = 0.76,
+    min_pursuit_cos: float = 0.76,
+    min_pursuit_p25_cos: float = 0.62,
+    min_body_heading_cos: float = 0.70,
+    max_jump_speed_cm_s: float = 350.0,
+    max_smoothed_speed_cm_s: float = 220.0,
     max_gap_frames: int | None = None,
-    max_dropout_fraction: float = 0.35,
+    max_dropout_fraction: float = 0.55,
     require_prior_proximity: bool = True,
     onset_lookback_s: float = 2.0,
     onset_grace_s: float = 0.30,
     max_onset_separation_cm: float = 11.5,
     max_onset_box_gap_cm: float = 1.5,
     max_onset_endpoint_cm: float = 4.0,
+    recover_id_switch: bool = True,
 ) -> list[dict[str, Any]]:
-    """Fine-crop fast (>0.7s) trail-locked, direction-aligned Chasing segments with roles.
+    """Fine-crop fast (>0.7s) Chasing segments with dropout/blur resilience and ID-switch recovery.
 
     Requires close contact, attack clinch, or tight proximity within
     ``[-onset_lookback_s, +onset_grace_s]`` of pursuit onset so two distant
@@ -741,7 +744,8 @@ def refine_chasing_segments(
     req_frames = max(2, int(np.floor(eff_req_s * fps + 1e-9)) + 1)
     info = _resolve_video_info(binding)
     frame_count = info.get("frame_count")
-    gap_limit = max_gap_frames if max_gap_frames is not None else max(4, int(round(0.30 * fps)))
+    gap_limit = max_gap_frames if max_gap_frames is not None else max(6, int(round(0.55 * fps)))
+    hard_teleport_cm_s = max(550.0, float(max_jump_speed_cm_s) * 1.5)
     eff_follower_floor = max(float(min_follower_speed_cm_s), float(min_mean_speed_cm_s))
     eff_leader_floor = max(float(min_leader_speed_cm_s), float(min_mean_speed_cm_s))
 
@@ -922,6 +926,20 @@ def refine_chasing_segments(
                         score_b += 3.0
             return score_a >= score_b
 
+        def _is_jump_bad(fn: int) -> bool:
+            return (
+                r1a.get(fn, 0.0) > max_jump_speed_cm_s
+                or r1b.get(fn, 0.0) > max_jump_speed_cm_s
+                or sm_a.get(fn, 0.0) > max_smoothed_speed_cm_s
+                or sm_b.get(fn, 0.0) > max_smoothed_speed_cm_s
+            )
+
+        def _is_hard_teleport(fn: int) -> bool:
+            return (
+                r1a.get(fn, 0.0) > hard_teleport_cm_s
+                or r1b.get(fn, 0.0) > hard_teleport_cm_s
+            )
+
         def _frame_kin(fn: int, *, fol_a: bool) -> tuple[float | None, float, float, float, float, bool]:
             d = dist_cm.get(fn)
             spf = sm_a.get(fn, 0.0) if fol_a else sm_b.get(fn, 0.0)
@@ -930,12 +948,7 @@ def refine_chasing_segments(
             vl = vel_b.get(fn) if fol_a else vel_a.get(fn)
             cf = pos_a.get(fn) if fol_a else pos_b.get(fn)
             cl = pos_b.get(fn) if fol_a else pos_a.get(fn)
-            jump_ok = (
-                r1a.get(fn, 0.0) <= max_jump_speed_cm_s
-                and r1b.get(fn, 0.0) <= max_jump_speed_cm_s
-                and sm_a.get(fn, 0.0) <= 165.0
-                and sm_b.get(fn, 0.0) <= 165.0
-            )
+            jump_ok = not _is_jump_bad(fn)
 
             cos_vel = 0.0
             cos_pur = 0.0
@@ -948,23 +961,77 @@ def refine_chasing_segments(
                     cos_pur = float(np.dot(vf, rel) / (spf * nr))
             return d, spf, spl, cos_vel, cos_pur, jump_ok
 
+        def _recover_local_id_switch() -> list[dict[str, Any]]:
+            if not recover_id_switch:
+                return []
+            local_idx = _build_full_store_track_index(
+                store,
+                binding,
+                scale,
+                max_speed_cm_s=float(max_smoothed_speed_cm_s),
+                rows_override=rows,
+                min_sample_areas=6,
+            )
+            if local_idx is None:
+                return []
+            cand_idsw = discover_id_switch_chasing_candidates(
+                store,
+                binding,
+                scale,
+                parameters=params,
+                existing_events=refined,
+                min_duration_s=eff_req_s,
+                max_separation_cm=max_separation_cm,
+                max_median_separation_cm=max_median_separation_cm,
+                max_gap_widening_cm=max_gap_widening_cm,
+                min_pair_speed_cm_s=min(28.0, both_fast_frame_speed_cm_s),
+                min_mean_speed_cm_s=min(eff_follower_floor, eff_leader_floor),
+                min_both_p25_speed_cm_s=min_both_p25_speed_cm_s,
+                min_both_fast_fraction=min_both_fast_fraction,
+                both_fast_frame_speed_cm_s=both_fast_frame_speed_cm_s,
+                min_both_peak_speed_cm_s=min_both_peak_speed_cm_s,
+                min_net_displacement_cm=min_net_displacement_cm,
+                min_vel_alignment_cos=min_vel_alignment_cos,
+                min_vel_alignment_p25_cos=min_vel_alignment_p25_cos,
+                min_vel_aligned_fraction=min_vel_aligned_fraction,
+                vel_aligned_frame_cos=vel_aligned_frame_cos,
+                min_pursuit_cos=min_pursuit_cos,
+                min_pursuit_p25_cos=min_pursuit_p25_cos,
+                max_trailing_bystander_fraction=max_trailing_bystander_fraction,
+                require_prior_proximity=require_prior_proximity,
+                onset_lookback_s=onset_lookback_s,
+                onset_grace_s=onset_grace_s,
+                max_onset_separation_cm=max_onset_separation_cm,
+                max_onset_box_gap_cm=max_onset_box_gap_cm,
+                max_speed_cm_s=max_smoothed_speed_cm_s,
+                _index=local_idx,
+            )
+            matched: list[dict[str, Any]] = []
+            pair_seed = {mid_a, mid_b}
+            for rc in cand_idsw:
+                rs, re = int(rc["start_frame"]), int(rc["end_frame"])
+                if re <= start or rs >= end:
+                    continue
+                rc_ids = {int(m) for m in rc.get("mouse_ids", ())}
+                if not (rc_ids & pair_seed):
+                    continue
+                if event.get("event_id"):
+                    rc.setdefault("parent_candidate_event_id", event["event_id"])
+                matched.append(rc)
+            return matched
+
         runs_idx: list[tuple[int, int]] = []
         cur_s: int | None = None
         last_close = -1
         for f in range(scan_s, scan_e):
             d_f = dist_cm.get(f)
-            jump_ok_f = (
-                r1a.get(f, 0.0) <= max_jump_speed_cm_s
-                and r1b.get(f, 0.0) <= max_jump_speed_cm_s
-                and sm_a.get(f, 0.0) <= 165.0
-                and sm_b.get(f, 0.0) <= 165.0
-            )
+            hard_bad_f = _is_hard_teleport(f)
             close_obs = co_obs.get(f, False) and d_f is not None and d_f <= max_separation_cm
-            if close_obs and (cur_s is None or jump_ok_f):
+            if close_obs and (cur_s is None or not hard_bad_f):
                 if cur_s is None:
                     cur_s = f
                 last_close = f
-            elif close_obs and not jump_ok_f and cur_s is not None:
+            elif close_obs and hard_bad_f and cur_s is not None:
                 runs_idx.append((cur_s, last_close + 1))
                 cur_s = f
                 last_close = f
@@ -977,11 +1044,13 @@ def refine_chasing_segments(
 
         candidate_runs = [r for r in runs_idx if r[1] > start and r[0] < end and (r[1] - r[0]) >= req_frames]
         if not candidate_runs:
+            refined.extend(_recover_local_id_switch())
             continue
 
         scan_len = max(0, scan_e - scan_s)
         co_ps = [0] * (scan_len + 1)
         jump_bad_ps = [0] * (scan_len + 1)
+        hard_jump_ps = [0] * (scan_len + 1)
         sm_a_ps = [0.0] * (scan_len + 1)
         sm_b_ps = [0.0] * (scan_len + 1)
         both_fast_ps = [0] * (scan_len + 1)
@@ -990,14 +1059,11 @@ def refine_chasing_segments(
             co = bool(co_obs.get(f, False))
             sa = float(sm_a.get(f, 0.0))
             sb = float(sm_b.get(f, 0.0))
-            jump_bad = (
-                r1a.get(f, 0.0) > max_jump_speed_cm_s
-                or r1b.get(f, 0.0) > max_jump_speed_cm_s
-                or sa > 165.0
-                or sb > 165.0
-            )
+            jump_bad = _is_jump_bad(f)
+            hard_bad = _is_hard_teleport(f)
             co_ps[i + 1] = co_ps[i] + (1 if co else 0)
             jump_bad_ps[i + 1] = jump_bad_ps[i] + (1 if jump_bad else 0)
+            hard_jump_ps[i + 1] = hard_jump_ps[i] + (1 if hard_bad else 0)
             sm_a_ps[i + 1] = sm_a_ps[i] + (sa if co else 0.0)
             sm_b_ps[i + 1] = sm_b_ps[i] + (sb if co else 0.0)
             both_fast_ps[i + 1] = both_fast_ps[i] + (
@@ -1011,16 +1077,16 @@ def refine_chasing_segments(
                 return None
             if (1.0 - len(fs) / max(1, te - ts)) > float(max_dropout_fraction) + 1e-9:
                 return None
-            if any(
-                r1a.get(f, 0.0) > max_jump_speed_cm_s
-                or r1b.get(f, 0.0) > max_jump_speed_cm_s
-                or sm_a.get(f, 0.0) > 165.0
-                or sm_b.get(f, 0.0) > 165.0
-                for f in range(ts + 1, te)
-            ):
+            if any(_is_hard_teleport(f) for f in range(ts + 1, te)):
                 return None
-            fol_a = _determine_follower(fs)
-            kins = [_frame_kin(f, fol_a=fol_a) for f in fs]
+            jump_glitches = [f for f in range(ts + 1, te) if _is_jump_bad(f)]
+            max_allowed_glitches = max(2, int(round(0.12 * len(fs))))
+            if len(jump_glitches) > max_allowed_glitches:
+                return None
+            clean_fs = [f for f in fs if not _is_jump_bad(f)]
+            kin_fs = clean_fs if len(clean_fs) >= 2 else fs
+            fol_a = _determine_follower(kin_fs)
+            kins = [_frame_kin(f, fol_a=fol_a) for f in kin_fs]
             ds = [k[0] for k in kins if k[0] is not None]
             if len(ds) < 2:
                 return None
@@ -1255,10 +1321,12 @@ def refine_chasing_segments(
                     if not co_obs.get(we - 1, False):
                         continue
                     we_i = we - scan_s
-                    if jump_bad_ps[we_i] - jump_bad_ps[ws_i + 1] != 0:
+                    if hard_jump_ps[we_i] - hard_jump_ps[ws_i + 1] != 0:
                         continue
                     n_co = co_ps[we_i] - co_ps[ws_i]
                     if n_co < 2 or (1.0 - n_co / (we - ws)) > float(max_dropout_fraction) + 1e-9:
+                        continue
+                    if (jump_bad_ps[we_i] - jump_bad_ps[ws_i + 1]) > max(2, int(round(0.12 * n_co))):
                         continue
                     if (sm_a_ps[we_i] - sm_a_ps[ws_i]) / n_co < min_floor - 1e-9:
                         continue
@@ -1275,6 +1343,7 @@ def refine_chasing_segments(
                         break
 
         if best_choice is None:
+            refined.extend(_recover_local_id_switch())
             continue
         _, _, cand_s, cand_e = best_choice
 
@@ -1344,6 +1413,8 @@ def refine_chasing_segments(
         )
         if finalized is not None:
             refined.append(finalized)
+        else:
+            refined.extend(_recover_local_id_switch())
 
     return refined
 
@@ -1356,7 +1427,7 @@ def discover_fast_chasing_candidates(
     parameters: HeuristicParameters | None = None,
     existing_events: Sequence[Mapping[str, Any]] = (),
     min_duration_s: float = 0.7,
-    max_separation_cm: float = 20.0,
+    max_separation_cm: float = 24.0,
     min_pair_speed_cm_s: float = 28.0,
     refine_kwargs: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
@@ -1403,6 +1474,7 @@ def discover_fast_chasing_candidates(
 
     cm_per_px = _resolve_scale_cm_per_px(sample_rows, sample_mids[:2], binding, scale=scale)
     half_w = max(2, int(round(0.10 * fps)))
+    fallback_w = max(half_w, int(round(0.25 * fps)))
 
     fast_frames_by_track: dict[int, set[int]] = {}
     for tid, f_list in track_frames.items():
@@ -1419,11 +1491,16 @@ def discover_fast_chasing_candidates(
                 j0 += 1
             while j1 + 1 < n and f_list[j1 + 1] - f_cur <= half_w:
                 j1 += 1
-            df = f_list[j1] - f_list[j0]
+            a_idx, b_idx = j0, j1
+            df = f_list[b_idx] - f_list[a_idx]
+            if df <= 0:
+                a_idx = idx - 1 if (idx > 0 and f_cur - f_list[idx - 1] <= fallback_w) else idx
+                b_idx = idx + 1 if (idx + 1 < n and f_list[idx + 1] - f_cur <= fallback_w) else idx
+                df = f_list[b_idx] - f_list[a_idx]
             if df <= 0:
                 continue
-            x0, y0 = coords[j0]
-            x1, y1 = coords[j1]
+            x0, y0 = coords[a_idx]
+            x1, y1 = coords[b_idx]
             sp = math.hypot(x1 - x0, y1 - y0) * (fps / df) * cm_per_px
             if sp >= min_pair_speed_cm_s:
                 fast_set.add(f_cur)
@@ -1455,7 +1532,7 @@ def discover_fast_chasing_candidates(
 
     min_seed_frames = max(6, int(round(0.35 * min_duration_s * fps)))
     raw_candidates: list[dict[str, Any]] = []
-    max_bridge = max(6, int(round(0.35 * fps)))
+    max_bridge = max(6, int(round(0.55 * fps)))
     pad_existing = int(round(1.0 * fps))
 
     for (a, b), flist in sorted(pair_frames.items()):
@@ -1502,6 +1579,7 @@ def discover_fast_chasing_candidates(
     kwargs = dict(refine_kwargs or {})
     kwargs.setdefault("min_duration_s", min_duration_s)
     kwargs.setdefault("max_separation_cm", max_separation_cm)
+    kwargs.setdefault("recover_id_switch", False)
     validated = refine_chasing_segments(
         raw_candidates,
         store,
@@ -1533,13 +1611,19 @@ def _build_full_store_track_index(
     *,
     max_speed_cm_s: float = 220.0,
     half_w_s: float = 0.10,
+    rows_override: Sequence[Mapping[str, Any]] | None = None,
+    min_sample_areas: int = 20,
 ) -> dict[str, Any] | None:
-    """Scan full track store once to index centers, boxes, smoothed velocities, and median area."""
+    """Scan track store (or provided slice) once to index centers, boxes, smoothed velocities, and median area."""
     info = _resolve_video_info(binding)
     fps = _resolve_fps(binding)
     frame_count = info.get("frame_count")
     scan_end = int(frame_count) if frame_count is not None else int(getattr(store, "frame_count", 0) or 0)
-    rows = list(store.rows(0, 10**9 if scan_end <= 0 else scan_end))
+    rows = (
+        list(rows_override)
+        if rows_override is not None
+        else list(store.rows(0, 10**9 if scan_end <= 0 else scan_end))
+    )
     if len(rows) < 4:
         return None
 
@@ -1572,7 +1656,7 @@ def _build_full_store_track_index(
         if d:
             fmap[f] = d
 
-    if len(sample_areas) < 20 or len(t_seq) < 2:
+    if len(sample_areas) < min_sample_areas or len(t_seq) < 2:
         return None
 
     cm_per_px = _resolve_scale_cm_per_px(rows[: min(len(rows), 200)], sample_mids[:2], binding, scale=scale)
@@ -1581,6 +1665,7 @@ def _build_full_store_track_index(
         return None
 
     half_w = max(2, int(round(half_w_s * fps)))
+    fallback_w = max(half_w, int(round(0.25 * fps)))
     t_first: dict[int, int] = {}
     t_last: dict[int, int] = {}
     vel: dict[tuple[int, int], tuple[float, float, float]] = {}
@@ -1596,11 +1681,16 @@ def _build_full_store_track_index(
                 j0 += 1
             while j1 + 1 < n and seq[j1 + 1][0] - fc <= half_w:
                 j1 += 1
-            df = seq[j1][0] - seq[j0][0]
+            a_idx, b_idx = j0, j1
+            df = seq[b_idx][0] - seq[a_idx][0]
+            if df <= 0:
+                a_idx = i - 1 if (i > 0 and fc - seq[i - 1][0] <= fallback_w) else i
+                b_idx = i + 1 if (i + 1 < n and seq[i + 1][0] - fc <= fallback_w) else i
+                df = seq[b_idx][0] - seq[a_idx][0]
             if df <= 0:
                 continue
-            vx = (seq[j1][1] - seq[j0][1]) * cm_per_px * (fps / df)
-            vy = (seq[j1][2] - seq[j0][2]) * cm_per_px * (fps / df)
+            vx = (seq[b_idx][1] - seq[a_idx][1]) * cm_per_px * (fps / df)
+            vy = (seq[b_idx][2] - seq[a_idx][2]) * cm_per_px * (fps / df)
             sp = math.hypot(vx, vy)
             if sp <= max_speed_cm_s:
                 vel[(fc, tid)] = (vx, vy, sp)
@@ -1647,32 +1737,34 @@ def discover_id_switch_chasing_candidates(
     parameters: HeuristicParameters | None = None,
     existing_events: Sequence[Mapping[str, Any]] = (),
     min_duration_s: float = 0.7,
-    max_separation_cm: float = 18.0,
-    max_median_separation_cm: float = 14.5,
-    max_gap_widening_cm: float = 4.0,
-    min_pair_speed_cm_s: float = 30.0,
-    min_mean_speed_cm_s: float = 36.0,
-    min_both_p25_speed_cm_s: float = 28.0,
-    min_both_fast_fraction: float = 0.70,
-    both_fast_frame_speed_cm_s: float = 30.0,
-    min_both_peak_speed_cm_s: float = 43.5,
-    min_net_displacement_cm: float = 25.0,
-    min_vel_alignment_cos: float = 0.85,
-    min_vel_alignment_p25_cos: float = 0.78,
-    min_vel_aligned_fraction: float = 0.80,
-    vel_aligned_frame_cos: float = 0.78,
-    min_pursuit_cos: float = 0.78,
-    min_pursuit_p25_cos: float = 0.65,
+    max_separation_cm: float = 24.0,
+    max_median_separation_cm: float = 16.5,
+    max_gap_widening_cm: float = 6.5,
+    min_pair_speed_cm_s: float = 28.0,
+    min_mean_speed_cm_s: float = 34.0,
+    min_both_p25_speed_cm_s: float = 24.0,
+    min_both_fast_fraction: float = 0.58,
+    both_fast_frame_speed_cm_s: float = 28.0,
+    min_both_peak_speed_cm_s: float = 38.0,
+    min_net_displacement_cm: float = 18.0,
+    min_vel_alignment_cos: float = 0.82,
+    min_vel_alignment_p25_cos: float = 0.75,
+    min_vel_aligned_fraction: float = 0.78,
+    vel_aligned_frame_cos: float = 0.76,
+    min_pursuit_cos: float = 0.76,
+    min_pursuit_p25_cos: float = 0.62,
     max_trailing_bystander_fraction: float = 0.35,
     require_prior_proximity: bool = True,
     onset_lookback_s: float = 2.0,
     onset_grace_s: float = 0.30,
     max_onset_separation_cm: float = 11.5,
     max_onset_box_gap_cm: float = 1.5,
+    max_gap_s: float = 0.50,
+    max_speed_cm_s: float = 220.0,
     _index: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Discover >0.7s fast aligned pursuit bouts spanning YOLO ID switches without relabeling raw IDs."""
-    idx = _index or _build_full_store_track_index(store, binding, scale, max_speed_cm_s=175.0)
+    idx = _index or _build_full_store_track_index(store, binding, scale, max_speed_cm_s=max_speed_cm_s)
     if idx is None:
         return []
     info = idx["info"]
@@ -1684,8 +1776,8 @@ def discover_id_switch_chasing_candidates(
     all_frames = idx["all_frames"]
     params = _resolve_parameters(binding, parameters)
     eff_req_s = max(float(min_duration_s), MIN_CLIP_DURATION_S_BY_BEHAVIOR["chasing"][0])
-    frame_min_cv = min(0.78, float(min_vel_alignment_cos))
-    frame_min_cp = min(0.65, float(min_pursuit_cos))
+    frame_min_cv = min(0.70, float(min_vel_alignment_cos))
+    frame_min_cp = min(0.58, float(min_pursuit_cos))
 
     # Collect ALL qualifying fast-pursuit pair-frames (never collapse to 1 pair per frame).
     HitTuple = tuple[int, int, int, float, float, float, float, float, float, float, float, float, float]
@@ -1695,7 +1787,7 @@ def discover_id_switch_chasing_candidates(
         fast = [
             (t, fd[t], vel[(f, t)])
             for t in fd
-            if (f, t) in vel and min_pair_speed_cm_s <= vel[(f, t)][2] <= 170.0 and fd[t][6] < 2.4 * med_area
+            if (f, t) in vel and min_pair_speed_cm_s <= vel[(f, t)][2] <= max_speed_cm_s and fd[t][6] < 2.4 * med_area
         ]
         if len(fast) < 2:
             continue
@@ -1771,7 +1863,7 @@ def discover_id_switch_chasing_candidates(
     # Chain compatible hits across frames into continuous ID-switch pursuit trajectories
     active_chains: list[list[HitTuple]] = []
     finished_chains: list[list[HitTuple]] = []
-    max_gap = max(4, int(round(0.20 * fps)))
+    max_gap = max(6, int(round(float(max_gap_s) * fps)))
     for f in sorted(frame_hits.keys()):
         still_active = []
         for ch_list in active_chains:
@@ -1792,7 +1884,8 @@ def discover_id_switch_chasing_candidates(
                 if not (0 < df <= max_gap):
                     continue
                 step_cm = math.hypot(h[3] - lh[3], h[4] - lh[4]) * cm_per_px
-                if step_cm > 20.0:
+                max_step_cm = min(60.0, 20.0 + 100.0 * (df / max(fps, 1.0)))
+                if step_cm > max_step_cm:
                     continue
                 dir_cos = h[10] * lh[10] + h[11] * lh[11]
                 if dir_cos < 0.30:
@@ -1869,7 +1962,7 @@ def discover_id_switch_chasing_candidates(
         span = te - ts
         if span < min_req_frames or (span / fps) <= eff_req_s + 1e-9:
             continue
-        if len(chain) < max(14, int(round(0.45 * span))):
+        if len(chain) < max(8, int(round(0.35 * span))):
             continue
         pairs = {(h[1], h[2]) for h in chain}
         if len(pairs) < 2:
@@ -1912,8 +2005,8 @@ def discover_id_switch_chasing_candidates(
             or vel_aligned_frac < min_vel_aligned_fraction - 1e-9
             or mean_cp < min_pursuit_cos
             or p25_cp < min_pursuit_p25_cos
-            or tail_cv < 0.75
-            or tail_cp < 0.65
+            or tail_cv < 0.68
+            or tail_cp < 0.55
             or net_disp < min_net_displacement_cm
             or trailing_frac > max_trailing_bystander_fraction + 1e-9
         ):
@@ -1989,6 +2082,18 @@ def discover_id_switch_chasing_candidates(
             np.array([f in onset_fs for f in range(ts, te)], dtype=bool),
             ts,
         ) or [[ts, ts + 1]]
+        all_hit_fs = {int(h[0]) for h in chain}
+        all_supp = _observed_support_intervals(
+            np.array([f in all_hit_fs for f in range(ts, te)], dtype=bool),
+            ts,
+        ) or [[ts, ts + 1]]
+        all_supp_count = int(sum(b - a for a, b in all_supp))
+        ev["canonical_support_frame_intervals"] = all_supp
+        ev["canonical_support_frame_count"] = all_supp_count
+        ev["observed_all_participants_frame_intervals"] = all_supp
+        ev["observed_all_participants_frame_count"] = all_supp_count
+        ev["inferred_or_partially_unobserved_frame_count"] = max(0, span - all_supp_count)
+        ev["boundary"] = EventBoundary(ts, te, ts, te, fps).as_dict()
         attach_social_roles(ev, "chase", onset_chaser, onset_chased, onset_supp)
         if not qualify_clip_duration(ev, fps, parameters=params)["ok"]:
             continue

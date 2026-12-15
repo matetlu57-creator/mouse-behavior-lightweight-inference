@@ -258,12 +258,13 @@ def _recompute_observation_and_boundary_fields(
         event = copy.deepcopy(dict(item))
         s_ev, e_ev = int(event["start_frame"]), int(event["end_frame"])
         mids_ev = {int(m) for m in event.get("mouse_ids", ())}
+        is_idsw = bool(event.get("has_visual_id_switch"))
         obs_mask = np.zeros(max(0, e_ev - s_ev), dtype=bool)
         for row in store.rows(s_ev, e_ev):
             fn = int(row.get("source_frame", row.get("frame", -1)))
             if s_ev <= fn < e_ev:
                 present = {int(d["track_id"]) for d in row.get("detections", ()) if "track_id" in d}
-                obs_mask[fn - s_ev] = mids_ev.issubset(present)
+                obs_mask[fn - s_ev] = (len(mids_ev & present) >= 2) if is_idsw else mids_ev.issubset(present)
         obs_intervals = _observed_support_intervals(obs_mask, s_ev)
         obs_count = int(obs_mask.sum())
         event["observed_all_participants_frame_intervals"] = obs_intervals
@@ -505,7 +506,6 @@ def _refine_and_select_events(
                     binding,
                     scale=scale,
                     parameters=params,
-                    min_isolated_fraction=0.85,
                 )
                 audit["discovered_isolation_count"] = len(refined_iso)
                 group_refined.extend(refined_iso)

@@ -1140,3 +1140,107 @@ def test_canonical_social_role_names_and_participants() -> None:
     assert tog_ev["role_status"] == "undirected_not_applicable"
     assert tog_ev["roles"] is None
     assert tog_ev["participants"] == []
+
+
+def test_chasing_high_dropout_blur_spike_and_id_switch_recovery() -> None:
+    fps = 30.0
+    scale = {"cm_per_pixel": 0.1, "reference_body_cm": 7.918}
+
+    # 1. Fast chase (~48 cm/s) with 0.40s (12-frame) dropout + 1-frame center blur spike -> RECOVERED
+    drop_spike_rows = []
+    for f in range(42):
+        x1 = 100.0 + f * 16.0
+        x2 = 180.0 + f * 16.0
+        if f == 7:
+            x1 += 120.0  # 1-frame outlier bounce (~360 cm/s jump/return)
+        if 15 <= f < 27:
+            # 12-frame tracking dropout of chaser (only leader observed)
+            drop_spike_rows.append(_row(f, fps, [_det_angled_head(2, (x2, 200.0), 0.0)]))
+            continue
+        drop_spike_rows.append(
+            _row(
+                f,
+                fps,
+                [
+                    _det_angled_head(1, (x1, 200.0), 0.0),
+                    _det_angled_head(2, (x2, 200.0), 0.0),
+                ],
+            )
+        )
+    res_drop_spike = segment_clipping_social_attack_chasing.refine_chasing_segments(
+        [
+            {
+                "event_id": "chase_drop_spike",
+                "canonical_behavior": "chase",
+                "mouse_ids": [1, 2],
+                "start_frame": 0,
+                "end_frame": 42,
+            }
+        ],
+        InMemoryTrackStore(drop_spike_rows),
+        {"source_video": {"fps": fps, "frame_count": 42}},
+        scale=scale,
+    )
+    assert len(res_drop_spike) == 1
+    assert res_drop_spike[0]["roles"]["summary_zh"] == "V1(追逐者) → V2(被追逐者)"
+
+    # 2. Fast chase broken mid-chase by YOLO visual ID switch (1->17) across 0.33s gap
+    #    where neither half alone reaches >0.7s -> recovered by refine_chasing_segments & refine_behavior_segments
+    idsw_rows = []
+    for f in range(47):
+        x_chase = 100.0 + f * 16.0
+        x_lead = 180.0 + f * 16.0
+        if 18 <= f < 28:
+            # 10-frame motion-blur gap during chase
+            idsw_rows.append(_row(f, fps, [_det_angled_head(2, (x_lead, 200.0), 0.0)]))
+            continue
+        chaser_tid = 1 if f < 18 else 17
+        idsw_rows.append(
+            _row(
+                f,
+                fps,
+                [
+                    _det_angled_head(chaser_tid, (x_chase, 200.0), 0.0),
+                    _det_angled_head(2, (x_lead, 200.0), 0.0),
+                ],
+            )
+        )
+    idsw_store = InMemoryTrackStore(idsw_rows)
+    idsw_binding = {"source_video": {"fps": fps, "frame_count": 47}}
+
+    res_idsw_local = segment_clipping_social_attack_chasing.refine_chasing_segments(
+        [
+            {
+                "event_id": "raw_chase_idsw_broken",
+                "canonical_behavior": "chase",
+                "mouse_ids": [1, 2],
+                "start_frame": 0,
+                "end_frame": 47,
+            }
+        ],
+        idsw_store,
+        idsw_binding,
+        scale=scale,
+    )
+    assert len(res_idsw_local) == 1
+    ev_loc = res_idsw_local[0]
+    assert ev_loc["has_visual_id_switch"] is True
+    assert ev_loc["parent_candidate_event_id"] == "raw_chase_idsw_broken"
+    assert set(ev_loc["mouse_ids"]) == {1, 2, 17}
+    assert ev_loc["endpoint_observed_track_ids"] == {"start": [1, 2], "end": [17, 2]}
+    assert ev_loc["observed_all_participants_frame_count"] >= 25
+    assert ev_loc["canonical_support_frame_count"] >= 25
+    assert endpoints_fully_observed(idsw_store, ev_loc, {"fps": fps, "frame_count": 47})
+
+    # Store-wide discovery inside refine_behavior_segments finds it even with zero raw candidates
+    refined_store, audit_store = segment_clipping.refine_behavior_segments(
+        [],
+        idsw_store,
+        idsw_binding,
+        scale=scale,
+        discover_id_switch_chasing=True,
+    )
+    assert audit_store["discovered_id_switch_chasing_count"] == 1
+    assert len(refined_store) == 1
+    assert refined_store[0]["has_visual_id_switch"] is True
+    assert set(refined_store[0]["mouse_ids"]) == {1, 2, 17}

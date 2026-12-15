@@ -61,6 +61,7 @@ from mouse_behavior.behavior.segment_clipping_individual import (
     refine_static_segments,
 )
 from mouse_behavior.behavior.segment_clipping_social import (
+    discover_id_switch_chasing_candidates,
     refine_approach_segments,
     refine_attack_segments,
     refine_chasing_segments,
@@ -208,6 +209,7 @@ def refine_behavior_segments(
     enable_huddle_sliding: bool = True,
     enable_approach_requalification: bool = False,
     enable_fine_cropping: bool = True,
+    discover_id_switch_chasing: bool = False,
     deduplicate_overlapping: bool = True,
     scene_guard: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -217,6 +219,7 @@ def refine_behavior_segments(
         "input_count": len(current),
         "huddle_audit": [],
         "approach_audit": [],
+        "discovered_id_switch_chasing_count": 0,
         "rejected_insufficient_participants": 0,
         "rejected_below_min_duration": 0,
         "rejected_duplicate_or_overlapping": 0,
@@ -267,6 +270,17 @@ def refine_behavior_segments(
                 audit["approach_audit"] = approach_crop_audit
         current = refine_attack_segments(current, store, binding, scale=scale, parameters=parameters)
         current = refine_chasing_segments(current, store, binding, scale=scale, parameters=parameters)
+        if discover_id_switch_chasing:
+            idsw_chases = discover_id_switch_chasing_candidates(
+                store,
+                binding,
+                scale=scale,
+                parameters=parameters,
+                existing_events=current,
+            )
+            if idsw_chases:
+                current.extend(idsw_chases)
+                audit["discovered_id_switch_chasing_count"] = len(idsw_chases)
         current = refine_contact_and_together_segments(
             current, store, binding, scale=scale, parameters=parameters
         )
