@@ -399,6 +399,7 @@ def _refine_and_select_events(
     audit: dict[str, Any] = {
         "pre_target_count": len(target_events),
         "discovered_chasing_count": 0,
+        "discovered_id_switch_chasing_count": 0,
         "discovered_isolation_count": 0,
         "social_selection_audit": {},
         "group_selection_audit": {},
@@ -409,7 +410,7 @@ def _refine_and_select_events(
         social_selected: list[dict[str, Any]] = []
         if target_keys & SOCIAL_KEYS:
             t_soc = time.monotonic()
-            social_refined, _ = refine_behavior_segments(
+            social_refined, social_refine_audit = refine_behavior_segments(
                 social_inputs,
                 cached_store,
                 binding,
@@ -418,16 +419,19 @@ def _refine_and_select_events(
                 enable_huddle_sliding=False,
                 enable_approach_requalification=False,
                 enable_fine_cropping=True,
+                discover_id_switch_chasing=("chasing" in target_keys),
+            )
+            audit["discovered_id_switch_chasing_count"] = int(
+                social_refine_audit.get("discovered_id_switch_chasing_count", 0)
             )
             LOGGER.info(
-                "[stage social_refine] %d -> %d events in %.2fs",
+                "[stage social_refine] %d -> %d events (+%d id_switch_chasing) in %.2fs",
                 len(social_inputs),
                 len(social_refined),
+                audit["discovered_id_switch_chasing_count"],
                 time.monotonic() - t_soc,
             )
 
-            # Skip discover_fight_ball_attack_episodes / discover_id_switch_chasing_candidates:
-            # those target YOLO ID-switch churn, which is absent on persistent RFID tracks.
             if "chasing" in target_keys:
                 t_fast = time.monotonic()
                 discovered_chases = discover_fast_chasing_candidates(
