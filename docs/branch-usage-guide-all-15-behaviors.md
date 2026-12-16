@@ -4,7 +4,7 @@
 
 - **GitHub 仓库**：`https://github.com/matetlu57-creator/mouse-behavior-lightweight-inference`
 - **推荐拉取分支**：`release/all-15-behaviors-clipping-20261125`
-- **nTrack + SAM + RFID 三类行为裁剪指南（群体同步运动 / 孤立 / 追逐）**：[`docs/ntrack-sam-3-behaviors-clipping-guide.md`](ntrack-sam-3-behaviors-clipping-guide.md)
+- **nTrack + SAM + RFID 三类行为裁剪指南（群体同步运动 / 孤立 / 追逐）**：[`docs/nTrack-SAM三类行为裁剪使用指南.md`](nTrack-SAM三类行为裁剪使用指南.md)
 - **模块架构参考**：[`docs/heuristic-and-clipping-architecture.md`](heuristic-and-clipping-architecture.md)
 - **数据契约参考**：[`docs/index.md`](index.md)
 
@@ -303,7 +303,7 @@ refined_events, refine_audit = refine_behavior_segments(
     enable_fine_cropping=True,
     discover_id_switch_chasing=True,
 )
-# 详细升级参数与输出字段示例见 docs/ntrack-sam-3-behaviors-clipping-guide.md
+# 详细升级参数与输出字段示例见 docs/nTrack-SAM三类行为裁剪使用指南.md
 
 # 3. 质量筛选与同鼠防重叠去重（max_per_behavior=None 表示不限制每类输出数量）
 selected_events, select_summary = select_behavior_segments(
