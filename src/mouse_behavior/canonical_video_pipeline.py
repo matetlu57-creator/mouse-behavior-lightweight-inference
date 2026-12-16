@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import tempfile
 from collections import defaultdict
+from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
@@ -997,6 +998,41 @@ def infer_all_behavior_events(
     )
 
 
+def _parse_clip_behaviors(clip_behaviors: Sequence[str] | str | None) -> set[str] | None:
+    """Normalize and validate an optional behavior allow-list for clip export."""
+    if clip_behaviors is None:
+        return None
+    from mouse_behavior.behavior.segment_clipping_common import (
+        MIN_CLIP_DURATION_S_BY_BEHAVIOR,
+        normalize_behavior_key,
+    )
+
+    if isinstance(clip_behaviors, str):
+        raw_items = [part.strip() for part in clip_behaviors.split(",") if part.strip()]
+    elif isinstance(clip_behaviors, (bytes, bytearray, bool)):
+        raise ValueError("clip_behaviors must be None, a comma-separated string, or a sequence of behavior names")
+    else:
+        try:
+            raw_items = []
+            for item in clip_behaviors:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(f"invalid clip behavior entry: {item!r}")
+                raw_items.append(item.strip())
+        except TypeError as exc:
+            raise ValueError(
+                "clip_behaviors must be None, a comma-separated string, or a sequence of behavior names"
+            ) from exc
+    if not raw_items:
+        raise ValueError("clip_behaviors must specify at least one valid behavior name")
+    allowed: set[str] = set()
+    for item in raw_items:
+        key = normalize_behavior_key(item)
+        if key not in MIN_CLIP_DURATION_S_BY_BEHAVIOR:
+            raise ValueError(f"unknown clip behavior: {item!r}")
+        allowed.add(key)
+    return allowed
+
+
 def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
                  mode: str = "all", source_receipt: Path | None = None,
                  expected_source_sha256: str | None = None, events_from: Path | None = None,
@@ -1006,7 +1042,8 @@ def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
                  comparison_reviews: Path | None = None, comparison_sample_id: str | None = None,
                  comparison_tracks: Path | None = None, target_overlay: bool = False,
                  enable_fine_cropping: bool = True, max_events_per_behavior: int | None = None,
-                 top_layer_only: bool = True) -> dict:
+                 top_layer_only: bool = True,
+                 clip_behaviors: Sequence[str] | str | None = None) -> dict:
     """Create a new independently inspectable run; never overwrite a prior run."""
     from mouse_behavior.visualization.behavior_packages import export_packages, render_full_package, reuse_full_package, write_manifests
     if output.exists() or output.is_symlink():
@@ -1036,6 +1073,7 @@ def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
         raise ValueError("enable_fine_cropping must be a boolean")
     if type(top_layer_only) is not bool:
         raise ValueError("top_layer_only must be a boolean")
+    allowed_clip_behaviors = _parse_clip_behaviors(clip_behaviors)
     if events_from is None and mode in {"all", "clips"} and not enable_fine_cropping:
         raise ValueError("enable_fine_cropping=True is required when exporting clips (mode='all' or 'clips')")
     output.mkdir(parents=True)
@@ -1151,6 +1189,20 @@ def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
                     }
                 receipt["clip_top_layer_only"] = top_layer_only
                 receipt["clip_top_layer_projection"] = clip_projection_audit
+                if allowed_clip_behaviors is not None:
+                    from mouse_behavior.behavior.segment_clipping_common import normalize_behavior_key
+
+                    before_filter = len(clip_events)
+                    clip_events = [
+                        ev
+                        for ev in clip_events
+                        if normalize_behavior_key(str(ev.get("canonical_behavior") or ev.get("behavior") or ""))
+                        in allowed_clip_behaviors
+                    ]
+                    receipt["clip_behaviors"] = sorted(allowed_clip_behaviors)
+                    receipt["clip_behavior_filter_suppressed"] = before_filter - len(clip_events)
+                else:
+                    receipt["clip_behaviors"] = None
                 rows = export_packages(output / "clips", Path(full["video_path"]), store, clip_events, binding, scale,
                                        workers=clip_workers, qualification_context=context, clip_preset=clip_preset,
                                        clip_context_seconds=clip_context_seconds, original_video=original_video,
@@ -1195,8 +1247,9 @@ def run_all_behaviors_pipeline(
     comparison_tracks: Path | None = None,
     target_overlay: bool = False,
     top_layer_only: bool = True,
+    clip_behaviors: Sequence[str] | str | None = None,
 ) -> dict:
-    """Run the unified pipeline recognizing all 15 retained behaviors and exporting all segments."""
+    """Run the unified pipeline recognizing all 15 retained behaviors and exporting requested segments."""
     return run_pipeline(
         video,
         cache,
@@ -1222,4 +1275,5 @@ def run_all_behaviors_pipeline(
         enable_fine_cropping=True,
         max_events_per_behavior=None,
         top_layer_only=top_layer_only,
+        clip_behaviors=clip_behaviors,
     )

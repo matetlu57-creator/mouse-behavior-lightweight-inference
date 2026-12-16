@@ -1045,3 +1045,108 @@ def test_project_top_layer_partial_two_group_masking_and_mixed_group_social_supp
         ("approach", (1, 3)),
     ]
     assert aud_shared["suppressed_individual_by_upper"] == 1
+
+
+def test_parse_clip_behaviors_and_pipeline_clip_filter(tmp_path: Path, monkeypatch) -> None:
+    from mouse_behavior.canonical_video_pipeline import _parse_clip_behaviors
+
+    assert _parse_clip_behaviors(None) is None
+    assert _parse_clip_behaviors("group_locomotion,isolation,chase") == {
+        "group_locomotion",
+        "isolation",
+        "chasing",
+    }
+    assert _parse_clip_behaviors(["Group locomotion", "Chasing", "Isolation"]) == {
+        "group_locomotion",
+        "isolation",
+        "chasing",
+    }
+    for bad in ("", "  , ", "nonexistent_behavior", True, [123]):
+        with pytest.raises(ValueError):
+            _parse_clip_behaviors(bad)  # type: ignore[arg-type]
+
+    # Invalid clip_behaviors rejected before creating output directory
+    bad_out = tmp_path / "bad_clip_beh_out"
+    with pytest.raises(ValueError, match="unknown clip behavior"):
+        run_pipeline(
+            tmp_path / "absent.mp4",
+            None,
+            bad_out,
+            tmp_path / "config.yaml",
+            clip_behaviors="not_a_behavior",
+        )
+    assert not bad_out.exists()
+
+    # Verify run_pipeline with clip_behaviors only exports the requested 3 behaviors' clips
+    fps, frame_count = 10.0, 120
+    video = tmp_path / "src_filter.mp4"
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), fps, (160, 96))
+    assert writer.isOpened()
+    for idx in range(frame_count):
+        writer.write(np.full((96, 160, 3), (idx * 2, 60, 180), np.uint8))
+    writer.release()
+
+    prior_dir = tmp_path / "prior_run"
+    prior_dir.mkdir()
+    db_path = prior_dir / "tracks.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE frames(frame INTEGER PRIMARY KEY,payload TEXT)")
+        for idx in range(frame_count):
+            row = {"frame": idx, "source_frame": idx, "time": idx / fps, "source_fps": fps, "detections": []}
+            conn.execute("INSERT INTO frames VALUES(?,?)", (idx, json.dumps(row)))
+    binding = {
+        "source_video": {
+            "path": str(video),
+            "sha256": packages._sha256(video),
+            "fps": fps,
+            "frame_count": frame_count,
+            "width": 160,
+            "height": 96,
+        },
+        "cache_status_sha256": "synthetic",
+        "chunk_sha256": {},
+    }
+    scale = {"cm_per_pixel": 0.1}
+    events = [
+        _ev("g_hud", "huddle", "Huddling", [1, 2, 3], 0, 80),
+        _ev("g_loco", "group_locomotion", "Group locomotion", [4, 5, 6], 0, 50),
+        _ev("g_iso", "isolation", "Isolation", [7], 0, 110, target_mouse_id=7),
+        _ev("s_chase", "chase", "Chasing", [8, 9], 10, 30, actor_id=8, target_id=9),
+        _ev("i_mov", "moving", "Moving", [10], 0, 40),
+    ]
+    (prior_dir / "input_binding.json").write_text(json.dumps(binding), encoding="utf-8")
+    (prior_dir / "scale_receipt.json").write_text(json.dumps(scale), encoding="utf-8")
+    (prior_dir / "events.json").write_text(json.dumps(events), encoding="utf-8")
+    prior_receipt = {
+        "status": "complete",
+        "mode": "infer",
+        "payload_sha256": {
+            name: packages._sha256(prior_dir / name)
+            for name in ("events.json", "tracks.sqlite", "scale_receipt.json", "input_binding.json")
+        },
+    }
+    (prior_dir / "run_receipt.json").write_text(json.dumps(prior_receipt), encoding="utf-8")
+
+    monkeypatch.setattr("mouse_behavior.canonical_video_pipeline.verify_rule_execution_binding", lambda _b: None)
+    captured_events: list[dict] = []
+
+    def _fake_export(out_dir, video_path, store, clip_evs, bind, sc, **kw):
+        captured_events.extend(clip_evs)
+        return []
+
+    monkeypatch.setattr("mouse_behavior.visualization.behavior_packages.export_packages", _fake_export)
+
+    out_dir = tmp_path / "filtered_clips_out"
+    receipt = run_pipeline(
+        video,
+        None,
+        out_dir,
+        tmp_path / "config.yaml",
+        mode="clips",
+        events_from=prior_dir,
+        original_video=True,
+        clip_behaviors="group_locomotion,isolation,chase",
+    )
+    assert receipt["clip_behaviors"] == ["chasing", "group_locomotion", "isolation"]
+    assert receipt["clip_behavior_filter_suppressed"] == 2
+    assert {ev["canonical_behavior"] for ev in captured_events} == {"group_locomotion", "isolation", "chase"}

@@ -52,6 +52,8 @@ def main() -> int:
                         help="Project exported clips to each mouse's highest active behavior layer (Group > Social > Individual; default)")
     parser.add_argument("--all-layer-clips", dest="top_layer_only", action="store_false",
                         help="Export clips from all 3 layers without top-layer presentation masking")
+    parser.add_argument("--clip-behaviors", default=None,
+                        help="Optional comma-separated behavior names to export clips for, disabling clip output for all other behaviors (e.g. group_locomotion,isolation,chase)")
     args = parser.parse_args()
     mode = args.mode
     if args.render_full or args.export_clips:
@@ -69,7 +71,8 @@ def main() -> int:
                            comparison_tracks=args.comparison_tracks, target_overlay=args.target_overlay,
                            enable_fine_cropping=enable_fine_cropping,
                            max_events_per_behavior=args.max_events_per_behavior,
-                           top_layer_only=args.top_layer_only)
+                           top_layer_only=args.top_layer_only,
+                           clip_behaviors=args.clip_behaviors)
     logging.info("Complete: %s | events=%d clips=%d", args.output.resolve(), receipt["event_count"], receipt["clip_count"])
     return 0
 
