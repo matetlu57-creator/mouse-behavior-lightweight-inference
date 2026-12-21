@@ -44,6 +44,7 @@ DEFAULT_BEHAVIORS = "chase,attack,huddle,social_clustering,dispersal,group_locom
 
 SOCIAL_KEYS = frozenset({"approach", "attack", "chasing", "head_contact", "tail_contact", "together"})
 GROUP_KEYS = frozenset({"huddle", "social_clustering", "dispersal", "group_locomotion", "isolation"})
+DL_COLLECTIVE_GROUP_KEYS = frozenset({"huddle", "social_clustering", "dispersal", "group_locomotion"})
 BEHAVIOR_NON_OVERLAP_PRIORITY: dict[str, int] = {
     "attack": 0,
     "chasing": 1,
@@ -601,6 +602,9 @@ def run_session(
     strict_non_overlapping: bool = True,
     consolidate_sam2_overlaps: bool = True,
     mode: str = "clips",
+    group_backend: str = "dl_group_v3_1",
+    group_model_dir: Path | None = None,
+    group_device: str = "auto",
 ) -> dict[str, Any]:
     """Run full nTrack-SAM canonical inference, modular refinement, RFID enrichment, and clip export for one session."""
     if original_video and target_overlay:
@@ -645,8 +649,26 @@ def run_session(
             time.monotonic() - t_bind,
         )
 
-        params = config_seed_parameters(load_config(resolved_config))
-        binding.update(rule_execution_binding(params, posture_mode="disabled"))
+        raw_cfg = load_config(resolved_config)
+        params = config_seed_parameters(raw_cfg)
+        group_dl_cfg = raw_cfg.get("group_dl") if isinstance(raw_cfg.get("group_dl"), dict) else {}
+        eff_group_backend = (
+            group_backend if (target_keys & DL_COLLECTIVE_GROUP_KEYS) else "heuristic"
+        )
+        eff_group_model_dir = (
+            group_model_dir if group_model_dir is not None else group_dl_cfg.get("model_dir")
+        )
+        eff_group_device = (
+            group_device if group_device != "auto" else str(group_dl_cfg.get("device", "auto"))
+        )
+        binding.update(
+            rule_execution_binding(
+                params,
+                posture_mode="disabled",
+                group_backend=eff_group_backend,
+                group_model_dir=eff_group_model_dir,
+            )
+        )
         binding["clipping_duration_policy"] = "calibrated_clip_v1"
 
         t_infer = time.monotonic()
@@ -661,6 +683,9 @@ def run_session(
             posture_mode="disabled",
             enable_fine_cropping=False,
             max_events_per_behavior=None,
+            group_backend=eff_group_backend,
+            group_model_dir=eff_group_model_dir,
+            group_device=eff_group_device,
         )
         LOGGER.info(
             "[stage infer_video_events] %d merged events in %.2fs",
@@ -779,6 +804,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Suppress SAM2 boxes colliding with YOLO or other SAM2 tracks (default: enabled)",
     )
     parser.add_argument("--mode", choices=("infer", "clips"), default="clips")
+    parser.add_argument(
+        "--group-backend",
+        choices=("dl_group_v3_1", "heuristic"),
+        default="dl_group_v3_1",
+        help="Backend for the 4 collective group behaviors (auto-falls back to heuristic if none targeted)",
+    )
+    parser.add_argument("--group-model-dir", type=Path, default=None)
+    parser.add_argument("--group-device", default="auto")
     return parser
 
 
@@ -804,6 +837,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             strict_non_overlapping=args.strict_non_overlapping,
             consolidate_sam2_overlaps=args.consolidate_sam2,
             mode=args.mode,
+            group_backend=args.group_backend,
+            group_model_dir=args.group_model_dir,
+            group_device=args.group_device,
         )
         LOGGER.info(
             "Session %s complete: %d events, %d clips in %.2fs",
@@ -837,6 +873,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             strict_non_overlapping=args.strict_non_overlapping,
             consolidate_sam2_overlaps=args.consolidate_sam2,
             mode=args.mode,
+            group_backend=args.group_backend,
+            group_model_dir=args.group_model_dir,
+            group_device=args.group_device,
         )
         aggregate_counts.update(receipt.get("counts_by_behavior", {}))
         session_summaries.append(

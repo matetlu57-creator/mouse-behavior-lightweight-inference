@@ -54,6 +54,12 @@ def main() -> int:
                         help="Export clips from all 3 layers without top-layer presentation masking")
     parser.add_argument("--clip-behaviors", default=None,
                         help="Optional comma-separated behavior names to export clips for, disabling clip output for all other behaviors (e.g. group_locomotion,isolation,chase)")
+    parser.add_argument("--group-backend", choices=("dl_group_v3_1", "heuristic"), default="dl_group_v3_1",
+                        help="Backend for the 4 collective group behaviors (default: dl_group_v3_1; isolation remains heuristic)")
+    parser.add_argument("--group-model-dir", type=Path, default=None,
+                        help="Optional override directory for Group v3.1 weights (default: config group_dl.model_dir)")
+    parser.add_argument("--group-device", default="auto",
+                        help="Torch device for Group v3.1 inference (auto/cuda/cpu)")
     args = parser.parse_args()
     mode = args.mode
     if args.render_full or args.export_clips:
@@ -72,7 +78,10 @@ def main() -> int:
                            enable_fine_cropping=enable_fine_cropping,
                            max_events_per_behavior=args.max_events_per_behavior,
                            top_layer_only=args.top_layer_only,
-                           clip_behaviors=args.clip_behaviors)
+                           clip_behaviors=args.clip_behaviors,
+                           group_backend=args.group_backend,
+                           group_model_dir=args.group_model_dir,
+                           group_device=args.group_device)
     logging.info("Complete: %s | events=%d clips=%d", args.output.resolve(), receipt["event_count"], receipt["clip_count"])
     return 0
 

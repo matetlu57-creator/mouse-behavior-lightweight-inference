@@ -16,10 +16,9 @@ from numbers import Real
 from pathlib import Path
 
 import cv2
-import imageio_ffmpeg
 import numpy as np
 
-from mouse_behavior.evaluation.segment_export import _sha256, _verify_video, _write_json
+from mouse_behavior.evaluation.segment_export import _get_ffmpeg_exe, _sha256, _verify_video, _write_json
 from mouse_behavior.behavior.hierarchy_schema import (
     ALL_HIERARCHY_CANONICAL_BEHAVIORS,
     DIRECTED_ROLE_LABELS,
@@ -318,7 +317,7 @@ def _render_video(source: Path, target: Path, store, events: list[dict], info: d
     width, height = info["width"], info["height"]
     if width % 2 or height % 2:
         raise ValueError("H.264/yuv420p with preserved dimensions requires even width and height")
-    command = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
+    command = [_get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
                "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}", "-r", str(fps),
                "-i", "pipe:0", "-an", "-c:v", clip_codec, "-threads", "1"]
     command += (["-preset", clip_preset, "-crf", "21"] if clip_codec == "libx264"
@@ -669,7 +668,7 @@ def _export_one_package(root: Path, rendered: Path, store, event: dict,
         # margin avoids timestamp rounding at a CFR frame boundary. Reset PTS
         # before CFR output so the margin cannot duplicate the first frame.
         seek_time = max(0., (start - .5) / seek_fps)
-        command = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
+        command = [_get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
                    "-threads", "1", "-ss", f"{seek_time:.12f}", "-i", str(rendered.resolve()),
                    "-map", "0:v:0", "-filter_threads", "1", "-vf",
                    f"setpts=N/({info['fps']}*TB)", "-frames:v", str(end - start),

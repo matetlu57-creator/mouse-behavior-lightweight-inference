@@ -54,13 +54,31 @@ PAIR_LABELS = {"approach": "approach", "chasing": "chase", "attack": "attack",
                "tail_contact": "nose_tail_contact"}
 
 
-def rule_execution_binding(parameters, posture_mode: str = "disabled") -> dict:
+_VALID_GROUP_BACKENDS = ("heuristic", "dl_group_v3_1")
+_DL_GROUP_SOURCE_MODULES = (
+    "mouse_behavior.dl.group_data_v3",
+    "mouse_behavior.dl.group_features_v3",
+    "mouse_behavior.dl.group_models_v3",
+    "mouse_behavior.dl.group_video_v3",
+    "mouse_behavior.dl.group_v3_adapter",
+)
+
+
+def rule_execution_binding(
+    parameters,
+    posture_mode: str = "disabled",
+    *,
+    group_backend: str = "heuristic",
+    group_model_dir: str | Path | None = None,
+) -> dict:
     """Portable source closure plus the live values used by qualification.
 
     Source hashes alone cannot detect an in-memory default replacement. Record
     both module defaults and bound function defaults, including the full v3
     temporal configuration, so old events cannot acquire new qualification.
     """
+    if group_backend not in _VALID_GROUP_BACKENDS:
+        raise ValueError(f"group_backend must be one of {_VALID_GROUP_BACKENDS}, got {group_backend!r}")
     from mouse_behavior.evaluation.exported_dataset import EXPORTED_DATASET_SOURCE_FILES
     from mouse_behavior.behavior.duration_policy import resolve_duration_policy
     from mouse_behavior.behavior import individual_rules
@@ -92,6 +110,11 @@ def rule_execution_binding(parameters, posture_mode: str = "disabled") -> dict:
         functions.append(posture_rules.infer_posture)
         sources.update(module.__name__ for module in (posture_adapter, posture_measurements, posture_rules))
         sources.add("mouse_behavior.behavior.review_reconciliation")
+    model_manifest: dict[str, str] | None = None
+    if group_backend == "dl_group_v3_1":
+        from mouse_behavior.dl.group_v3_adapter import group_v3_model_manifest_sha256
+        sources.update(_DL_GROUP_SOURCE_MODULES)
+        model_manifest = group_v3_model_manifest_sha256(group_model_dir)
     defaults = {module.__name__: {name: asdict(value) for name, value in vars(module).items()
                                  if name.startswith("DEFAULT_") and is_dataclass(value) and not isinstance(value, type)}
                 for module in modules}
@@ -103,6 +126,9 @@ def rule_execution_binding(parameters, posture_mode: str = "disabled") -> dict:
                 for behavior in sorted(DISPLAY_LABELS)}
     runtime = dict(schema_version=1, posture_mode=posture_mode, effective_parameters=asdict(parameters),
                    module_defaults=defaults, bound_function_defaults=bound_defaults, duration_policies=policies)
+    if group_backend == "dl_group_v3_1":
+        runtime["group_backend"] = group_backend
+        runtime["group_model_manifest_sha256"] = model_manifest
     # Resolve the static adapter closure relative to the installed package, not
     # the checkout directory. Absolute installation paths are never identity keys.
     package = Path(__file__).resolve().parent
@@ -111,9 +137,15 @@ def rule_execution_binding(parameters, posture_mode: str = "disabled") -> dict:
         relative = module.removeprefix("mouse_behavior.").replace(".", "/")
         path = package / f"{relative}.py"
         hashes[module] = _sha256(path)
-    return dict(rule_snapshot_schema=1, rule_runtime_snapshot=runtime,
-                rule_source_sha256=hashes, rule_policy=policy_receipt(),
-                effective_parameters=asdict(parameters), posture_mode=posture_mode)
+    result = dict(rule_snapshot_schema=1, rule_runtime_snapshot=runtime,
+                  rule_source_sha256=hashes, rule_policy=policy_receipt(),
+                  effective_parameters=asdict(parameters), posture_mode=posture_mode)
+    if group_backend == "dl_group_v3_1":
+        result["group_backend"] = group_backend
+        result["group_model_manifest_sha256"] = model_manifest
+        if group_model_dir is not None:
+            result["group_model_dir"] = str(group_model_dir)
+    return result
 
 
 def verify_rule_execution_binding(binding: dict, *, required: bool = True) -> None:
@@ -125,8 +157,12 @@ def verify_rule_execution_binding(binding: dict, *, required: bool = True) -> No
             or not isinstance(binding.get("effective_parameters"), dict)):
         raise ValueError("legacy rule snapshot is unsafe for rerender/export; rerun inference to migrate")
     from mouse_behavior.evaluation.exported_dataset_models import HeuristicParameters
-    expected = rule_execution_binding(HeuristicParameters(**binding["effective_parameters"]),
-                                      binding.get("posture_mode", "disabled"))
+    expected = rule_execution_binding(
+        HeuristicParameters(**binding["effective_parameters"]),
+        binding.get("posture_mode", "disabled"),
+        group_backend=binding.get("group_backend", "heuristic"),
+        group_model_dir=binding.get("group_model_dir"),
+    )
     for key, value in expected.items():
         if binding.get(key) != value:
             raise ValueError(f"rule policy/source snapshot changed ({key}); rerun inference")
@@ -497,7 +533,8 @@ def _individual_config(params, *, enable_posture_screen: bool = False):
 
 def infer_window_events(rows: list[dict], fps: float, scale: dict, params, *,
                         posture_mode: str = "disabled",
-                        comparison_review: ReviewedComparisonScope | None = None) -> tuple[list[dict], dict]:
+                        comparison_review: ReviewedComparisonScope | None = None,
+                        skip_collective_group: bool = False) -> tuple[list[dict], dict]:
     """Run the canonical three domains with every observed visual ID retained."""
     if posture_mode not in {"disabled", "v3_review", "calibrated"}:
         raise ValueError("posture_mode must be disabled, v3_review, or calibrated")
@@ -578,7 +615,8 @@ def infer_window_events(rows: list[dict], fps: float, scale: dict, params, *,
                                 (np.arange(len(mask)) >= start) & (np.arange(len(mask)) < end)),
                             interaction_semantics="endpoint proximity evidence; physical interaction requires review")
                     result.append(event)
-    candidates = (*group_rule_candidates(features, params, ()), *isolation_candidates(features, params,
+    collective_candidates = () if skip_collective_group else group_rule_candidates(features, params, ())
+    candidates = (*collective_candidates, *isolation_candidates(features, params,
         excluded_pairs=comparison_review.pairs if comparison_review else ()))
     audit["isolation_comparison_review"] = comparison_review.as_dict() if comparison_review else None
     slots = {int(track): slot for slot, track in enumerate(features.track_ids)}
@@ -686,9 +724,11 @@ def merge_events(events: list[dict]) -> list[dict]:
 def _infer_core_task(spec: tuple) -> tuple[list[dict], dict]:
     database, fps, scale, params, begin, end, window_start, window_end, posture_mode = spec[:9]
     comparison_review = spec[9] if len(spec) > 9 else None
+    skip_collective_group = bool(spec[10]) if len(spec) > 10 else False
     rows = TrackStore(Path(database)).window(window_start, window_end)
     selected, audit = infer_window_events(rows, fps, scale, params, posture_mode=posture_mode,
-                                         comparison_review=comparison_review)
+                                         comparison_review=comparison_review,
+                                         skip_collective_group=skip_collective_group)
     audit.update(window_start=window_start, window_end=window_end, core_start=begin, core_end=end)
     events = []
     for event in selected:
@@ -737,7 +777,20 @@ def infer_video_events(store: TrackStore, binding: dict, scale: dict, params, *,
                        workers: int = 1, posture_mode: str = "disabled",
                        enable_fine_cropping: bool = True,
                        max_events_per_behavior: int | None = None,
-                       enforce_hierarchical_arbitration: bool = True) -> tuple[list[dict], dict]:
+                       enforce_hierarchical_arbitration: bool = True,
+                       group_backend: str = "heuristic",
+                       group_model_dir: str | Path | None = None,
+                       group_device: str = "auto",
+                       group_macro_window_s: float = 180.0,
+                       group_macro_overlap_s: float = 30.0,
+                       group_use_id_recovery: bool = False) -> tuple[list[dict], dict]:
+    if group_backend not in _VALID_GROUP_BACKENDS:
+        raise ValueError(f"group_backend must be one of {_VALID_GROUP_BACKENDS}, got {group_backend!r}")
+    if group_use_id_recovery:
+        raise ValueError(
+            "group_use_id_recovery=True is disabled: missing identities must not be inferred from position/pose/motion"
+        )
+    use_dl_group = (group_backend == "dl_group_v3_1")
     fps, total = binding["source_video"]["fps"], binding["source_video"]["frame_count"]
     if not math.isfinite(core_seconds) or core_seconds <= 0 or not math.isfinite(context_seconds) or context_seconds < 10:
         raise ValueError("core seconds must be positive and context must be at least 10 seconds")
@@ -752,7 +805,7 @@ def infer_video_events(store: TrackStore, binding: dict, scale: dict, params, *,
         end = min(total, begin + core)
         window_start, window_end = max(0, begin - context), min(total, end + context)
         specs.append((str(store.path.resolve()), fps, scale, params, begin, end, window_start, window_end, posture_mode,
-                      comparison_review))
+                      comparison_review, use_dl_group))
     # Only small immutable task descriptions cross process boundaries. Each
     # child reads its own bounded context from SQLite in read-only mode.
     completed = []
@@ -782,6 +835,22 @@ def infer_video_events(store: TrackStore, binding: dict, scale: dict, params, *,
         posture_events, posture_resolution = resolve_posture_window_audits(audits, fps)
         events = [event for event in events if event.get("posture_engine") != "v3_decoupled"] + posture_events
     merged = merge_events(events)
+    dl_group_audit: dict[str, Any] = {}
+    if use_dl_group:
+        from mouse_behavior.dl.group_v3_adapter import infer_group_v3_from_store
+        dl_events, dl_group_audit = infer_group_v3_from_store(
+            store,
+            binding,
+            scale,
+            model_dir=group_model_dir,
+            device=group_device,
+            macro_window_s=group_macro_window_s,
+            macro_overlap_s=group_macro_overlap_s,
+            enforce_rules=True,
+            use_id_recovery=group_use_id_recovery,
+            parameters=params,
+        )
+        merged.extend(dl_events)
     isolation_audit = whole_range_isolation_audit(store, binding, scale, params)
     # Mean speed is not monotone under overlapping-window unions: two fast
     # qualifying parents can share their fastest portion. Recheck the union
@@ -965,6 +1034,8 @@ def infer_video_events(store: TrackStore, binding: dict, scale: dict, params, *,
                                      hierarchical_arbitration_audit=hier_audit,
                                      hierarchical_containment_consistency=hier_cons,
                                      social_config_name="UNIFIED_SOCIAL_HEURISTIC_CONFIG",
+                                     group_backend=group_backend,
+                                     dl_group_audit=dl_group_audit,
                                      enable_fine_cropping=enable_fine_cropping,
                                      max_events_per_behavior=max_events_per_behavior,
                                      workers=workers, track_truncation=False, boundary_approximation=True,
@@ -982,8 +1053,14 @@ def infer_all_behavior_events(
     workers: int = 1,
     enable_fine_cropping: bool = True,
     max_events_per_behavior: int | None = None,
+    group_backend: str = "heuristic",
+    group_model_dir: str | Path | None = None,
+    group_device: str = "auto",
+    group_macro_window_s: float = 180.0,
+    group_macro_overlap_s: float = 30.0,
+    group_use_id_recovery: bool = False,
 ) -> tuple[list[dict], dict]:
-    """Infer all 15 retained heuristic behaviors with modular fine-cropping and no segment count cap."""
+    """Infer all 15 retained behaviors with modular fine-cropping and no segment count cap."""
     return infer_video_events(
         store,
         binding,
@@ -995,6 +1072,12 @@ def infer_all_behavior_events(
         posture_mode="calibrated",
         enable_fine_cropping=enable_fine_cropping,
         max_events_per_behavior=max_events_per_behavior,
+        group_backend=group_backend,
+        group_model_dir=group_model_dir,
+        group_device=group_device,
+        group_macro_window_s=group_macro_window_s,
+        group_macro_overlap_s=group_macro_overlap_s,
+        group_use_id_recovery=group_use_id_recovery,
     )
 
 
@@ -1043,7 +1126,13 @@ def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
                  comparison_tracks: Path | None = None, target_overlay: bool = False,
                  enable_fine_cropping: bool = True, max_events_per_behavior: int | None = None,
                  top_layer_only: bool = True,
-                 clip_behaviors: Sequence[str] | str | None = None) -> dict:
+                 clip_behaviors: Sequence[str] | str | None = None,
+                 group_backend: str = "heuristic",
+                 group_model_dir: str | Path | None = None,
+                 group_device: str = "auto",
+                 group_macro_window_s: float = 180.0,
+                 group_macro_overlap_s: float = 30.0,
+                 group_use_id_recovery: bool = False) -> dict:
     """Create a new independently inspectable run; never overwrite a prior run."""
     from mouse_behavior.visualization.behavior_packages import export_packages, render_full_package, reuse_full_package, write_manifests
     if output.exists() or output.is_symlink():
@@ -1073,14 +1162,26 @@ def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
         raise ValueError("enable_fine_cropping must be a boolean")
     if type(top_layer_only) is not bool:
         raise ValueError("top_layer_only must be a boolean")
+    if group_backend not in _VALID_GROUP_BACKENDS:
+        raise ValueError(f"group_backend must be one of {_VALID_GROUP_BACKENDS}, got {group_backend!r}")
+    if group_use_id_recovery:
+        raise ValueError(
+            "group_use_id_recovery=True is disabled: missing identities must not be inferred from position/pose/motion"
+        )
     allowed_clip_behaviors = _parse_clip_behaviors(clip_behaviors)
     if events_from is None and mode in {"all", "clips"} and not enable_fine_cropping:
         raise ValueError("enable_fine_cropping=True is required when exporting clips (mode='all' or 'clips')")
     output.mkdir(parents=True)
     enabled_list = list(DISPLAY_LABELS) if posture_mode == "calibrated" else list(ENABLED_BEHAVIORS)
     disabled_list = [] if posture_mode == "calibrated" else ["grooming", "rearing"]
+    route_label = (
+        "canonical confirmed_rules + individual_rules + dl_group_v3_1 (isolation heuristic)"
+        if group_backend == "dl_group_v3_1"
+        else "canonical confirmed_rules + individual_rules + group_event_rules"
+    )
     receipt: dict[str, Any] = dict(status="running", mode=mode, requires_review=True,
-                                  route="canonical confirmed_rules + individual_rules + group_event_rules",
+                                  route=route_label,
+                                  group_backend=group_backend,
                                   enabled_behaviors=enabled_list, disabled_behaviors=disabled_list)
     receipt.update(posture_mode=posture_mode,
                    posture_review_behaviors=["grooming", "rearing"] if posture_mode in {"v3_review", "calibrated"} else [],
@@ -1119,14 +1220,33 @@ def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
             store = TrackStore(output / "tracks.sqlite")
             if comparison_reviews is not None:
                 bind_comparison_review(binding, store, comparison_reviews, comparison_sample_id, comparison_tracks)
-            params = config_seed_parameters(load_config(config))
-            binding.update(rule_execution_binding(params, posture_mode))
+            raw_cfg = load_config(config)
+            params = config_seed_parameters(raw_cfg)
+            group_dl_cfg = raw_cfg.get("group_dl") if isinstance(raw_cfg.get("group_dl"), dict) else {}
+            eff_group_model_dir = group_model_dir if group_model_dir is not None else group_dl_cfg.get("model_dir")
+            eff_group_device = group_device if group_device != "auto" else str(group_dl_cfg.get("device", "auto"))
+            eff_macro_win = float(group_dl_cfg.get("macro_window_s", group_macro_window_s)) if group_macro_window_s == 180.0 else float(group_macro_window_s)
+            eff_macro_ov = float(group_dl_cfg.get("macro_overlap_s", group_macro_overlap_s)) if group_macro_overlap_s == 30.0 else float(group_macro_overlap_s)
+            binding.update(
+                rule_execution_binding(
+                    params,
+                    posture_mode,
+                    group_backend=group_backend,
+                    group_model_dir=eff_group_model_dir,
+                )
+            )
             if enable_fine_cropping:
                 binding["clipping_duration_policy"] = "calibrated_clip_v1"
             events, audit = infer_video_events(store, binding, scale, params, core_seconds=core_seconds,
                                                context_seconds=context_seconds, workers=workers, posture_mode=posture_mode,
                                                enable_fine_cropping=enable_fine_cropping,
-                                               max_events_per_behavior=max_events_per_behavior)
+                                               max_events_per_behavior=max_events_per_behavior,
+                                               group_backend=group_backend,
+                                               group_model_dir=eff_group_model_dir,
+                                               group_device=eff_group_device,
+                                               group_macro_window_s=eff_macro_win,
+                                               group_macro_overlap_s=eff_macro_ov,
+                                               group_use_id_recovery=group_use_id_recovery)
             receipt.update(inference_audit=audit, seeded_parameters=asdict(params), policy=policy_receipt(),
                            config_path=str(config.resolve()), config_sha256=_sha256(config))
         _write_json(output / "input_binding.json", binding)
@@ -1248,6 +1368,12 @@ def run_all_behaviors_pipeline(
     target_overlay: bool = False,
     top_layer_only: bool = True,
     clip_behaviors: Sequence[str] | str | None = None,
+    group_backend: str = "heuristic",
+    group_model_dir: str | Path | None = None,
+    group_device: str = "auto",
+    group_macro_window_s: float = 180.0,
+    group_macro_overlap_s: float = 30.0,
+    group_use_id_recovery: bool = False,
 ) -> dict:
     """Run the unified pipeline recognizing all 15 retained behaviors and exporting requested segments."""
     return run_pipeline(
@@ -1276,4 +1402,10 @@ def run_all_behaviors_pipeline(
         max_events_per_behavior=None,
         top_layer_only=top_layer_only,
         clip_behaviors=clip_behaviors,
+        group_backend=group_backend,
+        group_model_dir=group_model_dir,
+        group_device=group_device,
+        group_macro_window_s=group_macro_window_s,
+        group_macro_overlap_s=group_macro_overlap_s,
+        group_use_id_recovery=group_use_id_recovery,
     )

@@ -241,6 +241,10 @@ def predict_features(
     enable_posture_screen: bool = False,
     eval_window: tuple[int, int] | None = None,
     arena_bounds_cm: tuple[float, float, float, float] | None = None,
+    group_backend: str = "heuristic",
+    group_model_dir: str | None = None,
+    group_device: str = "auto",
+    group_use_id_recovery: bool = False,
 ) -> dict[str, Any]:
     """Infer behavior evidence for every visible ID without consulting annotations.
 
@@ -1133,7 +1137,56 @@ def predict_features(
             )
         )
 
-    if parameters.confirmed_rules_v1 > 0:
+    if group_backend not in ("heuristic", "dl_group_v3_1"):
+        raise ValueError(f"group_backend must be 'heuristic' or 'dl_group_v3_1', got {group_backend!r}")
+    if group_use_id_recovery:
+        raise ValueError(
+            "group_use_id_recovery=True is disabled: missing identities must not be inferred from position/pose/motion"
+        )
+    if group_backend == "dl_group_v3_1":
+        from mouse_behavior.dl.group_v3_adapter import infer_group_v3_events_from_features
+
+        dl_events = infer_group_v3_events_from_features(
+            features,
+            model_dir=group_model_dir,
+            device=group_device,
+            enforce_rules=True,
+            use_id_recovery=group_use_id_recovery,
+        )
+        grouped: dict[str, dict[str, float]] = {
+            name: {} for name in ("huddle", "social_clustering", "group_locomotion", "dispersal")
+        }
+        group_events = []
+        for dl_ev in dl_events:
+            beh = str(dl_ev["canonical_behavior"])
+            mids = [int(m) for m in dl_ev["mouse_ids"]]
+            key = ",".join(map(str, mids))
+            dur_s = float(dl_ev["duration_s"])
+            conf = float(dl_ev["confidence"])
+            grouped[beh][key] = max(grouped[beh].get(key, 0.0), dur_s)
+            group_events.append(
+                {
+                    "behavior": beh,
+                    "member_ids": mids,
+                    "score": dur_s,
+                    "evidence_seconds": dur_s,
+                    "confidence": conf,
+                    "cohesion": conf,
+                    "detector_backend": str(dl_ev["detector_backend"]),
+                    "temporal_support": "clip_local_half_open_event_frame_intervals",
+                    "frame_intervals": ((int(dl_ev["start_frame"]), int(dl_ev["end_frame"])),),
+                    "support_frame_intervals": ((int(dl_ev["start_frame"]), int(dl_ev["end_frame"])),),
+                    "dl_group_v3_metrics": dict(dl_ev.get("dl_group_v3_metrics") or {}),
+                }
+            )
+        huddle_groups = grouped["huddle"]
+        cluster_groups = grouped["social_clustering"]
+        locomotion_groups = grouped["group_locomotion"]
+        dispersal_groups = grouped["dispersal"]
+        for values in identity_scores.values():
+            for name in grouped:
+                values[name] = 0.0
+    elif parameters.confirmed_rules_v1 > 0:
         # The public current profile must execute the same group rules as the
         # direct audit/scorer. Historical legacy masks above cannot override it.
         from .group_event_rules import group_rule_candidates
@@ -1245,7 +1298,11 @@ def predict_features(
         if not g_mids or g_score <= 0.0:
             continue
         ivs = gev.get("frame_intervals")
-        group_fields = {name: gev[name] for name in ("cohesion", "core_mouse_ids") if name in gev}
+        group_fields = {
+            name: gev[name]
+            for name in ("cohesion", "core_mouse_ids", "detector_backend", "dl_group_v3_metrics")
+            if name in gev
+        }
         g_support = gev.get("support_frame_intervals")
         valid_win = valid[win_s:win_e] if use_eval_crop else valid
         observed_group = valid_win[:, [track_slot[tid] for tid in g_mids]].all(axis=1)
@@ -1262,7 +1319,11 @@ def predict_features(
                 if iv_e_i <= iv_s_i:
                     continue
                 obs_g_frac = float(observed_group[iv_s_i:iv_e_i].mean())
-                g_conf = float(np.clip(obs_g_frac * (0.40 + 0.60 * g_coh), 0.0, 1.0))
+                g_conf = (
+                    float(gev["confidence"])
+                    if gev.get("detector_backend") == "dl_group_v3_1" and "confidence" in gev
+                    else float(np.clip(obs_g_frac * (0.40 + 0.60 * g_coh), 0.0, 1.0))
+                )
                 hier_raw_events.append(
                     {
                         "event_id": f"grp_{g_beh}_{'_'.join(map(str, g_mids))}_{iv_s_i}_{iv_e_i}_{g_idx}_{iv_i}",
@@ -1284,7 +1345,11 @@ def predict_features(
                     "start_frame": 0,
                     "end_frame": n_frames_total,
                     "score": g_score,
-                    "confidence": float(np.clip(0.40 + 0.60 * g_coh, 0.0, 1.0)),
+                    "confidence": (
+                        float(gev["confidence"])
+                        if gev.get("detector_backend") == "dl_group_v3_1" and "confidence" in gev
+                        else float(np.clip(0.40 + 0.60 * g_coh, 0.0, 1.0))
+                    ),
                     **group_fields,
                 }
             )

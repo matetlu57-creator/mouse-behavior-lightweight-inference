@@ -39,6 +39,7 @@ from mouse_behavior.behavior.segment_clipping_common import (
     endpoints_fully_observed,
     event_participant_ids,
     is_process_boundary_closed,
+    max_duration_s_for_behavior,
     min_clip_duration_policy_for_behavior,
     min_clip_duration_s_for_behavior,
     min_participants_for_behavior,
@@ -199,6 +200,38 @@ def find_same_behavior_target_overlaps(
     return conflicts
 
 
+_DL_GROUP_V3_BACKEND = "dl_group_v3_1"
+_DL_COLLECTIVE_GROUP_KEYS = frozenset({"huddle", "social_clustering", "dispersal", "group_locomotion"})
+
+
+def _is_dl_group_v3_event(event: Mapping[str, Any]) -> bool:
+    if str(event.get("detector_backend") or "") != _DL_GROUP_V3_BACKEND:
+        return False
+    beh = normalize_behavior_key(str(event.get("canonical_behavior") or event.get("behavior") or ""))
+    return beh in _DL_COLLECTIVE_GROUP_KEYS
+
+
+def _cap_dl_group_event_duration(event: Mapping[str, Any], fps: float) -> tuple[dict[str, Any], bool]:
+    """Truncate over-max DL group events to the configured cap instead of dropping them."""
+    ev = copy.deepcopy(dict(event))
+    beh = normalize_behavior_key(str(ev.get("canonical_behavior") or ev.get("behavior") or ""))
+    max_s = max_duration_s_for_behavior(beh)
+    start = int(ev["start_frame"])
+    end = int(ev["end_frame"])
+    if max_s is not None and fps > 0.0 and ((end - start) / fps) > float(max_s) + 1e-9:
+        max_frames = max(1, int(math.floor(float(max_s) * fps + 1e-9)))
+        while max_frames > 1 and (max_frames / fps) > float(max_s) + 1e-9:
+            max_frames -= 1
+        capped = update_segment_bounds(ev, start, start + max_frames, fps, suffix="dl_cap")
+        capped["duration_capped_to_max"] = True
+        capped["uncapped_end_frame"] = end
+        capped["uncapped_duration_s"] = round((end - start) / fps, 6)
+        capped["detector_backend"] = _DL_GROUP_V3_BACKEND
+        return capped, True
+    ev.setdefault("duration_capped_to_max", False)
+    return ev, False
+
+
 def refine_behavior_segments(
     events: Sequence[Mapping[str, Any]],
     store: Any,
@@ -215,15 +248,20 @@ def refine_behavior_segments(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Unified segment refinement pipeline combining Codex and calibrated fine-cropping."""
     current = [copy.deepcopy(dict(e)) for e in events]
+    dl_group_events = [e for e in current if _is_dl_group_v3_event(e)]
+    heuristic_events = [e for e in current if not _is_dl_group_v3_event(e)]
     audit: dict[str, Any] = {
         "input_count": len(current),
         "huddle_audit": [],
         "approach_audit": [],
         "discovered_id_switch_chasing_count": 0,
+        "dl_group_bypassed_clipper_count": len(dl_group_events),
+        "dl_group_duration_capped_count": 0,
         "rejected_insufficient_participants": 0,
         "rejected_below_min_duration": 0,
         "rejected_duplicate_or_overlapping": 0,
     }
+    current = heuristic_events
     if (
         enable_huddle_sliding
         and scale is not None
@@ -284,15 +322,37 @@ def refine_behavior_segments(
         current = refine_contact_and_together_segments(
             current, store, binding, scale=scale, parameters=parameters
         )
-        current = refine_social_clustering_segments(current, store, binding, scale=scale, parameters=parameters)
-        current = refine_dispersal_segments(current, store, binding, scale=scale, parameters=parameters)
-        current = refine_group_locomotion_segments(current, store, binding, scale=scale, parameters=parameters)
+        if any(
+            normalize_behavior_key(str(e.get("canonical_behavior") or e.get("behavior") or "")) == "social_clustering"
+            for e in current
+        ):
+            current = refine_social_clustering_segments(current, store, binding, scale=scale, parameters=parameters)
+        if any(
+            normalize_behavior_key(str(e.get("canonical_behavior") or e.get("behavior") or "")) == "dispersal"
+            for e in current
+        ):
+            current = refine_dispersal_segments(current, store, binding, scale=scale, parameters=parameters)
+        if any(
+            normalize_behavior_key(str(e.get("canonical_behavior") or e.get("behavior") or "")) == "group_locomotion"
+            for e in current
+        ):
+            current = refine_group_locomotion_segments(current, store, binding, scale=scale, parameters=parameters)
         current = refine_isolation_segments(current, store, binding, scale=scale, parameters=parameters)
         current = refine_static_segments(current, store, binding, scale=scale, parameters=parameters)
         current = refine_moving_segments(current, store, binding, scale=scale, parameters=parameters)
 
     fps_val = _resolve_fps(binding)
     eff_params = _resolve_parameters(binding, parameters)
+    if dl_group_events:
+        capped_dl: list[dict[str, Any]] = []
+        capped_count = 0
+        for ev in dl_group_events:
+            capped_ev, was_capped = _cap_dl_group_event_duration(ev, fps_val)
+            if was_capped:
+                capped_count += 1
+            capped_dl.append(capped_ev)
+        audit["dl_group_duration_capped_count"] = capped_count
+        current.extend(capped_dl)
     filtered: list[dict[str, Any]] = []
     for ev in current:
         beh = str(ev.get("canonical_behavior") or ev.get("behavior") or "")

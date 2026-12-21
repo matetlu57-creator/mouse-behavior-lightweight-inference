@@ -19,11 +19,22 @@ from pathlib import Path
 from typing import Any
 
 import cv2
-import imageio_ffmpeg
 
 from mouse_behavior.behavior.segment_clipping_common import qualify_clip_duration
 from mouse_behavior.evaluation.exported_dataset import SampleRecord
 from mouse_behavior.evaluation.exported_dataset_models import HeuristicParameters
+
+
+def _get_ffmpeg_exe() -> str:
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except ModuleNotFoundError as exc:
+        exe = shutil.which("ffmpeg")
+        if exe:
+            return exe
+        raise ModuleNotFoundError("imageio_ffmpeg is required when ffmpeg is not on PATH") from exc
 
 
 def _sha256(path: Path) -> str:
@@ -330,7 +341,7 @@ def export_segment(
     target.mkdir()  # Exclusive creation: a concurrent/preexisting target is untouched.
     try:
         command = [
-            imageio_ffmpeg.get_ffmpeg_exe(),
+            _get_ffmpeg_exe(),
             "-hide_banner",
             "-loglevel",
             "error",

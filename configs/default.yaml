@@ -802,3 +802,12 @@ parallel_behavior_fsm:
   mode: active
   version: parallel_hierarchical_fsm_v1
   collect_diagnostics: false
+group_dl:
+  backend: dl_group_v3_1
+  model_dir: 'F:\deeplearn mouse\runs\group_v3_1'
+  device: auto
+  precision: fp32
+  macro_window_s: 180.0
+  macro_overlap_s: 30.0
+  enforce_rules: true
+  use_id_recovery: false
