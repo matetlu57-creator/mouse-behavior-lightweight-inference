@@ -54,10 +54,6 @@ def refine_rearing_segments(
     """
     fps = _resolve_fps(binding)
     params = _resolve_parameters(binding, parameters)
-    has_explicit_scale = (
-        isinstance(scale, Mapping)
-        and ("cm_per_pixel" in scale or "px_per_cm" in scale or "scale_px_per_cm" in scale)
-    )
     refined: list[dict[str, Any]] = []
     for event in events:
         if normalize_behavior_key(str(event.get("canonical_behavior") or event.get("behavior") or "")) != "rearing":
@@ -75,9 +71,9 @@ def refine_rearing_segments(
 
         cm_per_px = _resolve_scale_cm_per_px(rows, [mid], binding, scale=scale)
         ref_body_px = 7.918 / max(cm_per_px, 1e-6)
-        scale_factor = max(1.0, ref_body_px / 79.18) if has_explicit_scale else 1.0
-        eff_max_ear_neck_px = float(max_ear_neck_px) if max_ear_neck_px is not None else 20.0 * scale_factor
-        eff_max_nose_tail_px = 72.0 * scale_factor
+        eff_max_ear_neck_px = (
+            float(max_ear_neck_px) if max_ear_neck_px is not None else 0.26 * ref_body_px
+        )
 
         valid_posture = np.zeros(len(rows), dtype=bool)
         present_mask = np.zeros(len(rows), dtype=bool)
@@ -122,7 +118,6 @@ def refine_rearing_segments(
             if pts.shape == (7, 3) and np.all(pts[[0, 1, 2, 3, 6], 2] >= 0.25):
                 ear_mid = 0.5 * (pts[1, :2] + pts[2, :2])
                 ear_neck = float(np.linalg.norm(ear_mid - pts[3, :2]))
-                nose_tail = float(np.linalg.norm(pts[0, :2] - pts[6, :2]))
                 v_hn = pts[0, :2] - pts[3, :2]
                 v_tn = pts[6, :2] - pts[3, :2]
                 nhn = float(np.linalg.norm(v_hn))
@@ -133,7 +128,6 @@ def refine_rearing_segments(
                 if (
                     not other_overlap
                     and ear_neck <= eff_max_ear_neck_px
-                    and nose_tail < eff_max_nose_tail_px
                     and aspect <= max_box_aspect_ratio
                     and cos_ang <= 0.15
                 ):

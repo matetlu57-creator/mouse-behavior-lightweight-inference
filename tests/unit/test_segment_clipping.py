@@ -1154,9 +1154,9 @@ def test_refine_behavior_segments_forwards_scale_and_1080p_rearing():
     )
     assert len(res_iso) == 0
 
-    # 2. 1080p-scale rearing (ear_neck=22px, nose_tail=90px) retained when scale=0.06 cm/px
+    # 2. 1080p-scale rearing (ear_neck=22px, nose_tail=68px <= 0.55*132px) retained when scale=0.06 cm/px
     rear_kps = np.array([
-        [500.0, 410.0, 0.9],
+        [500.0, 432.0, 0.9],
         [515.0, 430.0, 0.9],
         [485.0, 430.0, 0.9],
         [500.0, 452.0, 0.9],
@@ -1169,7 +1169,7 @@ def test_refine_behavior_segments_forwards_scale_and_1080p_rearing():
             "frame": f,
             "source_frame": f,
             "time": f / fps,
-            "detections": [_make_detection(1, (500.0, 455.0), (70.0, 100.0), rear_kps)],
+            "detections": [_make_detection(1, (500.0, 466.0), (70.0, 100.0), rear_kps)],
         }
         for f in range(45)
     ]
@@ -1188,6 +1188,67 @@ def test_refine_behavior_segments_forwards_scale_and_1080p_rearing():
         scale={"cm_per_pixel": 0.06},
     )
     assert len(res_rear) == 1
+
+    # Fully stretched flat posture (box aspect = 2.0 > 1.65) must be rejected
+    flat_kps = rear_kps.copy()
+    flat_kps[0, 1] = 365.0
+    rows_flat = [
+        {
+            "frame": f,
+            "source_frame": f,
+            "time": f / fps,
+            "detections": [_make_detection(1, (500.0, 435.0), (70.0, 140.0), flat_kps)],
+        }
+        for f in range(45)
+    ]
+    assert (
+        refine_rearing_segments(
+            [ev_rear],
+            _DummyStore(rows_flat),
+            {"source_video": {"fps": fps}},
+            scale={"cm_per_pixel": 0.06},
+        )
+        == []
+    )
+
+
+def test_refine_rearing_segments_accepts_oblique_unshortened_nose_tail():
+    """Oblique wall rearing without nose-tail shortening (< 0.95*ref) is retained when aspect/ear-neck/spine pass."""
+    fps = 30.0
+    # scale=0.06 -> ref_body_px=131.97; nose_tail=136px (> 0.95*ref_body_px), ear_neck=22px (<=0.26*ref), aspect=1.43<=1.65
+    oblique_kps = np.array([
+        [500.0, 364.0, 0.9],  # nose
+        [515.0, 430.0, 0.9],  # right ear
+        [485.0, 430.0, 0.9],  # left ear
+        [500.0, 452.0, 0.9],  # neck
+        [482.0, 480.0, 0.9],  # left hip
+        [518.0, 480.0, 0.9],  # right hip
+        [500.0, 500.0, 0.9],  # tail base
+    ])
+    rows_oblique = [
+        {
+            "frame": f,
+            "source_frame": f,
+            "time": f / fps,
+            "detections": [_make_detection(1, (500.0, 466.0), (70.0, 100.0), oblique_kps)],
+        }
+        for f in range(45)
+    ]
+    ev_rear = {
+        "event_id": "rear_oblique",
+        "canonical_behavior": "rearing",
+        "behavior": "Rearing",
+        "mouse_ids": [1],
+        "start_frame": 0,
+        "end_frame": 45,
+    }
+    res = refine_rearing_segments(
+        [ev_rear],
+        _DummyStore(rows_oblique),
+        {"source_video": {"fps": fps}},
+        scale={"cm_per_pixel": 0.06},
+    )
+    assert len(res) == 1
 
 
 def test_refine_group_locomotion_respects_15fps_support_frames():

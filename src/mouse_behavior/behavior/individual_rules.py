@@ -12,7 +12,7 @@ import numpy as np
 
 from .static_rule import bounded_stationary_mask
 
-INDIVIDUAL_RULE_REVISION = "2026-12-09-local-posture-evidence"
+INDIVIDUAL_RULE_REVISION = "2026-12-20-posture-kp-gate-v2"
 SUSPENDED_POSTURE_BEHAVIORS = frozenset(("grooming", "rearing"))
 
 
@@ -51,6 +51,9 @@ class IndividualHeuristicConfig:
     rearing_context_window_s: float = 2.0
     rearing_min_duration_s: float = 0.5
     rearing_min_projection_change_body_ratio: float = 0.15
+    # Soft nose-to-tail projection ceiling for Rearing; uprightness is gated by
+    # scale-free perspective ratios (head-to-torso area, nose-neck/box-major,
+    # dynamic neck-posterior shortening, or upward head-tilt against wall).
     rearing_max_short_projection_body_ratio: float = 0.95
     wall_min_neck_excursion_body_ratio: float = 0.14
     # --- v16.2 module 2: posture rebuilt on 7-point trajectory + detection box ---
@@ -110,7 +113,7 @@ class IndividualHeuristicConfig:
     # Non-scene_a static-box guard: reject sweep-only rearing when the box neither
     # shrinks nor pulsates (flat resting mouse turning its head near the wall).
     rearing_flat_box_min_rho: float = 0.85
-    rearing_flat_box_max_pulsation_body_ratio: float = 0.15
+    rearing_flat_box_max_pulsation_body_ratio: float = 0.12
     # Minimum raw-evidence density inside a bridged non-back grooming bout.
     # Prevents sparse static head-probing twitches chained across 0.5 s gaps
     # from fabricating long Grooming bouts while preserving sustained low-frequency
@@ -122,11 +125,75 @@ class IndividualHeuristicConfig:
     # suppress that minor fragment so the dominant Static bout survives.
     static_minor_posture_veto_max_fraction: float = 0.35
     static_minor_posture_veto_max_s: float = 0.55
+    # Optional hard minimum duration for deep projection shortening (0.0 disables
+    # the legacy 45%-shortening cliff in favor of scale-free perspective gates).
+    rearing_min_short_projection_s: float = 0.0
+    # --- Scale-free perspective & posture refinement fields (appended for positional compatibility) ---
+    # Rearing overhead perspective: (0.5 * |l_ear-r_ear| * |nose-neck|) / (|l_hip-r_hip| * |neck-post|).
+    rearing_min_head_to_torso_area_ratio: float = 0.22
+    rearing_recovery_min_head_to_torso_area_ratio: float = 0.25
+    rearing_recovery_min_nose_neck_box_ratio: float = 0.30
+    rearing_recovery_max_neck_post_window_ratio: float = 0.75
+    rearing_recovery_min_box_pulsation_body_ratio: float = 0.15
+    rearing_recovery_max_posterior_speed_body_ratio: float = 0.85
+    # Upward head-tilt wall-rear branch (nose foreshortens onto ears/neck while back stays elongated).
+    rearing_tilt_max_nose_neck_body_ratio: float = 0.18
+    rearing_tilt_max_nose_neck_to_torso_ratio: float = 0.45
+    rearing_tilt_max_projection_body_ratio: float = 1.02
+    # Allow strong torso-shortened / shrunk-box rearing to override brief fore_aft nose jitter.
+    rearing_override_grooming_max_neck_hip_body_ratio: float = 0.22
+    rearing_override_grooming_max_rho_box: float = 0.85
+    # Bout-wide curled dorsal-grooming veto duration inside candidate rearing bouts.
+    rearing_dorsal_veto_min_s: float = 0.1
+    # Tightened seated-grooming geometry (rejects elongated flat-resting Static & wall-rearing FPs).
+    grooming_compact_projection_body_ratio: float = 0.85
+    grooming_max_seated_neck_hip_body_ratio: float = 0.38
+    grooming_max_seated_box_aspect_ratio: float = 1.40
+    grooming_max_seated_nose_neck_box_ratio: float = 0.30
+    # Tucked face-washing recovery (compact crouched grooming with rapid snout motion & low pulsation).
+    grooming_tucked_max_projection_body_ratio: float = 0.72
+    grooming_tucked_max_box_center_post_body_ratio: float = 0.23
+    grooming_tucked_max_nose_neck_body_ratio: float = 0.26
+    grooming_tucked_min_sustained_nose_speed_body_ratio: float = 0.45
+    grooming_tucked_min_nose_to_pulsation_ratio: float = 7.0
+    grooming_tucked_min_reversals: int = 2
+    grooming_tucked_max_posterior_speed_body_ratio: float = 0.50
+    # Protect high-confidence short grooming bouts from static_minor_posture_veto.
+    grooming_protect_min_raw_fraction: float = 0.55
+    grooming_protect_min_sustained_nose_speed_body_ratio: float = 1.2
+    # Require mild neck movement when box pulsation alone drives rearing_upright_recovery
+    # (prevents pure horizontal nose probing on a fixed torso from triggering rearing).
+    rearing_recovery_min_neck_excursion_body_ratio: float = 0.06
+    # --- Keypoint quality gate & head-turn decoupling fields (Stage 2, appended for positional compatibility) ---
+    enable_keypoint_quality_gate: bool = True
+    kp_oob_margin_box_ratio: float = 0.35
+    kp_oob_margin_body_ratio: float = 0.35
+    kp_crosstalk_center_distance_ratio: float = 0.85
+    kp_flip_max_gap_s: float = 0.15
+    kp_flip_max_heading_cos: float = -0.50
+    kp_flip_max_cross_to_straight_ratio: float = 0.70
+    kp_flip_min_straight_jump_body_ratio: float = 0.60
+    kp_flip_max_revert_window_s: float = 0.45
+    kp_single_jump_body_ratio: float = 0.90
+    rearing_head_turn_max_bending_idx: float = 0.12
+    rearing_head_turn_max_spine_collinearity: float = 0.75
 
     def __post_init__(self) -> None:
         for name, value in asdict(self).items():
+            if isinstance(value, bool) or name == "kp_flip_max_heading_cos":
+                continue
             if not np.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and non-negative")
+        if not np.isfinite(self.kp_flip_max_heading_cos) or not -1.0 <= self.kp_flip_max_heading_cos <= 0.0:
+            raise ValueError("kp_flip_max_heading_cos must be finite and within [-1, 0]")
+        if not 0.0 < self.kp_flip_max_cross_to_straight_ratio <= 1.0:
+            raise ValueError("kp_flip_max_cross_to_straight_ratio must be within (0, 1]")
+        if not 0.0 < self.kp_crosstalk_center_distance_ratio <= 1.0:
+            raise ValueError("kp_crosstalk_center_distance_ratio must be within (0, 1]")
+        if not 0.0 <= self.rearing_head_turn_max_spine_collinearity <= 1.0:
+            raise ValueError("rearing_head_turn_max_spine_collinearity must be within [0, 1]")
+        if not 0.0 <= self.rearing_head_turn_max_bending_idx <= 1.0:
+            raise ValueError("rearing_head_turn_max_bending_idx must be within [0, 1]")
         if self.motion_window_s <= 0 or self.grooming_signal_window_s <= 0:
             raise ValueError("signal windows must be positive")
         for fraction_name in (
@@ -134,9 +201,18 @@ class IndividualHeuristicConfig:
             "static_bridged_unobserved_max_fraction",
             "grooming_min_raw_evidence_fraction",
             "static_minor_posture_veto_max_fraction",
+            "grooming_protect_min_raw_fraction",
+            "rearing_recovery_max_neck_post_window_ratio",
+            "rearing_override_grooming_max_rho_box",
         ):
             if not 0.0 <= getattr(self, fraction_name) <= 1.0:
                 raise ValueError(f"{fraction_name} must be finite and within [0, 1]")
+        if self.rearing_recovery_min_head_to_torso_area_ratio < self.rearing_min_head_to_torso_area_ratio:
+            raise ValueError(
+                "rearing_recovery_min_head_to_torso_area_ratio must be >= rearing_min_head_to_torso_area_ratio"
+            )
+        if self.grooming_max_seated_box_aspect_ratio < 1.0:
+            raise ValueError("grooming_max_seated_box_aspect_ratio must be >= 1.0")
         if self.moving_bridged_unobserved_max_s > self.static_detection_gap_max_s:
             raise ValueError(
                 "moving_bridged_unobserved_max_s must not exceed static_detection_gap_max_s"
@@ -596,6 +672,19 @@ def _context_range(values: np.ndarray, frames: int, regime: np.ndarray | None = 
         return values.copy()
     return _range(values, min(frames, len(values)), regime)
 
+
+def _min_max_ratio(values: np.ndarray, frames: int) -> np.ndarray:
+    """Centered-window min/max ratio for a positive distance series (dimensionless)."""
+    values = np.asarray(values, dtype=float)
+    if not len(values):
+        return values.copy()
+    windows = _window(values, min(frames, len(values)))
+    finite = np.isfinite(windows)
+    lo = np.min(np.where(finite, windows, np.inf), axis=-1)
+    hi = np.max(np.where(finite, windows, -np.inf), axis=-1)
+    has = np.any(finite, axis=-1)
+    return np.where(has & (hi > 1e-9), lo / np.maximum(hi, 1e-9), np.nan)
+
 def _windowed_correlation(left: np.ndarray, right: np.ndarray, frames: int) -> np.ndarray:
     """Dimensionless (Pearson) covariance of two signals over a trailing window.
 
@@ -614,6 +703,208 @@ def _windowed_correlation(left: np.ndarray, right: np.ndarray, frames: int) -> n
     spread = np.sqrt(np.maximum(left_square - left_mean ** 2, 0.0) *
                      np.maximum(right_square - right_mean ** 2, 0.0))
     return np.divide(covariance, spread, out=np.zeros_like(covariance), where=spread > 1e-9)
+
+
+def _sanitize_keypoints_quality(
+    raw_points: np.ndarray,
+    observed: np.ndarray,
+    boxes: np.ndarray | None,
+    fps: float,
+    reference_body_cm: float,
+    config: IndividualHeuristicConfig,
+) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Pure pre-velocity keypoint quality gate; never mutates inputs.
+
+    Masks out-of-box keypoints, neighbor-box crosstalk points, single-frame
+    teleport-and-revert spikes, and transient same-ID 180-degree nose-tail flips
+    to NaN so downstream step/centered velocities remain NaN (never zero-filled).
+    Persistent non-reverting orientation flips bump ``flip_regime_epoch`` so the
+    single transition step is broken without discarding subsequent observations.
+    """
+    clean = np.array(raw_points, dtype=float, copy=True)
+    frames, mice = observed.shape
+    kp_oob_invalid = np.zeros((frames, mice, 7), dtype=bool)
+    kp_crosstalk_invalid = np.zeros((frames, mice, 7), dtype=bool)
+    kp_jump_invalid = np.zeros((frames, mice, 7), dtype=bool)
+    kp_flip_invalid = np.zeros((frames, mice), dtype=bool)
+    flip_regime_epoch = np.zeros((frames, mice), dtype=np.int32)
+
+    if frames == 0 or mice == 0:
+        return clean, {
+            "keypoint_oob_invalid": kp_oob_invalid,
+            "keypoint_crosstalk_invalid": kp_crosstalk_invalid,
+            "keypoint_jump_invalid": kp_jump_invalid,
+            "keypoint_flip_invalid": kp_flip_invalid,
+            "flip_regime_epoch": flip_regime_epoch,
+        }
+
+    # (a) Out-of-box keypoints & (b) neighbor-box crosstalk
+    if boxes is not None:
+        for slot in range(mice):
+            b = boxes[:, slot]
+            bw = b[:, 2] - b[:, 0]
+            bh = b[:, 3] - b[:, 1]
+            bf = observed[:, slot] & np.isfinite(b).all(axis=1) & (bw > 0.0) & (bh > 0.0)
+            if not bf.any():
+                continue
+            pad = np.maximum(
+                config.kp_oob_margin_box_ratio * np.maximum(bw, bh),
+                config.kp_oob_margin_body_ratio * reference_body_cm,
+            )
+            p_slot = clean[:, slot]
+            pf = bf[:, None] & np.isfinite(p_slot).all(axis=2)
+            oob = pf & (
+                (p_slot[..., 0] < (b[:, 0] - pad)[:, None])
+                | (p_slot[..., 0] > (b[:, 2] + pad)[:, None])
+                | (p_slot[..., 1] < (b[:, 1] - pad)[:, None])
+                | (p_slot[..., 1] > (b[:, 3] + pad)[:, None])
+            )
+            kp_oob_invalid[:, slot] = oob
+
+            if mice > 1:
+                cx_m = 0.5 * (b[:, 0] + b[:, 2])
+                cy_m = 0.5 * (b[:, 1] + b[:, 3])
+                in_m = (
+                    (p_slot[..., 0] >= b[:, 0:1])
+                    & (p_slot[..., 0] <= b[:, 2:3])
+                    & (p_slot[..., 1] >= b[:, 1:2])
+                    & (p_slot[..., 1] <= b[:, 3:4])
+                )
+                d_m = np.hypot(p_slot[..., 0] - cx_m[:, None], p_slot[..., 1] - cy_m[:, None])
+                for other in range(mice):
+                    if other == slot:
+                        continue
+                    bo = boxes[:, other]
+                    bof = bf & observed[:, other] & np.isfinite(bo).all(axis=1) & (bo[:, 2] > bo[:, 0]) & (bo[:, 3] > bo[:, 1])
+                    if not bof.any():
+                        continue
+                    in_o = (
+                        bof[:, None]
+                        & pf
+                        & (p_slot[..., 0] >= bo[:, 0:1])
+                        & (p_slot[..., 0] <= bo[:, 2:3])
+                        & (p_slot[..., 1] >= bo[:, 1:2])
+                        & (p_slot[..., 1] <= bo[:, 3:4])
+                    )
+                    cx_o = 0.5 * (bo[:, 0] + bo[:, 2])
+                    cy_o = 0.5 * (bo[:, 1] + bo[:, 3])
+                    d_o = np.hypot(p_slot[..., 0] - cx_o[:, None], p_slot[..., 1] - cy_o[:, None])
+                    kp_crosstalk_invalid[:, slot] |= (
+                        in_o
+                        & (~in_m)
+                        & (d_o < config.kp_crosstalk_center_distance_ratio * d_m)
+                    )
+
+        bad_box_kp = kp_oob_invalid | kp_crosstalk_invalid
+        if bad_box_kp.any():
+            clean[bad_box_kp] = np.nan
+
+    # (c) Single-keypoint 1-frame teleport-and-revert guard
+    if frames >= 3:
+        prev_p = clean[:-2]
+        cur_p = clean[1:-1]
+        next_p = clean[2:]
+        tri_ok = (
+            observed[1:-1, :, None]
+            & np.isfinite(prev_p).all(axis=-1)
+            & np.isfinite(cur_p).all(axis=-1)
+            & np.isfinite(next_p).all(axis=-1)
+        )
+        d_prev = np.linalg.norm(cur_p - prev_p, axis=-1)
+        d_next = np.linalg.norm(next_p - cur_p, axis=-1)
+        d_span = np.linalg.norm(next_p - prev_p, axis=-1)
+        jump_thr = config.kp_single_jump_body_ratio * reference_body_cm
+        jmp = tri_ok & (d_prev > jump_thr) & (d_next > jump_thr) & (d_span < 0.35 * reference_body_cm)
+        kp_jump_invalid[1:-1] = jmp
+        if jmp.any():
+            clean[1:-1][jmp] = np.nan
+
+    # (d) Same-ID 180-degree nose-tail flip detector
+    max_gap = max(3, int(round(config.kp_flip_max_gap_s * fps)))
+    max_revert = max(10, int(round(config.kp_flip_max_revert_window_s * fps)))
+    min_axis = 0.20 * reference_body_cm
+    min_str_jump = config.kp_flip_min_straight_jump_body_ratio * reference_body_cm
+
+    for slot in range(mice):
+        nose = clean[:, slot, 0]
+        tail = clean[:, slot, 6]
+        vec = nose - tail
+        vlen = np.linalg.norm(vec, axis=1)
+        nt_ok = (
+            observed[:, slot]
+            & np.isfinite(nose).all(axis=1)
+            & np.isfinite(tail).all(axis=1)
+            & (vlen >= min_axis)
+        )
+        prev = -1
+        t = 0
+        while t < frames:
+            if not nt_ok[t]:
+                t += 1
+                continue
+            if prev >= 0 and (t - prev) <= max_gap:
+                v0 = vec[prev]
+                v1 = vec[t]
+                l0 = float(vlen[prev])
+                l1 = float(vlen[t])
+                cos_h = float(np.dot(v0, v1) / (l0 * l1))
+                d_str = float(np.linalg.norm(nose[t] - nose[prev]) + np.linalg.norm(tail[t] - tail[prev]))
+                d_crs = float(np.linalg.norm(nose[t] - tail[prev]) + np.linalg.norm(tail[t] - nose[prev]))
+                if (
+                    cos_h < config.kp_flip_max_heading_cos
+                    and d_crs < config.kp_flip_max_cross_to_straight_ratio * d_str
+                    and d_str > min_str_jump
+                ):
+                    t_end = t + 1
+                    last_flipped = t
+                    scan_limit = min(frames, t + max_revert)
+                    j = t + 1
+                    while j < scan_limit:
+                        if not nt_ok[j]:
+                            if (j - last_flipped) > max_gap:
+                                break
+                            j += 1
+                            continue
+                        cos_j = float(np.dot(vec[j], v0) / (float(vlen[j]) * l0))
+                        if cos_j < -0.35:
+                            last_flipped = j
+                            t_end = j + 1
+                            j += 1
+                        else:
+                            break
+                    reverted = False
+                    rev_limit = min(frames, t + max_revert + max_gap)
+                    for j in range(t_end, rev_limit):
+                        if not nt_ok[j]:
+                            continue
+                        cos_after = float(np.dot(vec[j], v0) / (float(vlen[j]) * l0))
+                        if cos_after > 0.30:
+                            reverted = True
+                        break
+                    short_end_glitch = (
+                        (t_end - t) <= 2
+                        and (not nt_ok[t_end:].any())
+                        and (t - prev) == 1
+                        and cos_h < -0.70
+                        and d_crs < 0.65 * d_str
+                    )
+                    if reverted or short_end_glitch:
+                        kp_flip_invalid[t:t_end, slot] = True
+                        clean[t:t_end, slot, :, :] = np.nan
+                        t = t_end
+                        continue
+                    flip_regime_epoch[t:, slot] += 1
+            prev = t
+            t += 1
+
+    return clean, {
+        "keypoint_oob_invalid": kp_oob_invalid,
+        "keypoint_crosstalk_invalid": kp_crosstalk_invalid,
+        "keypoint_jump_invalid": kp_jump_invalid,
+        "keypoint_flip_invalid": kp_flip_invalid,
+        "flip_regime_epoch": flip_regime_epoch,
+    }
+
 
 def individual_rule_masks(
     centers_cm: np.ndarray,
@@ -718,6 +1009,20 @@ def individual_rule_masks(
         if points.shape != (*observed.shape, 7, 2):
             raise ValueError("keypoints must be (frames, mice, 7, 2)")
         raw_points = np.where(observed[..., None, None], points, np.nan)
+        if config.enable_keypoint_quality_gate:
+            raw_points, kp_quality = _sanitize_keypoints_quality(
+                raw_points, observed, boxes, fps, reference_body_cm, config,
+            )
+            flip_epoch = kp_quality["flip_regime_epoch"]
+        else:
+            flip_epoch = np.zeros(observed.shape, dtype=np.int32)
+            kp_quality = {
+                "keypoint_oob_invalid": np.zeros((*observed.shape, 7), dtype=bool),
+                "keypoint_crosstalk_invalid": np.zeros((*observed.shape, 7), dtype=bool),
+                "keypoint_jump_invalid": np.zeros((*observed.shape, 7), dtype=bool),
+                "keypoint_flip_invalid": np.zeros(observed.shape, dtype=bool),
+                "flip_regime_epoch": flip_epoch,
+            }
         points = _median(raw_points, round(config.smooth_window_s * fps))
         points[~np.isfinite(raw_points).all(axis=-1)] = np.nan
 
@@ -738,6 +1043,8 @@ def individual_rule_masks(
         )
         raw_rear_regime, raw_head_regime = _pose_regimes(raw_points)
         rear_regime, head_regime = _pose_regimes(points)
+        raw_rear_regime = np.where(raw_rear_regime > 0, raw_rear_regime + 32 * flip_epoch, 0)
+        rear_regime = np.where(rear_regime > 0, rear_regime + 32 * flip_epoch, 0)
         relative_regime = np.where(head_regime > 0, 16 * rear_regime + head_regime, 0)
         raw_relative_regime = np.where(raw_head_regime > 0, 16 * raw_rear_regime + raw_head_regime, 0)
         pose_observed = observed & anchor_ok & np.isfinite(head).all(axis=2)
@@ -757,8 +1064,10 @@ def individual_rule_masks(
         rear_posterior_excursion = np.linalg.norm(_context_range(posterior, rear_frames, rear_regime), axis=2)
         projection = np.linalg.norm(points[:, :, 0] - tail_base, axis=2)
         projection_change = _context_range(projection, rear_frames)
-        short_projection = np.isfinite(projection) & (
+        deep_rearing_projection = np.isfinite(projection) & (
             projection <= config.rearing_max_short_projection_body_ratio * reference_body_cm)
+        compact_groom_projection = np.isfinite(projection) & (
+            projection <= 0.95 * reference_body_cm)
         neck_excursion = np.linalg.norm(_context_range(relative_neck, rear_frames, rear_regime), axis=2)
         head_excursion = np.linalg.norm(_context_range(relative_head, rear_frames, relative_regime), axis=2)
 
@@ -770,27 +1079,42 @@ def individual_rule_masks(
                 reference_body_cm=reference_body_cm,
                 arena_bounds_cm=arena_bounds_cm,
             )
+            box_major = np.maximum(box_width, box_height)
+            box_minor = np.minimum(box_width, box_height)
+            box_aspect = np.divide(
+                box_major, box_minor, out=np.full_like(box_major, np.nan),
+                where=np.isfinite(box_minor) & (box_minor > 1e-9),
+            )
+            box_center_x = 0.5 * (boxes[..., 0] + boxes[..., 2])
+            box_center_y = 0.5 * (boxes[..., 1] + boxes[..., 3])
+            box_center_post_dist = np.hypot(
+                box_center_x - posterior[..., 0], box_center_y - posterior[..., 1]
+            )
             box_pulsation = np.maximum(_range(box_width, context), _range(box_height, context))
             box_pulsation = np.where(np.isfinite(box_pulsation), box_pulsation, -np.inf)
             has_box = np.isfinite(box_pulsation)
             near_wall = d_wall <= config.rearing_max_wall_distance_body_ratio * reference_body_cm
             raw_shrink_ok = rho_box <= config.rearing_max_box_shrink_ratio
             if len(centers) < max(3, 2 * rear_frames):
-                box_major = np.maximum(box_width, box_height)
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", RuntimeWarning)
                     clip_major_span = np.nanmax(box_major, axis=0) - np.nanmin(box_major, axis=0)
                 clip_major_span = np.where(np.isfinite(clip_major_span), clip_major_span, 0.0)
                 # Guard against a mouse sitting quietly curled (constant short static box across
-                # the clip) making a mild head stretch, while preserving real dynamic or deep upright rears.
+                # the clip) making a mild head stretch, while preserving real dynamic or upright
+                # torso-foreshortened rears without a hard nose-tail shortening cliff.
+                neck_post_short = np.linalg.norm(neck - posterior, axis=2)
                 shrink_ok = raw_shrink_ok & (
                     (clip_major_span[None, :] >= 0.08 * reference_body_cm)
-                    | (projection <= 0.70 * reference_body_cm)
+                    | (np.isfinite(neck_post_short) & (neck_post_short <= 0.38 * reference_body_cm))
                 )
             else:
                 shrink_ok = raw_shrink_ok
             pulsation_ok = box_pulsation >= config.grooming_box_pulsation_body_ratio * reference_body_cm
         else:
+            box_major = np.full(observed.shape, np.nan)
+            box_aspect = np.full(observed.shape, np.nan)
+            box_center_post_dist = np.full(observed.shape, np.nan)
             rho_box = np.full(observed.shape, np.nan)
             d_wall = np.full(observed.shape, np.nan)
             box_pulsation = np.full(observed.shape, np.nan)
@@ -798,6 +1122,50 @@ def individual_rule_masks(
             shrink_ok = np.zeros(observed.shape, dtype=bool)
             near_wall = np.zeros(observed.shape, dtype=bool)
             pulsation_ok = np.zeros(observed.shape, dtype=bool)
+
+        # --- scale-free perspective & torso-compression ratios -------------
+        nose_pt = points[:, :, 0]
+        ear_span = np.linalg.norm(points[:, :, 1] - points[:, :, 2], axis=2)
+        hip_mid = 0.5 * (points[:, :, 4] + points[:, :, 5])
+        hip_span = np.linalg.norm(points[:, :, 4] - points[:, :, 5], axis=2)
+        nose_neck_len = np.linalg.norm(nose_pt - neck, axis=2)
+        neck_hip_len = np.linalg.norm(neck - hip_mid, axis=2)
+        neck_post_len = np.linalg.norm(neck - posterior, axis=2)
+        torso_area_proxy = hip_span * neck_post_len
+        head_to_torso_area = np.divide(
+            0.5 * ear_span * nose_neck_len,
+            torso_area_proxy,
+            out=np.full_like(nose_neck_len, np.nan),
+            where=np.isfinite(torso_area_proxy) & (torso_area_proxy > 1e-6),
+        )
+        hn_over_bmaj = np.divide(
+            nose_neck_len,
+            box_major,
+            out=np.full_like(nose_neck_len, np.nan),
+            where=np.isfinite(box_major) & (box_major > 1e-6),
+        )
+        hn_over_nh = np.divide(
+            nose_neck_len,
+            neck_hip_len,
+            out=np.full_like(nose_neck_len, np.nan),
+            where=np.isfinite(neck_hip_len) & (neck_hip_len > 1e-6),
+        )
+        np_window_ratio = _min_max_ratio(neck_post_len, rear_frames)
+        nn_plus_nt = nose_neck_len + axis_length
+        head_turn_bending_idx = np.divide(
+            nn_plus_nt - projection,
+            nn_plus_nt,
+            out=np.full_like(projection, np.nan),
+            where=(
+                np.isfinite(nose_neck_len)
+                & np.isfinite(axis_length)
+                & np.isfinite(projection)
+                & (nn_plus_nt > 1e-6)
+            ),
+        )
+        torso_compressed = np.isfinite(np_window_ratio) & (
+            np_window_ratio <= config.rearing_recovery_max_neck_post_window_ratio
+        )
 
         # --- short-window step speeds on UNSMOOTHED keypoints --------------
         step_frames = max(1, int(round(config.grooming_step_window_s * fps)))
@@ -824,8 +1192,6 @@ def individual_rule_masks(
         rear_stable = pose_observed & (
             rear_posterior_excursion
             <= config.rearing_max_posterior_excursion_body_ratio * reference_body_cm)
-        short_projection = np.isfinite(projection) & (
-            projection <= config.rearing_max_short_projection_body_ratio * reference_body_cm)
         rear_segment = neck - posterior
         front_segment = head - neck
         rear_length = np.linalg.norm(rear_segment, axis=2)
@@ -840,10 +1206,20 @@ def individual_rule_masks(
             (head_excursion >= 0.16 * reference_body_cm)
             & (neck_excursion >= config.wall_min_neck_excursion_body_ratio * reference_body_cm)
         )
-        scene_a = short_projection & (shrink_ok | (np.isnan(rho_box) & local_contraction))
+        head_turn_only = (
+            np.isfinite(head_turn_bending_idx)
+            & (head_turn_bending_idx >= config.rearing_head_turn_max_bending_idx)
+            & (spine_collinearity < config.rearing_head_turn_max_spine_collinearity)
+            & (~torso_compressed)
+            & (~shrink_ok)
+        )
+        scene_a = (shrink_ok | (np.isnan(rho_box) & local_contraction))
         scene_a &= spine_collinearity >= config.rearing_min_spine_collinearity
-        scene_a &= projection_change >= (
-            config.rearing_min_projection_change_body_ratio * reference_body_cm)
+        scene_a &= (
+            (projection_change >= config.rearing_min_projection_change_body_ratio * reference_body_cm)
+            | torso_compressed
+        )
+        scene_a &= ~head_turn_only
 
         head_neck_cos = np.sum(_velocity(relative_head, pose_observed, fps, 0.3, regime=relative_regime)
                                * _velocity(relative_neck, pose_observed, fps, 0.3, regime=rear_regime), axis=2)
@@ -893,7 +1269,7 @@ def individual_rule_masks(
         classical_sweep &= ~long_flat
         standing_wall = (
             near_wall
-            & (projection <= 0.65 * reference_body_cm)
+            & deep_rearing_projection
             & (head_excursion >= 0.24 * reference_body_cm)
             & (projection_change >= config.rearing_min_projection_change_body_ratio * reference_body_cm)
         )
@@ -991,14 +1367,21 @@ def individual_rule_masks(
             )
             | rigid_rotational_turn
         )
-        compact_wash = short_projection & (axial_amp >= min_amplitude) & (axial_amp >= lateral_amp)
+        compact_wash = compact_groom_projection & (axial_amp >= min_amplitude) & (axial_amp >= lateral_amp)
         slow_wash = compact_wash & (axial_reversals >= config.grooming_min_reversals)
         seated = np.isfinite(projection) & (
-            (projection <= min(1.05, config.grooming_max_seated_projection_body_ratio) * reference_body_cm)
+            (projection <= config.grooming_compact_projection_body_ratio * reference_body_cm)
             | (
-                pulsation_ok
-                & (projection <= config.grooming_max_seated_projection_body_ratio * reference_body_cm)
+                (neck_hip_len <= config.grooming_max_seated_neck_hip_body_ratio * reference_body_cm)
+                & (
+                    ~np.isfinite(box_aspect)
+                    | (box_aspect <= config.grooming_max_seated_box_aspect_ratio)
+                )
             )
+        )
+        seated &= (
+            ~np.isfinite(hn_over_bmaj)
+            | (hn_over_bmaj <= config.grooming_max_seated_nose_neck_box_ratio)
         )
         fore_aft = step_nose >= config.grooming_min_step_nose_speed_body_ratio * reference_body_cm
         fore_aft &= np.isfinite(sustained_step_nose) & (
@@ -1011,7 +1394,15 @@ def individual_rule_masks(
         fore_aft &= seated
         fore_aft &= (axial_reversals >= config.grooming_fore_aft_min_reversals) | slow_wash
         fore_aft &= lateral_amp <= config.grooming_max_lateral_amplitude_body_ratio * reference_body_cm
-        fore_aft &= ~rearing_veto & ~rigid_scan
+        rearing_head_bob = (
+            (spine_collinearity >= 0.85)
+            & np.isfinite(head_to_torso_area)
+            & (head_to_torso_area >= 0.35)
+            & has_box
+            & (box_pulsation >= 0.18 * reference_body_cm)
+            & (neck_excursion >= 0.14 * reference_body_cm)
+        )
+        fore_aft &= ~rearing_veto & ~rearing_head_bob & ~rigid_scan
         fore_aft &= pulsation_ok | (coherence >= config.grooming_min_nose_ear_codirection)
 
         nose_back = np.sum((points[:, :, 0] - neck) * unit, axis=2) < 0
@@ -1023,8 +1414,28 @@ def individual_rule_masks(
                  >= config.grooming_min_reversals)
         back &= np.linalg.norm(_range(nose_relative, context, raw_rear_regime), axis=2) >= min_amplitude
 
+        tucked_groom_recovery = (
+            pose_observed
+            & np.isfinite(posterior_speed)
+            & (posterior_speed <= config.grooming_tucked_max_posterior_speed_body_ratio * reference_body_cm)
+            & (posterior_excursion <= config.posterior_max_excursion_body_ratio * reference_body_cm)
+            & np.isfinite(projection)
+            & (projection <= config.grooming_tucked_max_projection_body_ratio * reference_body_cm)
+            & np.isfinite(box_center_post_dist)
+            & (box_center_post_dist <= config.grooming_tucked_max_box_center_post_body_ratio * reference_body_cm)
+            & np.isfinite(nose_neck_len)
+            & (nose_neck_len <= config.grooming_tucked_max_nose_neck_body_ratio * reference_body_cm)
+            & np.isfinite(sustained_step_nose)
+            & (sustained_step_nose >= config.grooming_tucked_min_sustained_nose_speed_body_ratio * reference_body_cm)
+            & (nose_to_pulsation >= config.grooming_tucked_min_nose_to_pulsation_ratio)
+            & (axial_reversals >= config.grooming_tucked_min_reversals)
+            & ~rearing_veto
+            & ~rearing_head_bob
+            & ~rigid_scan
+        )
+
         # --- grooming evidence & qualification -----------------------------
-        raw_grooming = stable & (fore_aft | back) & ~rigid_scan
+        raw_grooming = (stable & (fore_aft | back) & ~rigid_scan) | tucked_groom_recovery
         grooming_evidence, grooming_filled = _bridge_gaps(
             raw_grooming, round(config.grooming_bridge_max_s * fps))
         grooming = _qualify(grooming_evidence, config.grooming_min_duration_s, fps)
@@ -1035,7 +1446,9 @@ def individual_rule_masks(
             )
             | back
             | slow_wash
+            | tucked_groom_recovery
         )
+        protected_grooming = np.zeros_like(grooming)
         for slot in range(grooming.shape[1]):
             for bout_start, bout_end in _runs(grooming[:, slot]):
                 bout_raw = raw_grooming[bout_start:bout_end, slot]
@@ -1048,6 +1461,14 @@ def individual_rule_masks(
                 ):
                     grooming[bout_start:bout_end, slot] = False
                     grooming_filled[bout_start:bout_end, slot] = False
+                else:
+                    sn_slice = sustained_step_nose[bout_start:bout_end, slot]
+                    max_sn = float(np.nanmax(sn_slice)) if np.isfinite(sn_slice).any() else 0.0
+                    if (
+                        raw_density + 1e-12 >= config.grooming_protect_min_raw_fraction
+                        and max_sn >= config.grooming_protect_min_sustained_nose_speed_body_ratio * reference_body_cm
+                    ):
+                        protected_grooming[bout_start:bout_end, slot] = True
 
         # --- rearing -------------------------------------------------------
         mounted_veto = np.zeros_like(rear_stable)
@@ -1110,25 +1531,180 @@ def individual_rule_masks(
             & (box_pulsation < config.rearing_flat_box_max_pulsation_body_ratio * reference_body_cm)
         )
 
-        rearing_active = (
+        rearing_base_pre_groom = (
             rear_stable
             & (scene_a | scene_b)
             & ~flat_static_box
+            & ~head_turn_only
+            & ~mounted_veto
+            & ~dorsal_groom_veto
+            & np.isfinite(head_to_torso_area)
+            & (head_to_torso_area >= config.rearing_min_head_to_torso_area_ratio)
+        )
+        rearing_base = rearing_base_pre_groom & ~grooming
+
+        # Scale-free dynamic/morphology cue for upright perspective & head-tilt rearing
+        rearing_dyn_cue = (
+            torso_compressed
+            | (
+                has_box
+                & (box_pulsation >= config.rearing_recovery_min_box_pulsation_body_ratio * reference_body_cm)
+                & (neck_excursion >= config.rearing_recovery_min_neck_excursion_body_ratio * reference_body_cm)
+            )
+        )
+        rearing_upright_dyn = (
+            (
+                has_box
+                & (box_pulsation >= config.rearing_recovery_min_box_pulsation_body_ratio * reference_body_cm)
+                & (neck_excursion >= config.rearing_recovery_min_neck_excursion_body_ratio * reference_body_cm)
+            )
+            | (
+                torso_compressed
+                & (spine_collinearity >= config.rearing_min_spine_collinearity)
+                & (~has_box | (nose_to_pulsation < config.grooming_tucked_min_nose_to_pulsation_ratio))
+            )
+        )
+        rearing_upright_pre_groom = (
+            rear_stable
+            & np.isfinite(head_to_torso_area)
+            & (head_to_torso_area >= config.rearing_recovery_min_head_to_torso_area_ratio)
+            & np.isfinite(hn_over_bmaj)
+            & (hn_over_bmaj >= config.rearing_recovery_min_nose_neck_box_ratio)
+            & rearing_dyn_cue
+            & (~has_box | shrink_ok | rearing_upright_dyn)
+            & np.isfinite(posterior_speed)
+            & (posterior_speed <= config.rearing_recovery_max_posterior_speed_body_ratio * reference_body_cm)
+            & ~flat_static_box
+            & ~head_turn_only
+            & ~mounted_veto
+            & ~dorsal_groom_veto
+        )
+        rearing_upright_recovery = rearing_upright_pre_groom & ~grooming
+        # Upward head-tilt wall rear: nose projects onto ears/neck while back stays elongated
+        # (no hard nose-tail projection ceiling; guarded by flat_static_box and head_turn_only).
+        rearing_tilt_recovery = (
+            rear_stable
+            & np.isfinite(nose_neck_len)
+            & (nose_neck_len <= config.rearing_tilt_max_nose_neck_body_ratio * reference_body_cm)
+            & np.isfinite(hn_over_nh)
+            & (hn_over_nh <= config.rearing_tilt_max_nose_neck_to_torso_ratio)
+            & rearing_dyn_cue
+            & np.isfinite(posterior_speed)
+            & (posterior_speed <= config.rearing_recovery_max_posterior_speed_body_ratio * reference_body_cm)
+            & ~flat_static_box
+            & ~head_turn_only
             & ~grooming
             & ~mounted_veto
             & ~dorsal_groom_veto
         )
-        rearing_active &= (short_projection | scene_a | open_sweep_extended | standing_wall | wall_pattern)
+        # Only strong upright rearing overrides unprotected brief fore_aft nose jitter.
+        rearing_override_grooming = (
+            rear_stable
+            & grooming
+            & ~protected_grooming
+            & ~tucked_groom_recovery
+            & ~back
+            & (
+                rearing_veto
+                | (
+                    shrink_ok
+                    & (neck_excursion >= 0.12 * reference_body_cm)
+                    & (spine_collinearity >= config.rearing_min_spine_collinearity)
+                )
+            )
+            & np.isfinite(head_to_torso_area)
+            & (head_to_torso_area >= config.rearing_recovery_min_head_to_torso_area_ratio)
+            & ~mounted_veto
+            & ~dorsal_groom_veto
+        )
+        rearing_active = (
+            rearing_base
+            | rearing_upright_recovery
+            | rearing_tilt_recovery
+            | rearing_override_grooming
+        )
         rearing_evidence, rearing_filled = _bridge_gaps(
             rearing_active, round(config.rearing_bridge_max_s * fps))
-        rearing_evidence &= ~grooming & ~mounted_veto & ~dorsal_groom_veto
+        rearing_evidence &= ~(grooming & ~rearing_active) & ~mounted_veto & ~dorsal_groom_veto
         rearing = _qualify(rearing_evidence, config.rearing_min_duration_s, fps)
+
+        # Bout-wide curled dorsal-grooming veto: prevents dorsal/flank grooming bouts
+        # from leaking adjacent shortened frames into Rearing.
+        if config.rearing_dorsal_veto_min_s > 0.0:
+            dorsal_core = nose_back & (
+                back_distance <= config.back_groom_max_nose_posterior_body_ratio * reference_body_cm
+            )
+            min_dorsal_frames = max(1, int(round(config.rearing_dorsal_veto_min_s * fps)))
+            for slot in range(rearing.shape[1]):
+                for bout_start, bout_end in _runs(rearing[:, slot]):
+                    if int(np.count_nonzero(dorsal_core[bout_start:bout_end, slot])) >= min_dorsal_frames:
+                        rearing[bout_start:bout_end, slot] = False
+                        rearing_filled[bout_start:bout_end, slot] = False
+
+        # Optional hard nose-to-tail shortening gate (disabled at default 0.0 s).
+        if config.rearing_min_short_projection_s > 0.0:
+            min_deep_frames = max(1, int(round(config.rearing_min_short_projection_s * fps)))
+            for slot in range(rearing.shape[1]):
+                for bout_start, bout_end in _runs(rearing[:, slot]):
+                    deep_ok = (
+                        deep_rearing_projection[bout_start:bout_end, slot]
+                        & ~grooming[bout_start:bout_end, slot]
+                        & ~mounted_veto[bout_start:bout_end, slot]
+                        & ~dorsal_groom_veto[bout_start:bout_end, slot]
+                    )
+                    if int(np.count_nonzero(deep_ok)) < min_deep_frames:
+                        rearing[bout_start:bout_end, slot] = False
+                        rearing_filled[bout_start:bout_end, slot] = False
+
+        # Keep grooming and rearing mutually exclusive when rearing overrides brief faG.
+        grooming &= ~rearing
+
+        # Non-breaking side-channel diagnostics: unjudgeable posture, in-place turn,
+        # and co-occurring grooming+rearing posture flag.
+        axis_angle = np.arctan2(unit[..., 1], unit[..., 0])
+        yaw_span = np.full(observed.shape, np.nan, dtype=float)
+        for slot in range(observed.shape[1]):
+            ang = axis_angle[:, slot]
+            fin_idx = np.flatnonzero(np.isfinite(ang))
+            if fin_idx.size >= 2:
+                unw = np.full_like(ang, np.nan)
+                unw[fin_idx] = np.unwrap(ang[fin_idx])
+                yaw_span[:, slot] = _range(unw[:, None], context, flip_epoch[:, slot:slot + 1] + 1)[:, 0]
+        smooth_in_place_yaw = (
+            pose_observed
+            & np.isfinite(yaw_span)
+            & (yaw_span >= np.deg2rad(30.0))
+            & (local_excursion <= config.static_max_radius_cm)
+        )
+        in_place_turn = (
+            observed
+            & ~moving
+            & ~rearing
+            & ~grooming
+            & (
+                rigid_rotational_turn
+                | (head_turn_only & (lateral_amp >= 0.55 * min_amplitude))
+                | smooth_in_place_yaw
+            )
+        )
+        cooccurring_grooming_rearing = grooming & (rearing_base_pre_groom | rearing_upright_pre_groom)
+        posture_unjudgeable = observed & ~pose_observed
 
         posture_bridged |= grooming_filled | rearing_filled
         masks["grooming"], masks["rearing"] = grooming, rearing
         diagnostics.update({"head_relative_speed_cm_s": np.linalg.norm(head_velocity, axis=2),
                             "posterior_excursion_cm": posterior_excursion,
                             "projection_cm": projection, "projection_change_cm": projection_change,
+                            "projection_body_ratio": projection / reference_body_cm,
+                            "rearing_short_projection": deep_rearing_projection,
+                            "head_to_torso_area_ratio": head_to_torso_area,
+                            "nose_neck_box_ratio": hn_over_bmaj,
+                            "neck_post_window_ratio": np_window_ratio,
+                            "head_turn_bending_idx": head_turn_bending_idx,
+                            "head_turn_only": head_turn_only,
+                            "rearing_upright_recovery": rearing_upright_recovery,
+                            "rearing_tilt_recovery": rearing_tilt_recovery,
+                            "grooming_tucked_recovery": tucked_groom_recovery,
                             "grooming_fore_aft": fore_aft & stable,
                             "grooming_back": back & stable, "rigid_head_scan": rigid_scan,
                             "wall_like_pattern": wall_pattern,
@@ -1143,7 +1719,16 @@ def individual_rule_masks(
                             "grooming_head_posterior_speed_ratio": head_ratio,
                             "scene_a": scene_a, "scene_b": scene_b,
                             "rear_stable": rear_stable, "rearing_evidence": rearing_evidence,
-                            "raw_grooming": raw_grooming, "raw_rearing": rearing_active})
+                            "raw_grooming": raw_grooming, "raw_rearing": rearing_active,
+                            "keypoint_oob_invalid": kp_quality["keypoint_oob_invalid"],
+                            "keypoint_crosstalk_invalid": kp_quality["keypoint_crosstalk_invalid"],
+                            "keypoint_jump_invalid": kp_quality["keypoint_jump_invalid"],
+                            "keypoint_flip_invalid": kp_quality["keypoint_flip_invalid"],
+                            "posture_unjudgeable": posture_unjudgeable,
+                            "in_place_turn": in_place_turn,
+                            "cooccurring_grooming_rearing": cooccurring_grooming_rearing})
+    else:
+        protected_grooming = np.zeros_like(observed)
     posture = masks["grooming"] | masks["rearing"]
     moving &= ~posture
     moving_bridged = np.zeros_like(observed)
@@ -1191,6 +1776,8 @@ def individual_rule_masks(
                 bout_posture = posture[bout_start:bout_end, slot]
                 posture_frames = int(np.count_nonzero(bout_posture))
                 if posture_frames == 0:
+                    continue
+                if protected_grooming[bout_start:bout_end, slot].any():
                     continue
                 rem = stationary[bout_start:bout_end, slot] & ~bout_posture
                 if _qualify(rem[:, None], config.static_min_duration_s, fps).any():

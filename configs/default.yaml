@@ -570,6 +570,34 @@ extended_behavior:
     stationary_transient_max_displacement_cm: 4.0
     stationary_max_center_radius_cm: 4.0
     stationary_min_projected_body_length_ratio: 0.55
+    rearing_max_short_projection_body_ratio: 0.95
+    rearing_min_short_projection_s: 0.0
+    rearing_flat_box_max_pulsation_body_ratio: 0.12
+    rearing_min_head_to_torso_area_ratio: 0.22
+    rearing_recovery_min_head_to_torso_area_ratio: 0.25
+    rearing_recovery_min_nose_neck_box_ratio: 0.30
+    rearing_recovery_max_neck_post_window_ratio: 0.75
+    rearing_recovery_min_neck_excursion_body_ratio: 0.06
+    rearing_tilt_max_nose_neck_body_ratio: 0.18
+    rearing_tilt_max_nose_neck_to_torso_ratio: 0.45
+    grooming_compact_projection_body_ratio: 0.85
+    grooming_max_seated_neck_hip_body_ratio: 0.38
+    grooming_max_seated_box_aspect_ratio: 1.40
+    grooming_max_seated_nose_neck_box_ratio: 0.30
+    grooming_protect_min_raw_fraction: 0.55
+    grooming_protect_min_sustained_nose_speed_body_ratio: 1.2
+    enable_keypoint_quality_gate: true
+    kp_oob_margin_box_ratio: 0.35
+    kp_oob_margin_body_ratio: 0.35
+    kp_crosstalk_center_distance_ratio: 0.85
+    kp_flip_max_gap_s: 0.15
+    kp_flip_max_heading_cos: -0.50
+    kp_flip_max_cross_to_straight_ratio: 0.70
+    kp_flip_min_straight_jump_body_ratio: 0.60
+    kp_flip_max_revert_window_s: 0.45
+    kp_single_jump_body_ratio: 0.90
+    rearing_head_turn_max_bending_idx: 0.12
+    rearing_head_turn_max_spine_collinearity: 0.75
     moving_stop_gap_seconds: 1.0
     # walking_min_duration_seconds: 1.0
     # running_min_duration_seconds: 0.5
