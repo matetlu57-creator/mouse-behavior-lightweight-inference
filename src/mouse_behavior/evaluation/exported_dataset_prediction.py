@@ -1494,6 +1494,7 @@ def predict_features(
         enforce_single_group_per_frame=True,
         enforce_social_exclusivity=True,
         enforce_isolation_consistency=True,
+        allow_together_contact_cooccurrence=bool(social_config.allow_together_contact_cooccurrence),
     )
 
     # Retain taxonomy slots when posture is disabled; explicit calibrated runs

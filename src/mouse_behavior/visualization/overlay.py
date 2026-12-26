@@ -24,8 +24,11 @@ from ..behavior.hierarchy_schema import (
     HIERARCHY_LAYERS,
     INTRA_LAYER_PRIORITY_RANK,
     LAYER_PRIORITY_RANK,
+    TOGETHER_CONTACT_DUAL_BEHAVIORS,
+    are_social_behaviors_cooccurring_allowed,
     behavior_layer,
     canonicalize_hierarchy_behavior,
+    normalize_dual_labels,
 )
 from ..preprocessing.constants import (
     BEHAVIOR_NAMES_ZH,
@@ -597,7 +600,7 @@ def build_mouse_overlays(
         for mouse_id in ids
     }
     candidates_by_mouse: dict[
-        int, dict[str, list[tuple[tuple[int, float], str, tuple[int, int, int]]]]
+        int, dict[str, list[tuple[tuple[int, float], str, tuple[int, int, int], str, tuple[int, ...], Mapping[str, Any]]]]
     ] = {mouse_id: {"group": [], "social": [], "individual": []} for mouse_id in ids}
     for event in display_events:
         behavior = canonical_behavior(event.get("canonical_behavior") or event.get("behavior"))
@@ -606,6 +609,7 @@ def build_mouse_overlays(
             continue
         score = event_score(event)
         event_ids = set(_event_ids(event))
+        pair_key = tuple(sorted(event_ids))
         if category == "group":
             # Do not invent participants for a group event.  New analysis
             # rows contain member_ids (or mouse_ids / participant_ids, or
@@ -621,6 +625,9 @@ def build_mouse_overlays(
                         (_display_priority(event, focus_behavior), score),
                         f"群体：{DISPLAY_NAMES_ZH.get(behavior, behavior)}",
                         _event_color(behavior),
+                        behavior,
+                        tuple(sorted(group_ids)),
+                        event,
                     )
                 )
             continue
@@ -634,20 +641,43 @@ def build_mouse_overlays(
                     (_display_priority(event, focus_behavior), score),
                     f"{prefix}{label}",
                     _event_color(behavior, role),
+                    behavior,
+                    pair_key,
+                    event,
                 )
             )
 
     for mouse_id, categories in candidates_by_mouse.items():
         top_choice = None
+        top_category = None
         for category in HIERARCHY_LAYERS:
             values = categories[category]
             if values:
                 top_choice = max(values, key=lambda item: (item[0], item[1]))
+                top_category = category
                 break
         if top_choice is None:
             continue
+        label_text = top_choice[1]
+        if top_category == "social" and top_choice[3] in TOGETHER_CONTACT_DUAL_BEHAVIORS:
+            win_beh, win_pair, win_ev = top_choice[3], top_choice[4], top_choice[5]
+            co_zh: list[str] = []
+            for item in categories["social"]:
+                other_beh, other_pair = item[3], item[4]
+                if other_pair == win_pair and are_social_behaviors_cooccurring_allowed(win_beh, other_beh):
+                    zh = DISPLAY_NAMES_ZH.get(other_beh, other_beh)
+                    if zh not in co_zh:
+                        co_zh.append(zh)
+            if not co_zh:
+                raw_co = win_ev.get("cooccurring_canonical_behaviors") or win_ev.get("cooccurring_behaviors") or ()
+                for co_can in normalize_dual_labels(win_beh, raw_co, strict=False):
+                    zh = DISPLAY_NAMES_ZH.get(co_can, co_can)
+                    if zh not in co_zh:
+                        co_zh.append(zh)
+            if co_zh:
+                label_text = f"{label_text}+{'+'.join(co_zh)}"
         overlays[mouse_id] = MouseOverlay(
-            text=f"{format_mouse_id(mouse_id)}｜{top_choice[1]}",
+            text=f"{format_mouse_id(mouse_id)}｜{label_text}",
             color_bgr=top_choice[2],
             priority=top_choice[0],
         )
@@ -702,12 +732,31 @@ def filter_top_layer_display_events(
             candidates_by_mouse[mouse_id][category].append((priority, label, idx))
 
     winning_indices: set[int] = set(unattributed_group_indices)
+    event_meta = [
+        (
+            canonical_behavior(ev.get("canonical_behavior") or ev.get("behavior")),
+            tuple(sorted(_event_ids(ev))),
+        )
+        for ev in events
+    ]
     for categories_map in candidates_by_mouse.values():
         for category in HIERARCHY_LAYERS:
             values = categories_map[category]
             if values:
                 winner = max(values, key=lambda item: (item[0], item[1]))
-                winning_indices.add(winner[2])
+                win_idx = winner[2]
+                winning_indices.add(win_idx)
+                if category == "social":
+                    win_beh, win_pair = event_meta[win_idx]
+                    if win_beh in TOGETHER_CONTACT_DUAL_BEHAVIORS and len(win_pair) == 2:
+                        for _, _, cand_idx in values:
+                            cand_beh, cand_pair = event_meta[cand_idx]
+                            if (
+                                cand_idx != win_idx
+                                and cand_pair == win_pair
+                                and are_social_behaviors_cooccurring_allowed(win_beh, cand_beh)
+                            ):
+                                winning_indices.add(cand_idx)
                 break
 
     visible = [ev for idx, ev in enumerate(events) if idx in winning_indices]
@@ -732,14 +781,21 @@ def _summary_ids(event: Mapping[str, Any]) -> str:
 
 def event_summary(event: Mapping[str, Any]) -> str:
     behavior = canonical_behavior(event.get("canonical_behavior") or event.get("behavior"))
+    raw_co = event.get("cooccurring_canonical_behaviors") or event.get("cooccurring_behaviors") or ()
+    co_can = normalize_dual_labels(behavior, raw_co, strict=False)
+    co_suffix = (
+        f"（+{'+'.join(DISPLAY_NAMES_ZH.get(c, c) for c in co_can)}）"
+        if co_can
+        else ""
+    )
     role_names = ROLE_NAMES_ZH.get(behavior)
     if (
         role_names
         and _safe_int(event.get("actor_id")) >= 0
         and _safe_int(event.get("target_id")) >= 0
     ):
-        return f"{role_names['actor']} {_summary_ids(event)}"
-    return f"{DISPLAY_NAMES_ZH.get(behavior, behavior or '未判定')} {_summary_ids(event)}"
+        return f"{role_names['actor']}{co_suffix} {_summary_ids(event)}"
+    return f"{DISPLAY_NAMES_ZH.get(behavior, behavior or '未判定')}{co_suffix} {_summary_ids(event)}"
 
 
 def _truncate(text: str, max_chars: int = 56) -> str:

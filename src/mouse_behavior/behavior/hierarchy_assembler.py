@@ -3,8 +3,10 @@
 Consumes raw behavior events (or candidate intervals) produced from blind full-ID
 trajectories and outputs a structured, mutually-consistent 3-layer hierarchy:
   Layer 1 (group)      -> strict single-group per mouse per frame + phase transitions
-  Layer 2 (social)     -> Isolation physical consistency + strict 6-choose-1 per pair per frame
-                          (Attack > Chasing > HeadContact > TailContact > Approach > Together)
+  Layer 2 (social)     -> Isolation physical consistency + authorized Together<->Contact
+                          co-occurrence on the same pair/frame (Attack > Chasing > HeadContact >
+                          TailContact > Approach > Together; HeadContact vs TailContact and
+                          Attack/Chasing/Approach remain strictly mutually exclusive)
                           + top-down group_scope & parent_group_event_ids
   Layer 3 (individual) -> strict 4-choose-1 per mouse per frame, NEVER erased by L1/L2,
                           preserves base_motion_state + double-layer parent links
@@ -30,8 +32,13 @@ from mouse_behavior.behavior.hierarchy_schema import (
     LAYER_INDIVIDUAL,
     LAYER_SOCIAL,
     POSTURE_INDIVIDUAL_BEHAVIORS,
+    TOGETHER_CANONICAL,
+    TOGETHER_CONTACT_DUAL_BEHAVIORS,
+    are_social_behaviors_cooccurring_allowed,
     behavior_entity_type,
     canonicalize_hierarchy_behavior,
+    classify_social_dual_state,
+    normalize_dual_labels,
 )
 
 
@@ -69,6 +76,23 @@ def _subtract_intervals(
     if cursor < end:
         out.append((cursor, end))
     return out
+
+
+def _merge_intervals(intervals: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    """Merge overlapping or adjacent half-open integer intervals."""
+    if not intervals:
+        return ()
+    ordered = sorted((int(s), int(e)) for s, e in intervals if int(e) > int(s))
+    if not ordered:
+        return ()
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for s, e in ordered[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return tuple(merged)
 
 
 def _interval_overlap(a_start: int, a_end: int, b_start: int, b_end: int) -> int:
@@ -162,6 +186,15 @@ class HierarchicalBehaviorEvent:
     core_mouse_ids: tuple[int, ...] = ()
     peripheral_mouse_ids: tuple[int, ...] = ()
     cohesion: float | None = None
+    cooccurring_event_ids: tuple[str, ...] = ()
+    cooccurring_canonical_behaviors: tuple[str, ...] = ()
+    cooccurring_behaviors: tuple[str, ...] = ()
+    cooccurring_frame_intervals: tuple[tuple[int, int], ...] = ()
+    cooccurring_behavior_frame_intervals: dict[str, tuple[tuple[int, int], ...]] = field(default_factory=dict)
+    social_dual_state: str | None = None
+    dual_labels: tuple[str, ...] = ()
+    dual_label_display: str | None = None
+    dual_label_display_zh: str | None = None
 
     @property
     def duration_s(self) -> float:
@@ -213,6 +246,41 @@ class HierarchicalBehaviorEvent:
         base["child_event_ids"] = list(self.child_event_ids)
         base["parent_group_event_ids"] = list(self.parent_group_event_ids)
         base["parent_social_event_ids"] = list(self.parent_social_event_ids)
+        if self.canonical_behavior in TOGETHER_CONTACT_DUAL_BEHAVIORS or self.social_dual_state is not None:
+            info = (
+                {
+                    "social_dual_state": self.social_dual_state,
+                    "dual_labels": list(self.dual_labels),
+                    "cooccurring_canonical_behaviors": list(self.cooccurring_canonical_behaviors),
+                    "cooccurring_behaviors": list(self.cooccurring_behaviors),
+                    "dual_label_display": self.dual_label_display,
+                    "dual_label_display_zh": self.dual_label_display_zh,
+                }
+                if self.social_dual_state is not None
+                else (classify_social_dual_state(self.canonical_behavior, self.cooccurring_canonical_behaviors) or {})
+            )
+            base["social_dual_state"] = info.get("social_dual_state")
+            base["dual_labels"] = list(info.get("dual_labels", ()))
+            base["dual_label_display"] = info.get("dual_label_display")
+            base["dual_label_display_zh"] = info.get("dual_label_display_zh")
+            base["cooccurring_event_ids"] = list(self.cooccurring_event_ids)
+            base["cooccurring_canonical_behaviors"] = list(info.get("cooccurring_canonical_behaviors", ()))
+            base["cooccurring_behaviors"] = list(info.get("cooccurring_behaviors", ()))
+            base["cooccurring_frame_intervals"] = [[int(s), int(e)] for s, e in self.cooccurring_frame_intervals]
+            if self.canonical_behavior == TOGETHER_CANONICAL:
+                base["cooccurring_head_contact_frame_intervals"] = [
+                    [int(s), int(e)]
+                    for s, e in self.cooccurring_behavior_frame_intervals.get("nose_head_contact", ())
+                ]
+                base["cooccurring_tail_contact_frame_intervals"] = [
+                    [int(s), int(e)]
+                    for s, e in self.cooccurring_behavior_frame_intervals.get("nose_tail_contact", ())
+                ]
+            elif self.canonical_behavior in {"nose_head_contact", "nose_tail_contact"}:
+                base["cooccurring_together_frame_intervals"] = [
+                    [int(s), int(e)]
+                    for s, e in self.cooccurring_behavior_frame_intervals.get(TOGETHER_CANONICAL, ())
+                ]
         return base
 
 
@@ -249,6 +317,8 @@ class HierarchicalBehaviorOutput:
     individual_events: tuple[HierarchicalBehaviorEvent, ...]
     containment_edges: tuple[ContainmentEdge, ...]
     arbitration_audit: dict[str, Any]
+    cooccurring_social_links: tuple[dict[str, Any], ...] = ()
+    allow_together_contact_cooccurrence: bool = True
 
     def events_by_layer(self, layer: str) -> tuple[HierarchicalBehaviorEvent, ...]:
         if layer == LAYER_GROUP:
@@ -426,7 +496,38 @@ class HierarchicalBehaviorOutput:
             return conflict_frames
 
         group_conflicts = _count_conflicts(self.group_events, by_mouse=True)
-        social_conflicts = _count_conflicts(self.social_events, by_mouse=False)
+        # Social exclusivity allows authorized Together <-> Contact overlaps on the same pair;
+        # head_contact vs tail_contact, same-behavior overlaps, and attack/chase/approach overlaps
+        # remain hard conflicts.
+        social_by_pair: dict[tuple[int, ...], list[HierarchicalBehaviorEvent]] = {}
+        for ev in self.social_events:
+            social_by_pair.setdefault(ev.mouse_ids, []).append(ev)
+        social_conflicts = 0
+        authorized_co_overlap_frames = 0
+        for evs in social_by_pair.values():
+            if len(evs) < 2:
+                continue
+            bad_ivs: list[tuple[int, int]] = []
+            auth_ivs: list[tuple[int, int]] = []
+            for i in range(len(evs)):
+                ea = evs[i]
+                for j in range(i + 1, len(evs)):
+                    eb = evs[j]
+                    os_f = max(ea.start_frame, eb.start_frame)
+                    oe_f = min(ea.end_frame, eb.end_frame)
+                    if os_f >= oe_f:
+                        continue
+                    if (
+                        self.allow_together_contact_cooccurrence
+                        and are_social_behaviors_cooccurring_allowed(
+                            ea.canonical_behavior, eb.canonical_behavior
+                        )
+                    ):
+                        auth_ivs.append((os_f, oe_f))
+                    else:
+                        bad_ivs.append((os_f, oe_f))
+            social_conflicts += sum(e - s for s, e in _merge_intervals(bad_ivs))
+            authorized_co_overlap_frames += sum(e - s for s, e in _merge_intervals(auth_ivs))
         individual_conflicts = _count_conflicts(self.individual_events, by_mouse=True)
 
         # 2. Isolation vs collective group & Isolation vs close social conflict frames
@@ -459,6 +560,7 @@ class HierarchicalBehaviorOutput:
         return {
             "group_same_mouse_conflict_frames": group_conflicts,
             "social_same_pair_conflict_frames": social_conflicts,
+            "social_authorized_together_contact_overlap_frames": authorized_co_overlap_frames,
             "individual_same_mouse_conflict_frames": individual_conflicts,
             "isolation_collective_conflict_frames": iso_group_conflict,
             "isolation_social_conflict_frames": iso_social_conflict,
@@ -543,6 +645,7 @@ class HierarchicalBehaviorOutput:
                 LAYER_SOCIAL: self.select_layer_blind_top1(LAYER_SOCIAL).to_dict(),
             },
             "containment_edges": [edge.to_dict() for edge in self.containment_edges],
+            "cooccurring_social_links": list(self.cooccurring_social_links),
             "arbitration_audit": self.arbitration_audit,
             "containment_consistency": self.containment_consistency_audit(),
         }
@@ -632,6 +735,7 @@ def assemble_hierarchical_output(
     enforce_single_group_per_frame: bool = True,
     enforce_social_exclusivity: bool = True,
     enforce_isolation_consistency: bool = True,
+    allow_together_contact_cooccurrence: bool = True,
     min_surviving_frames: int = 1,
 ) -> HierarchicalBehaviorOutput:
     """Arbitrate raw events strictly top-down (Group -> Social -> Individual) and build DAG."""
@@ -662,6 +766,7 @@ def assemble_hierarchical_output(
         "group_overlaps_trimmed_or_dropped": 0,
         "social_blocked_by_isolation": 0,
         "social_pair_conflicts_trimmed_or_dropped": 0,
+        "social_authorized_together_contact_cooccurrences": 0,
         "individual_conflicts_trimmed_or_dropped": 0,
     }
 
@@ -779,7 +884,7 @@ def assemble_hierarchical_output(
         ),
     )
 
-    claimed_social_by_pair: dict[tuple[int, ...], list[tuple[int, int]]] = {}
+    claimed_social_by_pair: dict[tuple[int, ...], list[tuple[int, int, str]]] = {}
     surviving_social_raw: list[dict[str, Any]] = []
     for s in raw_social:
         pair_key = s["mouse_ids"]
@@ -794,7 +899,15 @@ def assemble_hierarchical_output(
                 audit["social_blocked_by_isolation"] += 1
             blocked.extend(iso_blocked)
         if enforce_social_exclusivity:
-            pair_blocked = claimed_social_by_pair.get(pair_key, [])
+            pair_claimed = claimed_social_by_pair.get(pair_key, [])
+            pair_blocked: list[tuple[int, int]] = []
+            for bs, be, other_beh in pair_claimed:
+                if (
+                    allow_together_contact_cooccurrence
+                    and are_social_behaviors_cooccurring_allowed(s["canonical_behavior"], other_beh)
+                ):
+                    continue
+                pair_blocked.append((bs, be))
             if any(_interval_overlap(s["start_frame"], s["end_frame"], bs, be) > 0 for bs, be in pair_blocked):
                 audit["social_pair_conflicts_trimmed_or_dropped"] += 1
             blocked.extend(pair_blocked)
@@ -827,7 +940,7 @@ def assemble_hierarchical_output(
                 "within_group" if within else ("boundary_cross_group" if boundary else "outside_group")
             )
             surviving_social_raw.append(ns)
-            claimed_social_by_pair.setdefault(pair_key, []).append((ps, pe))
+            claimed_social_by_pair.setdefault(pair_key, []).append((ps, pe, ns["canonical_behavior"]))
 
     # ------------------------------------------------------------------
     # PHASE B3: Layer 3 (Individual) Arbitrator — 4-choose-1, NEVER erased by L1/L2
@@ -929,6 +1042,73 @@ def assemble_hierarchical_output(
         for ind in surviving_ind_raw:
             _link(s, ind)
 
+    # PHASE B4b: Bidirectional Together <-> Contact co-occurrence linkage
+    co_event_ids_map: dict[str, list[str]] = {}
+    co_ivs_map: dict[str, list[tuple[int, int]]] = {}
+    co_beh_ivs_map: dict[str, dict[str, list[tuple[int, int]]]] = {}
+    cooccurring_social_links: list[dict[str, Any]] = []
+    if allow_together_contact_cooccurrence:
+        surv_by_pair: dict[tuple[int, ...], list[dict[str, Any]]] = {}
+        for s in surviving_social_raw:
+            if s["canonical_behavior"] in TOGETHER_CONTACT_DUAL_BEHAVIORS:
+                surv_by_pair.setdefault(s["mouse_ids"], []).append(s)
+        for pair_key, pair_evs in sorted(surv_by_pair.items()):
+            for i in range(len(pair_evs)):
+                ea = pair_evs[i]
+                for j in range(i + 1, len(pair_evs)):
+                    eb = pair_evs[j]
+                    if not are_social_behaviors_cooccurring_allowed(
+                        ea["canonical_behavior"], eb["canonical_behavior"]
+                    ):
+                        continue
+                    ov_s = max(int(ea["start_frame"]), int(eb["start_frame"]))
+                    ov_e = min(int(ea["end_frame"]), int(eb["end_frame"]))
+                    if ov_s >= ov_e:
+                        continue
+                    tog_ev, con_ev = (
+                        (ea, eb) if ea["canonical_behavior"] == TOGETHER_CANONICAL else (eb, ea)
+                    )
+                    tog_id, con_id = tog_ev["event_id"], con_ev["event_id"]
+                    con_beh = con_ev["canonical_behavior"]
+                    co_event_ids_map.setdefault(tog_id, []).append(con_id)
+                    co_event_ids_map.setdefault(con_id, []).append(tog_id)
+                    co_ivs_map.setdefault(tog_id, []).append((ov_s, ov_e))
+                    co_ivs_map.setdefault(con_id, []).append((ov_s, ov_e))
+                    co_beh_ivs_map.setdefault(tog_id, {}).setdefault(con_beh, []).append((ov_s, ov_e))
+                    co_beh_ivs_map.setdefault(con_id, {}).setdefault(TOGETHER_CANONICAL, []).append((ov_s, ov_e))
+                    cooccurring_social_links.append(
+                        {
+                            "together_event_id": tog_id,
+                            "contact_event_id": con_id,
+                            "contact_canonical_behavior": con_beh,
+                            "contact_behavior": CANONICAL_TO_DISPLAY_NAME.get(con_beh, con_beh),
+                            "mouse_ids": list(pair_key),
+                            "overlap_start_frame": ov_s,
+                            "overlap_end_frame": ov_e,
+                            "overlap_frames": ov_e - ov_s,
+                        }
+                    )
+        audit["social_authorized_together_contact_cooccurrences"] = len(cooccurring_social_links)
+
+    live_co_canonicals_by_event: dict[str, list[str]] = {}
+    for s in surviving_social_raw:
+        if s["canonical_behavior"] not in TOGETHER_CONTACT_DUAL_BEHAVIORS:
+            continue
+        eid = s["event_id"]
+        beh_ivs = co_beh_ivs_map.get(eid, {})
+        if beh_ivs:
+            live_co = sorted(beh_ivs.keys(), key=lambda b: INTRA_LAYER_PRIORITY_RANK.get(b, 99))
+        elif s["source_event"].get("dual_label_source") == "human_review":
+            raw_co = (
+                s["source_event"].get("cooccurring_canonical_behaviors")
+                or s["source_event"].get("cooccurring_behaviors")
+                or ()
+            )
+            live_co = normalize_dual_labels(s["canonical_behavior"], raw_co, strict=False)
+        else:
+            live_co = []
+        live_co_canonicals_by_event[eid] = live_co
+
     alternatives_by_entity: dict[tuple[str, Any], list[dict[str, Any]]] = {}
     for layer, rows in parsed_by_layer.items():
         for row in rows:
@@ -940,13 +1120,20 @@ def assemble_hierarchical_output(
         layer, ids = item["layer"], item["mouse_ids"]
         behavior = item["canonical_behavior"]
         start, end, confidence = item["start_frame"], item["end_frame"], item["confidence"]
+        co_set = set(live_co_canonicals_by_event.get(item["event_id"], ()))
         options: dict[tuple[str, tuple[int, ...]], float] = {}
 
         def add(label: str, members: tuple[int, ...], strength: float) -> None:
             same_layer = BEHAVIOR_TO_LAYER.get(label) == layer
             same_entity = (len(set(ids).intersection(members)) >= 2 if layer == LAYER_GROUP
                            and label != "isolation" and behavior != "isolation" else ids == members)
-            if same_layer and same_entity and (label, members) != (behavior, ids) and strength > 0:
+            if (
+                same_layer
+                and same_entity
+                and (label, members) != (behavior, ids)
+                and not (members == ids and label in co_set)
+                and strength > 0
+            ):
                 key = label, members
                 options[key] = max(options.get(key, 0.0), strength)
 
@@ -979,37 +1166,60 @@ def assemble_hierarchical_output(
                 return None, None, "unknown"
             return actor, target, status
 
-        out = [
-            HierarchicalBehaviorEvent(
-                event_id=item["event_id"],
-                layer=item["layer"],
-                entity_type=item["entity_type"],
-                canonical_behavior=item["canonical_behavior"],
-                behavior=item["behavior"],
-                mouse_ids=item["mouse_ids"],
-                start_frame=item["start_frame"],
-                end_frame=item["end_frame"],
-                score=float(item["score"]),
-                fps=float(fps),
-                actor_id=actor,
-                target_id=target,
-                group_scope=item.get("group_scope"),
-                base_motion_state=item.get("base_motion_state"),
-                parent_event_ids=tuple(dict.fromkeys(parents_map.get(item["event_id"], ()))),
-                child_event_ids=tuple(dict.fromkeys(children_map.get(item["event_id"], ()))),
-                parent_group_event_ids=tuple(dict.fromkeys(parent_group_map.get(item["event_id"], ()))),
-                parent_social_event_ids=tuple(dict.fromkeys(parent_social_map.get(item["event_id"], ()))),
-                source_event=item["source_event"],
-                confidence=item["confidence"],
-                ambiguous_alternatives=_alternatives(item),
-                role_status=role_status,
-                core_mouse_ids=item["core_mouse_ids"],
-                peripheral_mouse_ids=item["peripheral_mouse_ids"],
-                cohesion=item["cohesion"],
+        out = []
+        for item in items:
+            actor, target, role_status = _role(item)
+            eid = item["event_id"]
+            can_beh = item["canonical_behavior"]
+            co_eids = tuple(dict.fromkeys(co_event_ids_map.get(eid, ())))
+            co_ivs = _merge_intervals(co_ivs_map.get(eid, ()))
+            co_beh_ivs = {
+                b: _merge_intervals(ivs)
+                for b, ivs in co_beh_ivs_map.get(eid, {}).items()
+            }
+            dual_info = (
+                classify_social_dual_state(can_beh, live_co_canonicals_by_event.get(eid, ()))
+                if item["layer"] == LAYER_SOCIAL and can_beh in TOGETHER_CONTACT_DUAL_BEHAVIORS
+                else None
             )
-            for item in items
-            for actor, target, role_status in (_role(item),)
-        ]
+            out.append(
+                HierarchicalBehaviorEvent(
+                    event_id=eid,
+                    layer=item["layer"],
+                    entity_type=item["entity_type"],
+                    canonical_behavior=can_beh,
+                    behavior=item["behavior"],
+                    mouse_ids=item["mouse_ids"],
+                    start_frame=item["start_frame"],
+                    end_frame=item["end_frame"],
+                    score=float(item["score"]),
+                    fps=float(fps),
+                    actor_id=actor,
+                    target_id=target,
+                    group_scope=item.get("group_scope"),
+                    base_motion_state=item.get("base_motion_state"),
+                    parent_event_ids=tuple(dict.fromkeys(parents_map.get(eid, ()))),
+                    child_event_ids=tuple(dict.fromkeys(children_map.get(eid, ()))),
+                    parent_group_event_ids=tuple(dict.fromkeys(parent_group_map.get(eid, ()))),
+                    parent_social_event_ids=tuple(dict.fromkeys(parent_social_map.get(eid, ()))),
+                    source_event=item["source_event"],
+                    confidence=item["confidence"],
+                    ambiguous_alternatives=_alternatives(item),
+                    role_status=role_status,
+                    core_mouse_ids=item["core_mouse_ids"],
+                    peripheral_mouse_ids=item["peripheral_mouse_ids"],
+                    cohesion=item["cohesion"],
+                    cooccurring_event_ids=co_eids,
+                    cooccurring_canonical_behaviors=tuple(dual_info["cooccurring_canonical_behaviors"]) if dual_info else (),
+                    cooccurring_behaviors=tuple(dual_info["cooccurring_behaviors"]) if dual_info else (),
+                    cooccurring_frame_intervals=co_ivs,
+                    cooccurring_behavior_frame_intervals=co_beh_ivs,
+                    social_dual_state=dual_info["social_dual_state"] if dual_info else None,
+                    dual_labels=tuple(dual_info["dual_labels"]) if dual_info else (),
+                    dual_label_display=dual_info["dual_label_display"] if dual_info else None,
+                    dual_label_display_zh=dual_info["dual_label_display_zh"] if dual_info else None,
+                )
+            )
         out.sort(key=lambda e: (e.start_frame, e.end_frame, INTRA_LAYER_PRIORITY_RANK[e.canonical_behavior], e.mouse_ids))
         return tuple(out)
 
@@ -1021,4 +1231,6 @@ def assemble_hierarchical_output(
         individual_events=_materialize(surviving_ind_raw),
         containment_edges=tuple(edges),
         arbitration_audit=audit,
+        cooccurring_social_links=tuple(cooccurring_social_links),
+        allow_together_contact_cooccurrence=bool(allow_together_contact_cooccurrence),
     )

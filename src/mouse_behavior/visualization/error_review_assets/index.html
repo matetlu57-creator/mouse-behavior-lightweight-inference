@@ -23,6 +23,7 @@
     </aside>
     <main>
       <section class="section-heading"><div><p class="eyebrow">样本复核</p><h2 id="current-behavior">扎堆 · Huddling</h2><p id="behavior-summary" class="muted">正在读取该行为的评测结果</p></div><div class="heading-metric"><span>该行为主准确率</span><strong id="behavior-accuracy">—</strong></div></section>
+      <section id="error-breakdown" class="error-breakdown" aria-label="错误识别分布" hidden></section>
       <section class="filters" aria-label="筛选样本">
         <div class="filter-group"><label for="status-filter">评测结果</label><select id="status-filter"><option value="failed">仅错误样本</option><option value="passed">仅正确样本</option><option value="all">全部样本</option></select></div>
         <div class="filter-group"><label for="reason-filter">错误原因</label><select id="reason-filter"><option value="all">全部原因</option></select></div>

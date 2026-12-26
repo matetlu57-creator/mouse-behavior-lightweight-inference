@@ -317,6 +317,7 @@ def render_annotated_original_video(
     target_mouse_ids: Sequence[int] | None = None,
     semantic_roles: Mapping[str, Sequence[int]] | None = None,
     behavior: str | None = None,
+    dual_label_display: str | None = None,
     show_banner: bool = False,
     ffmpeg_exe: str | None = None,
 ) -> bool:
@@ -356,7 +357,7 @@ def render_annotated_original_video(
                     cv2.rectangle(hud, (0, 0), (w, banner_h), (25, 22, 22), -1)
                     cv2.addWeighted(hud, 0.75, frame, 0.25, 0, frame)
 
-                    g_name = behavior.upper() if behavior else "UNKNOWN"
+                    g_name = (dual_label_display or behavior or "UNKNOWN").upper()
                     t_ids_str = str(sorted(target_ids_set))
                     l1_text = f"ORIGINAL FULL-LENGTH MONITORING  |  Ground Truth: {g_name}  |  Targets: {t_ids_str}"
                     cv2.putText(
@@ -463,6 +464,21 @@ def render_annotated_clip_from_dir(
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
     cap.release()
 
+    dual_label_display: str | None = None
+    if annot_file.is_file():
+        try:
+            _ann_dual = json.loads(annot_file.read_text(encoding="utf-8"))
+            if isinstance(_ann_dual, Mapping):
+                raw_disp = _ann_dual.get("dual_label_display")
+                if isinstance(raw_disp, str) and raw_disp.strip():
+                    dual_label_display = raw_disp.strip()
+                else:
+                    raw_co = _ann_dual.get("cooccurring_behaviors")
+                    if isinstance(raw_co, list) and raw_co and gt_behavior:
+                        dual_label_display = f"{gt_behavior} + {' + '.join(str(x) for x in raw_co)}"
+        except Exception:
+            dual_label_display = None
+
     final_output = Path(output_dir) / clip_dir.name / "clip_annotated.mp4"
     return render_annotated_original_video(
         source_video,
@@ -472,6 +488,7 @@ def render_annotated_clip_from_dir(
         target_mouse_ids=sorted(target_ids),
         semantic_roles=roles_map,
         behavior=gt_behavior,
+        dual_label_display=dual_label_display,
         show_banner=True,
         ffmpeg_exe=ffmpeg_exe,
     )

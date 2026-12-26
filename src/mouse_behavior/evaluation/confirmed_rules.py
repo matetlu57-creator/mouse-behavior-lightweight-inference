@@ -53,6 +53,27 @@ def together_contact_evidence(f: ExportedFeatures, edge: int) -> tuple[np.ndarra
             known &= measured
             contact |= measured & (values <= config.contact_onset_cm(kind))
     return contact, known
+
+
+def together_contact_subtype_evidence(
+    f: ExportedFeatures,
+    edge: int,
+    social_config: SocialHeuristicConfig = DEFAULT_SOCIAL_HEURISTIC_CONFIG,
+) -> dict[str, np.ndarray]:
+    """Per-subtype measured endpoint proximity diagnostics (head vs tail kept distinct)."""
+    joint = f.valid[:, f.pair_i[edge]] & f.valid[:, f.pair_j[edge]]
+    out: dict[str, np.ndarray] = {}
+    for kind in ("head", "tail"):
+        contact = np.zeros(len(f.valid), bool)
+        known = joint.copy()
+        cap = social_config.contact_onset_cm(kind)
+        for values in endpoint_distances(f, edge, kind):
+            measured = joint & np.isfinite(values)
+            known &= measured
+            contact |= measured & (values <= cap)
+        out[f"{kind}_contact"] = contact
+        out[f"{kind}_known"] = known
+    return out
 SOCIAL_RULE_REVISION = "2026-10-26-social-v31-observed-action-minima"
 SOCIAL_NOSE_HEAD_CONTACT_DISTANCE_CM = DEFAULT_SOCIAL_HEURISTIC_CONFIG.dist_nose_head_contact_max_cm
 SOCIAL_NOSE_TAIL_CONTACT_DISTANCE_CM = DEFAULT_SOCIAL_HEURISTIC_CONFIG.dist_nose_tail_contact_max_cm
@@ -114,6 +135,11 @@ def policy_receipt(
                     f"continuous>={social_config.together_min_duration_s:g}s; "
                     f"bounded unknown gaps<={social_config.together_bridge_max_gap_s:g}s; "
                     f"no contact veto; priority_order={','.join(social_config.priority_order)}"
+                    + (
+                        "; allow_together_contact_cooccurrence=True"
+                        if social_config.allow_together_contact_cooccurrence
+                        else ""
+                    )
                     + (
                         f"; tight_contact_arbitration(head<={social_config.together_contact_tight_head_cm:g}cm,"
                         f"tail<={social_config.together_contact_tight_tail_cm:g}cm,"
@@ -1857,22 +1883,28 @@ def _base_pair_rule_masks(
                   "chasing": social_config.chasing_min_duration_s,
                   "head_contact": social_config.nose_contact_min_duration_s,
                   "tail_contact": social_config.nose_tail_min_duration_s}
+        tight_head = np.zeros(len(f.valid), bool)
+        tight_tail = np.zeros(len(f.valid), bool)
         tight_contact_s = 0.0
         tight_contact_in_together_fraction = 0.0
-        if (
+        need_tight_masks = (
             together_qualified
             and social_config.together_contact_tight_arbitration
-            and social_config.priority_order.index("together")
-            > min(
-                social_config.priority_order.index("head_contact"),
-                social_config.priority_order.index("tail_contact"),
+            and (
+                social_config.allow_together_contact_cooccurrence
+                or social_config.priority_order.index("together")
+                > min(
+                    social_config.priority_order.index("head_contact"),
+                    social_config.priority_order.index("tail_contact"),
+                )
             )
-        ):
-            tight_any = np.zeros(len(f.valid), bool)
-            for directed_vals, other_vals, tight_cap in (
-                (head_directed, tail_directed, social_config.together_contact_tight_head_cm),
-                (tail_directed, head_directed, social_config.together_contact_tight_tail_cm),
+        )
+        if need_tight_masks:
+            for kind_name, directed_vals, other_vals, tight_cap in (
+                ("head", head_directed, tail_directed, social_config.together_contact_tight_head_cm),
+                ("tail", tail_directed, head_directed, social_config.together_contact_tight_tail_cm),
             ):
+                kind_tight = np.zeros(len(f.valid), bool)
                 for primary in directed_vals:
                     primary_arr = np.asarray(primary, dtype=float)
                     strict_tight = (
@@ -1881,32 +1913,68 @@ def _base_pair_rule_masks(
                         & (primary_arr <= tight_cap)
                         & _closest_contact_endpoint(primary_arr, other_vals)
                     )
-                    tight_any |= _single_bout_mask(
+                    kind_tight |= _single_bout_mask(
                         strict_tight,
                         f.fps,
                         social_config.together_contact_tight_min_duration_s,
                     )
+                if kind_name == "head":
+                    tight_head = kind_tight
+                else:
+                    tight_tail = kind_tight
+            tight_any = tight_head | tight_tail
             tight_contact_s = float(np.count_nonzero(tight_any)) / max(f.fps, 1e-9)
             tog_frames = int(np.count_nonzero(together))
             if tog_frames > 0:
                 tight_contact_in_together_fraction = (
                     float(np.count_nonzero(tight_any & together)) / tog_frames
                 )
-        pair_order = _effective_pair_priority_order(
-            social_config,
-            approach_s=approach_s,
-            head_s=head_s,
-            tail_s=tail_s,
-            together_s=together_s,
-            tight_contact_s=tight_contact_s,
-            tight_contact_in_together_fraction=tight_contact_in_together_fraction,
-        )
+        if social_config.allow_together_contact_cooccurrence:
+            # Do not demote contacts beneath Together; both may co-occur on the same pair/frame.
+            pair_order = _effective_pair_priority_order(
+                replace(social_config, together_contact_tight_arbitration=False),
+                approach_s=approach_s,
+                head_s=head_s,
+                tail_s=tail_s,
+                together_s=together_s,
+            )
+        else:
+            pair_order = _effective_pair_priority_order(
+                social_config,
+                approach_s=approach_s,
+                head_s=head_s,
+                tail_s=tail_s,
+                together_s=together_s,
+                tight_contact_s=tight_contact_s,
+                tight_contact_in_together_fraction=tight_contact_in_together_fraction,
+            )
         if diagnostics is not None:
             diagnostics.setdefault("pair_priority_orders", {})[edge] = pair_order
+        claimed_exclusive = np.zeros(len(f.valid), bool)
+        claimed_contact = np.zeros(len(f.valid), bool)
+        claimed_together = np.zeros(len(f.valid), bool)
         for behavior in pair_order:
             mask, qualified = candidates[behavior]
             if not qualified:
                 continue
+            if social_config.allow_together_contact_cooccurrence:
+                if behavior in ("head_contact", "tail_contact"):
+                    blocker = claimed_exclusive | claimed_contact
+                    together_active = together & ~claimed_exclusive
+                    if social_config.together_contact_tight_arbitration:
+                        tight_kind = tight_head if behavior == "head_contact" else tight_tail
+                        eff_mask = (mask & ~together_active) | (mask & together_active & tight_kind)
+                    else:
+                        eff_mask = mask
+                elif behavior == "together":
+                    blocker = claimed_exclusive
+                    eff_mask = mask
+                else:
+                    blocker = claimed_exclusive | claimed_contact | claimed_together
+                    eff_mask = mask
+            else:
+                blocker = claimed
+                eff_mask = mask
             # Priority resolves simultaneous evidence. An earlier Approach
             # cannot delete a later Attack/contact on this same visual pair.
             if behavior == "chasing":
@@ -1916,11 +1984,11 @@ def _base_pair_rule_masks(
                                 & np.isfinite(observed_motion[2][:, [left, right]]).all(axis=1)
                                 & np.isfinite(f.centers_cm[:, [left, right]]).all(axis=(1, 2)))
                 selected = _qualify_observed_chase(
-                    mask & ~claimed, motion_known, f.centers_cm, left, right, f.fps, social_config)
-            elif behavior == "approach" and (mask & claimed).any():
+                    eff_mask & ~blocker, motion_known, f.centers_cm, left, right, f.fps, social_config)
+            elif behavior == "approach" and (eff_mask & blocker).any():
                 selected = _open_approach_mask(
                     f, edge, p, social_config,
-                    retained_mask=mask & ~claimed,
+                    retained_mask=eff_mask & ~blocker,
                     **filter_optional_kwargs(
                         _open_approach_mask,
                         {"orientation": orientation, "geom_cache": geom_cache},
@@ -1928,7 +1996,7 @@ def _base_pair_rule_masks(
                 )
             else:
                 selected = _single_bout_mask(
-                    mask & ~claimed, f.fps, minima[behavior], strict=(behavior == "approach")
+                    eff_mask & ~blocker, f.fps, minima[behavior], strict=(behavior == "approach")
                 )
                 if behavior in ("head_contact", "tail_contact"):
                     values = head_directed if behavior == "head_contact" else tail_directed
@@ -1948,14 +2016,23 @@ def _base_pair_rule_masks(
                         strike_ch = attack_channels.get("strike")
                         if strike_ch is not None:
                             selected = selected & ~(strike_ch & chase)
-                    baseline = _single_bout_mask(center_only_attack & ~claimed, f.fps, minima[behavior])
+                    baseline = _single_bout_mask(center_only_attack & ~blocker, f.fps, minima[behavior])
                     # Observed rescue must not requalify previously subthreshold
                     # unknown tails after priority has removed their anchors.
                     selected = _single_bout_mask(
                         selected & (visible[:, edge] | baseline), f.fps, minima[behavior],
                     )
             result[behavior][:, edge] = selected
-            claimed |= selected
+            if social_config.allow_together_contact_cooccurrence:
+                if behavior in ("head_contact", "tail_contact"):
+                    claimed_contact |= selected
+                elif behavior == "together":
+                    claimed_together |= selected
+                else:
+                    claimed_exclusive |= selected
+                claimed = claimed_exclusive | claimed_contact | claimed_together
+            else:
+                claimed |= selected
             seconds = max(((end - start) / f.fps for start, end in runs(selected)), default=0.)
             if behavior == "head_contact":
                 result["head_contact_seconds"][edge] = seconds
@@ -2207,19 +2284,51 @@ def pair_rule_masks(
             continue
         endpoints = {kind: _edge_endpoint_distances(f, edge, kind, geom_cache) for kind in ("head", "tail")}
         claimed = np.zeros(len(f.valid), bool)
+        claimed_exclusive = np.zeros(len(f.valid), bool)
+        claimed_contact = np.zeros(len(f.valid), bool)
+        claimed_together = np.zeros(len(f.valid), bool)
+        together_ref = result["together"][:, edge].copy()
         higher_noncontact = np.zeros(len(f.valid), bool)
         for name in pair_orders.get(edge, social_config.priority_order):
             baseline = result[name][:, edge].copy()
             candidate = baseline.copy()
+            if social_config.allow_together_contact_cooccurrence:
+                if name in contacts:
+                    blocker = claimed_exclusive | claimed_contact
+                elif name == "together":
+                    blocker = claimed_exclusive
+                else:
+                    blocker = claimed_exclusive | claimed_contact | claimed_together
+            else:
+                blocker = claimed
             if name in contacts:
                 kind, distance = contacts[name]
                 alternate = "tail" if kind == "head" else "head"
-                for primary in endpoints[kind]:
-                    strict = (joint & np.isfinite(primary) & (primary <= distance)
-                              & _closest_contact_endpoint(primary, endpoints[alternate])
-                              & ~higher_noncontact)
-                    candidate |= _single_bout_mask(strict, f.fps, minima[name])
-            candidate &= ~claimed
+                if social_config.allow_together_contact_cooccurrence and social_config.together_contact_tight_arbitration:
+                    tight_cap = (
+                        social_config.together_contact_tight_head_cm
+                        if kind == "head"
+                        else social_config.together_contact_tight_tail_cm
+                    )
+                    tight_min = max(minima[name], social_config.together_contact_tight_min_duration_s)
+                    for primary in endpoints[kind]:
+                        base_strict = (
+                            joint
+                            & np.isfinite(primary)
+                            & _closest_contact_endpoint(primary, endpoints[alternate])
+                            & ~higher_noncontact
+                        )
+                        outside_strict = base_strict & ~together_ref & (primary <= distance)
+                        inside_strict = base_strict & together_ref & (primary <= tight_cap)
+                        candidate |= _single_bout_mask(outside_strict, f.fps, minima[name])
+                        candidate |= _single_bout_mask(inside_strict, f.fps, tight_min)
+                else:
+                    for primary in endpoints[kind]:
+                        strict = (joint & np.isfinite(primary) & (primary <= distance)
+                                  & _closest_contact_endpoint(primary, endpoints[alternate])
+                                  & ~higher_noncontact)
+                        candidate |= _single_bout_mask(strict, f.fps, minima[name])
+            candidate &= ~blocker
             if name == "chasing" and not np.array_equal(candidate, baseline):
                 # Custom priority orders may let contact split pursuit. Recheck
                 # its observed displacement as well as its duration.
@@ -2248,11 +2357,21 @@ def pair_rule_masks(
                 kind, _ = contacts[name]
                 selected = _qualify_contact_channels(
                     selected, joint, endpoints, kind, f.fps, social_config)
-            selected = selected & ~claimed
+            selected = selected & ~blocker
             result[name][:, edge] = selected
-            claimed |= selected
-            if name not in contacts:
-                higher_noncontact |= selected
+            if social_config.allow_together_contact_cooccurrence:
+                if name in contacts:
+                    claimed_contact |= selected
+                elif name == "together":
+                    claimed_together |= selected
+                else:
+                    claimed_exclusive |= selected
+                    higher_noncontact |= selected
+                claimed = claimed_exclusive | claimed_contact | claimed_together
+            else:
+                claimed |= selected
+                if name not in contacts:
+                    higher_noncontact |= selected
             if name in contacts:
                 seconds = max(((end - start) / f.fps for start, end in runs(selected)), default=0.)
                 result[name.replace("_contact", "_contact_seconds")][edge] = seconds

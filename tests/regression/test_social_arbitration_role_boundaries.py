@@ -153,9 +153,11 @@ def test_retained_approach_rechecks_its_own_observed_fraction(tmp_path):
 
 
 def test_unified_together_beats_loose_non_touching_contact_but_yields_to_tight_contact(tmp_path):
-    """Under UNIFIED_SOCIAL_HEURISTIC_CONFIG, calm Together must not be erased by loose
-    non-touching contact proximity (> 2.23 cm head), while genuine sustained tight contact
-    (<= 2.23 cm for >= 0.5 s covering >= 50% of Together) retains priority."""
+    """Under UNIFIED_SOCIAL_HEURISTIC_CONFIG (allow_together_contact_cooccurrence=True):
+    - Calm non-touching parallel Together stays pure Together (no loose false head_contact).
+    - Genuine sustained tight nose-head contact emits BOTH together and head_contact concurrently
+      (never tail_contact).
+    - Opting out via allow_together_contact_cooccurrence=False restores legacy exclusive preemption."""
     n = 60  # 2.0 s at 30 fps
     params = config_seed_parameters({})
 
@@ -163,7 +165,7 @@ def test_unified_together_beats_loose_non_touching_contact_but_yields_to_tight_c
     # Nose-to-head triangle distance is ~3.0 cm (<= 4.38 cm loose cap, > 2.23 cm tight cap).
     loose_features = _features(_rows(np.zeros(n), np.zeros(n), target_y=3.8), tmp_path)
     loose_masks = rules.pair_rule_masks(loose_features, params, UNIFIED_SOCIAL_HEURISTIC_CONFIG)
-    assert loose_masks["together"][:, 0].sum() >= 45, "Calm Together should beat loose non-touching contact"
+    assert loose_masks["together"][:, 0].sum() >= 45, "Calm Together should stay pure Together"
     assert not loose_masks["head_contact"][:, 0].any()
 
     # Case 2: Genuine tight nose-to-head contact (y=1.5 cm -> nose-to-ear gap ~0.7 cm <= 2.23 cm for 2.0 s).
@@ -171,13 +173,22 @@ def test_unified_together_beats_loose_non_touching_contact_but_yields_to_tight_c
     tight_dir.mkdir()
     tight_features = _features(_rows(np.zeros(n), np.zeros(n), target_y=1.5), tight_dir)
     tight_masks = rules.pair_rule_masks(tight_features, params, UNIFIED_SOCIAL_HEURISTIC_CONFIG)
-    assert tight_masks["head_contact"][:, 0].sum() >= 45, "Sustained tight contact must keep priority over Together"
-    assert not tight_masks["together"][:, 0].any()
+    assert tight_masks["head_contact"][:, 0].sum() >= 45, "Sustained tight contact must be emitted"
+    assert tight_masks["together"][:, 0].sum() >= 45, "Together must co-occur with tight contact under UNIFIED config"
+    assert not tight_masks["tail_contact"][:, 0].any()
 
-    # Config validation rejects invalid tight-contact arbitration bounds
+    # Legacy exclusive mode remains reproducible when allow_together_contact_cooccurrence=False
+    exclusive_cfg = replace(UNIFIED_SOCIAL_HEURISTIC_CONFIG, allow_together_contact_cooccurrence=False)
+    excl_masks = rules.pair_rule_masks(tight_features, params, exclusive_cfg)
+    assert excl_masks["head_contact"][:, 0].sum() >= 45
+    assert not excl_masks["together"][:, 0].any()
+
+    # Config validation rejects invalid tight-contact arbitration & co-occurrence bounds
     with pytest.raises(ValueError):
         SocialHeuristicConfig(together_contact_tight_min_fraction=1.5)
     with pytest.raises(ValueError):
         SocialHeuristicConfig(together_contact_tight_head_cm=0.0)
     with pytest.raises(ValueError):
         SocialHeuristicConfig(together_contact_tight_arbitration="yes")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        SocialHeuristicConfig(allow_together_contact_cooccurrence="yes")  # type: ignore[arg-type]

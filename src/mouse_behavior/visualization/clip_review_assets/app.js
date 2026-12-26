@@ -65,6 +65,64 @@
     ],
   };
 
+  const DUAL_LABEL_ELIGIBLE = new Set(["Together", "Snout-head_contact", "Snout-rear_contact"]);
+
+  const DUAL_LABEL_ALLOWED_SECONDARY = {
+    Together: ["Snout-head_contact", "Snout-rear_contact"],
+    "Snout-head_contact": ["Together"],
+    "Snout-rear_contact": ["Together"],
+  };
+
+  function canonicalDualBehavior(name) {
+    const raw = String(name || "").trim();
+    if (!raw) return "";
+    const low = raw.toLowerCase().replace(/-/g, "_").replace(/\s+/g, "_");
+    if (["together", "一起", "共处"].includes(raw) || low === "together") return "Together";
+    if (
+      ["nose_head_contact", "nose_head", "head_contact", "snout_head_contact", "鼻头接触", "嗅闻头部"].includes(low) ||
+      ["鼻头接触", "嗅闻头部"].includes(raw)
+    ) return "Snout-head_contact";
+    if (
+      ["nose_tail_contact", "nose_tail", "tail_contact", "snout_rear_contact", "snout_tail_contact", "鼻尾接触", "嗅闻尾部"].includes(low) ||
+      ["鼻尾接触", "嗅闻尾部"].includes(raw)
+    ) return "Snout-rear_contact";
+    return raw;
+  }
+
+  function normalizeDualCooccurring(primaryBeh, list) {
+    const primary = canonicalDualBehavior(primaryBeh);
+    const allowed = DUAL_LABEL_ALLOWED_SECONDARY[primary];
+    if (!allowed || !Array.isArray(list)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of list) {
+      const c = canonicalDualBehavior(item);
+      if (allowed.includes(c) && !seen.has(c)) {
+        seen.add(c);
+        out.push(c);
+      }
+    }
+    return allowed.filter((x) => out.includes(x));
+  }
+
+  function formatDualLabelZh(primaryBeh, coList) {
+    const primary = canonicalDualBehavior(primaryBeh);
+    if (!DUAL_LABEL_ELIGIBLE.has(primary)) return "";
+    const co = normalizeDualCooccurring(primary, coList);
+    if (primary === "Together") {
+      const hasH = co.includes("Snout-head_contact");
+      const hasT = co.includes("Snout-rear_contact");
+      if (hasH && hasT) return "一起 + 鼻头接触 + 鼻尾接触";
+      if (hasH) return "一起 + 鼻头接触";
+      if (hasT) return "一起 + 鼻尾接触";
+      return "一起（纯共处·无接触）";
+    }
+    if (primary === "Snout-head_contact") {
+      return co.includes("Together") ? "鼻头接触 + 一起" : "纯鼻头接触（非一起）";
+    }
+    return co.includes("Together") ? "鼻尾接触 + 一起" : "纯鼻尾接触（非一起）";
+  }
+
   const ROLE_CN = {
     Approaching: "接近方",
     Approached: "被接近方",
@@ -132,6 +190,19 @@
     return BEHAVIOR_CN[name] || name || "未知行为";
   }
 
+  function getAnimalId(tid) {
+    const map = state.detail?.animal_id_map;
+    if (!map || typeof map !== "object") return "";
+    const aid = map[String(tid)];
+    return typeof aid === "string" ? aid : "";
+  }
+
+  function formatTrackLabel(tid, { short = true } = {}) {
+    const aid = getAnimalId(tid);
+    if (!aid) return `ID ${tid}`;
+    return short ? `ID ${tid} (${aid.slice(-4)})` : `ID ${tid} · ${aid}`;
+  }
+
   function formatDuration(frames, fps) {
     if (!fps || fps <= 0 || !Number.isFinite(frames)) return "0.00s";
     return `${(Math.max(0, frames) / fps).toFixed(2)}s`;
@@ -182,10 +253,12 @@
 
     // Browser Filters & Pagination
     selectedBehavior: "__ALL__",
+    sessionFilter: "__ALL__",
     statusFilter: "all",
     searchQuery: "",
     filteredClips: [],
     page: 1,
+    sessions: [],
 
     // Active Clip & Video Sync
     activeUid: null,
@@ -213,11 +286,16 @@
       status: "pending",
       tags: new Set(),
       note: "",
-      attachCrop: false,
+      attachCrop: true,
+      attachMice: true,
+      correctedBehavior: "",
+      customBehavior: "",
+      cooccurringBehaviors: [],
     },
     collectDraft: {
       behavior: "",
       customBehavior: "",
+      cooccurringBehaviors: [],
       mouseIds: [],
       roleAssignments: {}, // role_name -> track_id | null
       paddingFrames: 0,
@@ -947,6 +1025,25 @@
       : `源目录(只读)：${catalog.source_dir || "F:\\mouse"} · 输出目录：${catalog.output_dir || "—"}`;
     $("drawer-output-dir").textContent = `输出目录：${catalog.output_dir || state.collectionsOutputDir || "—"}`;
 
+    state.sessions = Array.isArray(catalog.sessions) ? catalog.sessions : [];
+    const sessionRow = $("session-filter-row");
+    const sessionSelect = $("session-filter");
+    if (state.sessions.length > 1) {
+      sessionRow.hidden = false;
+      const opts = ['<option value="__ALL__">全部长片会话</option>'];
+      for (const s of state.sessions) {
+        opts.push(`<option value="${escHtml(s.name)}">${escHtml(s.name)} (${Number(s.count || 0)})</option>`);
+      }
+      sessionSelect.innerHTML = opts.join("");
+      if (!state.sessions.some((s) => s.name === state.sessionFilter)) {
+        state.sessionFilter = "__ALL__";
+      }
+      sessionSelect.value = state.sessionFilter;
+    } else {
+      sessionRow.hidden = true;
+      state.sessionFilter = "__ALL__";
+    }
+
     renderBehaviorNav();
     applyFiltersAndRender({ preserveSelection: true });
     updateHeaderStats();
@@ -972,11 +1069,12 @@
       state.health = health;
       state.sessionToken = health.session_token || "";
       state.connected = true;
+      syncReplaceSourceUI(true);
 
       const [catalogRes, reviewsRes, collectionsRes] = await Promise.allSettled([
         fetchJson("/api/catalog", {
           signal: controller.signal,
-          timeoutMs: 25000,
+          timeoutMs: 45000,
           validate: validateCatalog,
         }),
         fetchJson("/api/reviews", {
@@ -1148,9 +1246,11 @@
     const q = state.searchQuery.trim().toLowerCase();
     const stFilter = state.statusFilter;
     const behFilter = state.selectedBehavior;
+    const sessFilter = state.sessionFilter;
 
     state.filteredClips = state.clips.filter((clip) => {
       if (behFilter !== "__ALL__" && clip.behavior !== behFilter) return false;
+      if (sessFilter !== "__ALL__" && (clip.session_name || "") !== sessFilter) return false;
       const effStatus = getEffectiveStatus(clip);
       const colCount = getCollectionCount(clip);
 
@@ -1164,7 +1264,11 @@
         const trackStr = Array.isArray(clip.target_mouse_ids)
           ? clip.target_mouse_ids.map((id) => `${id} id${id} id ${id}`).join(" ")
           : "";
-        const hay = `${clip.clip_id} ${clip.clip_uid} ${clip.source_video || ""} ${clip.behavior} ${behaviorCn(clip.behavior)} ${trackStr}`.toLowerCase();
+        const animalStr = Array.isArray(clip.target_animal_ids)
+          ? clip.target_animal_ids.join(" ")
+          : "";
+        const dualStr = `${clip.dual_label_display_zh || ""} ${Array.isArray(clip.cooccurring_behaviors) ? clip.cooccurring_behaviors.join(" ") : ""}`;
+        const hay = `${clip.clip_id} ${clip.clip_uid} ${clip.session_name || ""} ${clip.source_video || ""} ${clip.behavior} ${behaviorCn(clip.behavior)} ${dualStr} ${trackStr} ${animalStr}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -1253,10 +1357,10 @@
             </span>
           </div>
           <div class="clip-card-meta mono">
-            <span>${escHtml(behaviorCn(clip.behavior))} · 目标 ${escHtml(idsLabel)}</span>
+            <span>${escHtml(behaviorCn(clip.behavior))}${(() => { const r = getEffectiveReview(clip.clip_uid); const effB = r?.corrected_behavior || clip.behavior; const effCo = Array.isArray(r?.cooccurring_behaviors) ? r.cooccurring_behaviors : clip.cooccurring_behaviors; const dualZh = DUAL_LABEL_ELIGIBLE.has(canonicalDualBehavior(effB)) ? formatDualLabelZh(effB, effCo) : ""; return `${r?.corrected_behavior ? ` → ${escHtml(behaviorCn(r.corrected_behavior))}` : ""}${dualZh ? ` · [${escHtml(dualZh)}]` : ""}`; })()} · 目标 ${escHtml(idsLabel)}</span>
             <span>${clip.frame_count}帧 · ${formatDuration(clip.frame_count, clip.fps)}</span>
           </div>
-          <div class="clip-card-source mono">${escHtml(clip.source_video || "未记录原视频")}${missingTags.length ? ` · ${escHtml(missingTags.join("/"))}` : ""}</div>
+          <div class="clip-card-source mono">${escHtml(clip.session_name ? `${clip.session_name} · ${clip.source_video || ""}` : (clip.source_video || "未记录原视频"))}${missingTags.length ? ` · ${escHtml(missingTags.join("/"))}` : ""}</div>
         </button>
       `;
     });
@@ -1370,7 +1474,10 @@
     if (!summary) return;
 
     $("active-clip-title").textContent = summary.clip_id;
-    $("active-behavior-tag").textContent = `${behaviorCn(summary.behavior)} · ${summary.behavior}`;
+    const activeDualZh = summary.dual_label_display_zh || "";
+    $("active-behavior-tag").textContent = activeDualZh
+      ? `${activeDualZh} · ${summary.behavior}`
+      : `${behaviorCn(summary.behavior)} · ${summary.behavior}`;
     $("active-behavior-tag").hidden = false;
     $("active-demo-tag").hidden = !isDemoUid(clipUid);
     $("active-clip-meta").textContent = `${summary.width || 1920}×${summary.height || 1080} · ${(summary.fps || 30).toFixed(2)} fps · ${summary.frame_count} 帧 · 来源：${summary.source_video || "—"}`;
@@ -1666,7 +1773,7 @@
     const missingIds = checkTargets.filter((id) => !visibleSet.has(id));
 
     $("visible-mice-readout").textContent = visibleIds.length
-      ? `当前帧可见鼠：${visibleIds.map((id) => `ID ${id}`).join("、")}`
+      ? `当前帧可见鼠：${visibleIds.map((id) => formatTrackLabel(id)).join("、")}`
       : "当前帧可见鼠：无实测检测";
 
     const missingBadge = $("missing-target-badge");
@@ -1779,7 +1886,8 @@
       if (showLabels) {
         const roleTag = isSelected ? getRoleForTrackId(tid) : "";
         const origHint = !isSelected && origTargets.has(tid) ? " [原]" : "";
-        const text = roleTag ? `ID ${tid} · ${roleTag}` : `ID ${tid}${origHint}`;
+        const baseLbl = formatTrackLabel(tid);
+        const text = roleTag ? `${baseLbl} · ${roleTag}` : `${baseLbl}${origHint}`;
 
         canvasCtx.font = "700 11.5px 'Segoe UI', 'Microsoft YaHei', sans-serif";
         const tw = canvasCtx.measureText(text).width + 10;
@@ -1885,9 +1993,10 @@
     if (hit) {
       const tid = hit.detection.track_id;
       const isSelected = state.collectDraft.mouseIds.includes(tid);
+      const lbl = formatTrackLabel(tid, { short: false });
       canvasEl.classList.add("pick-hover");
       tip.hidden = false;
-      tip.textContent = isSelected ? `ID ${tid}（点击取消目标）` : `ID ${tid}（点击设为目标）`;
+      tip.textContent = isSelected ? `${lbl}（点击取消目标）` : `${lbl}（点击设为目标）`;
       tip.style.left = `${clamp(hit.cssX + 12, 6, Math.max(6, canvasEl.clientWidth - 160))}px`;
       tip.style.top = `${clamp(hit.cssY - 28, 6, Math.max(6, canvasEl.clientHeight - 30))}px`;
       if (state.hoveredTrackId !== tid) {
@@ -2309,6 +2418,16 @@
     const kv = [];
     kv.push(["片段 UID", detail.clip.clip_uid]);
     kv.push(["原标注行为", `${behaviorCn(detail.clip.behavior)} (${detail.clip.behavior})`]);
+    if (detail.clip.dual_label_display_zh || detail.annotation?.dual_label_display_zh) {
+      kv.push(["双标签状态", detail.clip.dual_label_display_zh || detail.annotation.dual_label_display_zh]);
+    }
+    if (Array.isArray(detail.annotation?.cooccurring_frame_intervals) && detail.annotation.cooccurring_frame_intervals.length > 0) {
+      const ivText = detail.annotation.cooccurring_frame_intervals.map((iv) => `[${iv[0]}, ${iv[1]})`).join(", ");
+      kv.push(["共现帧区间", ivText]);
+    }
+    if (Array.isArray(detail.annotation?.cooccurring_event_ids) && detail.annotation.cooccurring_event_ids.length > 0) {
+      kv.push(["关联并行事件 ID", detail.annotation.cooccurring_event_ids.join(", ")]);
+    }
     kv.push(["原始视频", detail.metadata?.source?.video_filename || detail.clip.source_video || "—"]);
     if (detail.metadata?.source?.clip) {
       const sc = detail.metadata.source.clip;
@@ -2347,9 +2466,10 @@
         const roleName = getRoleForTrackId(row.track_id);
         if (roleName) badges.push(roleName);
         const pct = Math.round(row.coverage * 100);
+        const fullLabel = formatTrackLabel(row.track_id, { short: false });
         return `
           <tr>
-            <td class="mono"><strong>ID ${row.track_id}</strong></td>
+            <td class="mono"><strong>${escHtml(fullLabel)}</strong></td>
             <td>${escHtml(badges.join(" / ") || "可见轨迹")}</td>
             <td class="mono">${row.total_frames} 帧</td>
             <td class="mono">${row.in_range_frames} / ${row.span_frames} (${pct}%)</td>
@@ -2363,19 +2483,81 @@
   /* =========================================================================
    * Right Panel — Tab 1: Review Form & Persistence
    * ========================================================================= */
+  function getEffectiveReviewBehavior() {
+    if (state.reviewDraft.correctedBehavior === "__CUSTOM__") {
+      return state.reviewDraft.customBehavior.trim();
+    }
+    return state.reviewDraft.correctedBehavior || "";
+  }
+
+  function renderDualLabelPicker(prefix, primaryBeh, selectedCo) {
+    const section = $(`${prefix}-dual-label-section`);
+    const badge = $(`${prefix}-dual-label-badge`);
+    const chipsEl = $(`${prefix}-dual-label-chips`);
+    if (!section || !badge || !chipsEl) return;
+    const primary = canonicalDualBehavior(primaryBeh);
+    if (!DUAL_LABEL_ELIGIBLE.has(primary)) {
+      section.hidden = true;
+      chipsEl.innerHTML = "";
+      badge.textContent = "";
+      return;
+    }
+    const co = normalizeDualCooccurring(primary, selectedCo);
+    section.hidden = false;
+    badge.textContent = formatDualLabelZh(primary, co);
+    const items = [];
+    if (primary === "Together") {
+      items.push({ key: "__PURE__", label: "纯一起（无接触）", selected: co.length === 0 });
+      items.push({ key: "Snout-head_contact", label: "+ 鼻头接触", selected: co.includes("Snout-head_contact") });
+      items.push({ key: "Snout-rear_contact", label: "+ 鼻尾接触", selected: co.includes("Snout-rear_contact") });
+    } else if (primary === "Snout-head_contact") {
+      items.push({ key: "__PURE__", label: "纯鼻头接触（非一起）", selected: co.length === 0 });
+      items.push({ key: "Together", label: "+ 一起", selected: co.includes("Together") });
+    } else {
+      items.push({ key: "__PURE__", label: "纯鼻尾接触（非一起）", selected: co.length === 0 });
+      items.push({ key: "Together", label: "+ 一起", selected: co.includes("Together") });
+    }
+    chipsEl.innerHTML = items
+      .map(
+        (it) => `<button type="button" class="dual-chip${it.selected ? " selected" : ""}" data-dual-key="${escHtml(it.key)}" aria-pressed="${it.selected ? "true" : "false"}">${escHtml(it.label)}</button>`
+      )
+      .join("");
+  }
+
   function loadReviewFormFromState(clipUid) {
     const rev = getEffectiveReview(clipUid);
     const status = rev?.status && STATUS_META[rev.status] ? rev.status : "pending";
     const tags = Array.isArray(rev?.tags) ? rev.tags : [];
     const note = typeof rev?.note === "string" ? rev.note : "";
-    const hasSavedCrop = Array.isArray(rev?.crop_range) && rev.crop_range.length === 2;
+    const savedMice = Array.isArray(rev?.corrected_mouse_ids) ? rev.corrected_mouse_ids : null;
+    const savedBeh = typeof rev?.corrected_behavior === "string" ? rev.corrected_behavior.trim() : "";
+    const knownBeh = !savedBeh || BEHAVIOR_ORDER.includes(savedBeh) || EXTRA_COLLECT_BEHAVIORS.includes(savedBeh);
+    const effPrimary = savedBeh || state.detail?.clip?.behavior || "";
+    const rawCo = Array.isArray(rev?.cooccurring_behaviors)
+      ? rev.cooccurring_behaviors
+      : Array.isArray(state.detail?.annotation?.cooccurring_behaviors)
+      ? state.detail.annotation.cooccurring_behaviors
+      : Array.isArray(state.detail?.clip?.cooccurring_behaviors)
+      ? state.detail.clip.cooccurring_behaviors
+      : [];
 
     state.reviewDraft = {
       status,
       tags: new Set(tags),
       note,
-      attachCrop: hasSavedCrop || status === "needs_recrop",
+      attachCrop: true,
+      attachMice: true,
+      correctedBehavior: savedBeh ? (knownBeh ? savedBeh : "__CUSTOM__") : "",
+      customBehavior: knownBeh ? "" : savedBeh,
+      cooccurringBehaviors: normalizeDualCooccurring(effPrimary, rawCo),
     };
+
+    if (savedMice !== null && state.detail && state.detail.clip.clip_uid === clipUid) {
+      state.collectDraft.mouseIds = [...new Set(savedMice.filter(Number.isInteger))].sort((a, b) => a - b);
+      renderCollectMouseChips();
+      renderVisibilityStrip();
+      drawCurrentFrame();
+    }
 
     syncReviewFormUI(clipUid);
   }
@@ -2396,9 +2578,30 @@
       chip.classList.toggle("selected", state.reviewDraft.tags.has(chip.dataset.tag));
     }
 
-    $("review-attach-crop").checked = state.reviewDraft.attachCrop;
+    $("review-behavior-select").value = state.reviewDraft.correctedBehavior || "";
+    $("review-behavior-custom").hidden = state.reviewDraft.correctedBehavior !== "__CUSTOM__";
+    $("review-behavior-custom").value = state.reviewDraft.customBehavior || "";
+
+    const effReviewBeh = getEffectiveReviewBehavior() || state.detail?.clip?.behavior || "";
+    state.reviewDraft.cooccurringBehaviors = normalizeDualCooccurring(
+      effReviewBeh,
+      state.reviewDraft.cooccurringBehaviors
+    );
+    renderDualLabelPicker("review", effReviewBeh, state.reviewDraft.cooccurringBehaviors);
+    const activeDualZh = formatDualLabelZh(effReviewBeh, state.reviewDraft.cooccurringBehaviors);
+    if ($("active-behavior-tag") && state.detail?.clip?.clip_uid === clipUid) {
+      $("active-behavior-tag").textContent = activeDualZh
+        ? `${activeDualZh} · ${effReviewBeh}`
+        : `${behaviorCn(effReviewBeh)} · ${effReviewBeh}`;
+    }
+
+    if ($("review-attach-mice")) $("review-attach-mice").checked = true;
+    const micePreview = state.collectDraft.mouseIds.map((id) => formatTrackLabel(id)).join(", ");
+    if ($("review-mice-preview")) $("review-mice-preview").textContent = micePreview ? `[${micePreview}]` : "[]";
+
+    if ($("review-attach-crop")) $("review-attach-crop").checked = true;
     $("review-note").value = state.reviewDraft.note;
-    $("review-crop-preview").textContent = `[${state.cropStart}, ${state.cropEnd})`;
+    if ($("review-crop-preview")) $("review-crop-preview").textContent = `[${state.cropStart}, ${state.cropEnd})`;
 
     const syncEl = $("review-sync-status");
     const pending = clipUid ? state.pendingReviews[clipUid] : null;
@@ -2430,7 +2633,13 @@
   async function saveCurrentReview() {
     if (!state.activeUid || !state.detail) return;
     const clipUid = state.activeUid;
-    const cropRange = state.reviewDraft.attachCrop ? [state.cropStart, state.cropEnd] : null;
+    const cropRange = state.cropEnd > state.cropStart ? [state.cropStart, state.cropEnd] : null;
+    const correctedBehavior = getEffectiveReviewBehavior() || null;
+    const effectivePrimaryBeh = correctedBehavior || state.detail.clip.behavior || "";
+    const cooccurringBehaviors = DUAL_LABEL_ELIGIBLE.has(canonicalDualBehavior(effectivePrimaryBeh))
+      ? normalizeDualCooccurring(effectivePrimaryBeh, state.reviewDraft.cooccurringBehaviors)
+      : null;
+    const correctedMouseIds = [...state.collectDraft.mouseIds];
 
     const payload = {
       clip_uid: clipUid,
@@ -2438,6 +2647,9 @@
       tags: [...state.reviewDraft.tags],
       note: $("review-note").value.trim(),
       crop_range: cropRange,
+      corrected_behavior: correctedBehavior,
+      cooccurring_behaviors: cooccurringBehaviors,
+      corrected_mouse_ids: correctedMouseIds,
     };
     state.reviewDraft.note = payload.note;
 
@@ -2482,7 +2694,115 @@
         persistPendingReviews();
       }
       const clip = state.clipsByUid.get(clipUid);
-      if (clip) clip.review_status = res.review.status;
+      if (clip) {
+        clip.review_status = res.review.status;
+        if (Array.isArray(res.review.cooccurring_behaviors)) {
+          clip.cooccurring_behaviors = [...res.review.cooccurring_behaviors];
+        }
+        if (res.review.social_dual_state !== undefined) {
+          clip.social_dual_state = res.review.social_dual_state;
+          clip.dual_label_display_zh = formatDualLabelZh(
+            res.review.corrected_behavior || clip.behavior,
+            clip.cooccurring_behaviors
+          ) || null;
+        }
+        if (res.updated_clip && Array.isArray(res.updated_clip.target_mouse_ids)) {
+          clip.target_mouse_ids = [...res.updated_clip.target_mouse_ids];
+          if (state.detail && state.detail.clip.clip_uid === clipUid) {
+            state.detail.clip.target_mouse_ids = [...res.updated_clip.target_mouse_ids];
+            if (Array.isArray(res.updated_clip.cooccurring_behaviors)) {
+              state.detail.clip.cooccurring_behaviors = [...res.updated_clip.cooccurring_behaviors];
+              state.detail.clip.dual_label_display_zh = res.updated_clip.dual_label_display_zh || null;
+            }
+            if (state.detail.annotation) {
+              state.detail.annotation.mouse_ids = [...res.updated_clip.target_mouse_ids];
+              if (Array.isArray(res.updated_clip.cooccurring_behaviors)) {
+                state.detail.annotation.cooccurring_behaviors = [...res.updated_clip.cooccurring_behaviors];
+                state.detail.annotation.social_dual_state = res.updated_clip.social_dual_state || null;
+                state.detail.annotation.dual_label_display_zh = res.updated_clip.dual_label_display_zh || null;
+              }
+            }
+            renderMetadataSection();
+            drawCurrentFrame();
+          }
+        }
+      }
+
+      // In allow_in_place mode: if approving ("pass") with a trimmed crop_range, auto-crop & replace source video directly!
+      const origTotalFrames = state.detail?.video?.frame_count || 0;
+      const shouldAutoCropReplace =
+        Boolean(state.health?.allow_in_place) &&
+        res.review.status === "pass" &&
+        Array.isArray(cropRange) &&
+        cropRange.length === 2 &&
+        origTotalFrames > 0 &&
+        (cropRange[0] > 0 || cropRange[1] < origTotalFrames);
+
+      if (shouldAutoCropReplace) {
+        const prevBtnText = saveBtn.textContent;
+        saveBtn.textContent = "正在自动裁剪并替换原视频…";
+        try {
+          const effectiveMice =
+            correctedMouseIds !== null ? [...correctedMouseIds] : [...state.collectDraft.mouseIds];
+          const cropRes = await fetchJson("/api/collect", {
+            method: "POST",
+            body: {
+              clip_uid: clipUid,
+              start_frame: cropRange[0],
+              end_frame: cropRange[1],
+              behavior: correctedBehavior || state.detail.clip.behavior,
+              cooccurring_behaviors: cooccurringBehaviors,
+              mouse_ids: effectiveMice,
+              participants: buildParticipantsPayload(),
+              padding_frames: 0,
+              include_overlay: false,
+              confidence: "certain",
+              note: payload.note,
+              overwrite: true,
+              replace_source: true,
+            },
+            timeoutMs: 120000,
+            validate: validateCollectResponse,
+          });
+          const created = cropRes.collection;
+          if (created) {
+            state.allCollections = [
+              created,
+              ...state.allCollections.filter((c) => c.export_id !== created.export_id),
+            ];
+            if (created.replaced_source && created.updated_clip && clip) {
+              const u = created.updated_clip;
+              clip.frame_count = u.frame_count;
+              clip.duration_s = u.duration_s;
+              if (Array.isArray(u.target_mouse_ids)) {
+                clip.target_mouse_ids = [...u.target_mouse_ids];
+              }
+              if (u.behavior) clip.behavior = u.behavior;
+            }
+          }
+          hideCorruptBanner();
+          syncCatalogCollectionCounts();
+          renderBehaviorNav();
+          renderClipList();
+          updateHeaderStats();
+          updateBatchSummary();
+          const finalMids = created?.updated_clip?.target_mouse_ids || effectiveMice;
+          const finalFc = created?.updated_clip?.frame_count || (cropRange[1] - cropRange[0]);
+          showToast(
+            `审核已通过并自动裁剪替换原视频（保留 ID: [${finalMids.join(", ")}]，共 ${finalFc} 帧）`,
+            "ok",
+            3600
+          );
+          if ($("auto-advance-check").checked) {
+            stepClip(1);
+          } else {
+            await selectClip(clipUid);
+          }
+          return;
+        } finally {
+          saveBtn.textContent = prevBtnText;
+        }
+      }
 
       hideCorruptBanner();
       syncReviewFormUI(clipUid);
@@ -2490,7 +2810,11 @@
       renderClipList();
       updateHeaderStats();
       updateBatchSummary();
-      showToast(`审核已保存：${STATUS_META[res.review.status]?.label || res.review.status}`, "ok", 2200);
+      const savedToast =
+        state.health?.allow_in_place && res.updated_clip
+          ? `审核已保存：${STATUS_META[res.review.status]?.label || res.review.status}（ID [${(res.updated_clip.target_mouse_ids || []).join(", ")}] 已保留）`
+          : `审核已保存：${STATUS_META[res.review.status]?.label || res.review.status}`;
+      showToast(savedToast, "ok", 2600);
       finishAdvance();
     } catch (error) {
       // NEVER lose user's pending edit!
@@ -2521,6 +2845,7 @@
    * ========================================================================= */
   function populateCollectBehaviorOptions() {
     const select = $("collect-behavior-select");
+    const reviewSelect = $("review-behavior-select");
     const opts = [];
     for (const name of BEHAVIOR_ORDER) {
       opts.push(`<option value="${escHtml(name)}">${escHtml(behaviorCn(name))} · ${escHtml(name)}</option>`);
@@ -2530,6 +2855,9 @@
     }
     opts.push('<option value="__CUSTOM__">自定义行为名称…</option>');
     select.innerHTML = opts.join("");
+    if (reviewSelect) {
+      reviewSelect.innerHTML = '<option value="">保持原行为类别（不修改）</option>' + opts.join("");
+    }
   }
 
   function getEffectiveCollectBehavior() {
@@ -2545,9 +2873,18 @@
 
     state.collectDraft.behavior = known ? clipBeh : "__CUSTOM__";
     state.collectDraft.customBehavior = known ? "" : clipBeh;
+    const rawColCo = Array.isArray(detail.review?.cooccurring_behaviors)
+      ? detail.review.cooccurring_behaviors
+      : Array.isArray(detail.annotation?.cooccurring_behaviors)
+      ? detail.annotation.cooccurring_behaviors
+      : Array.isArray(detail.clip?.cooccurring_behaviors)
+      ? detail.clip.cooccurring_behaviors
+      : [];
+    state.collectDraft.cooccurringBehaviors = normalizeDualCooccurring(clipBeh, rawColCo);
     $("collect-behavior-select").value = state.collectDraft.behavior;
     $("collect-behavior-custom").hidden = state.collectDraft.behavior !== "__CUSTOM__";
     $("collect-behavior-custom").value = state.collectDraft.customBehavior;
+    renderDualLabelPicker("collect", clipBeh, state.collectDraft.cooccurringBehaviors);
 
     const origIds = Array.isArray(detail.annotation?.mouse_ids)
       ? [...detail.annotation.mouse_ids]
@@ -2575,6 +2912,21 @@
     renderDirectionalRolesUI();
     updateCollectDurationReadout();
     updateCollectTabCount();
+  }
+
+  function getOriginalMouseIds() {
+    if (!state.detail) return [];
+    const raw = Array.isArray(state.detail.annotation?.mouse_ids)
+      ? state.detail.annotation.mouse_ids
+      : state.detail.clip.target_mouse_ids || [];
+    return [...new Set(raw.filter(Number.isInteger))].sort((a, b) => a - b);
+  }
+
+  function isMouseSelectionModifiedFromOriginal() {
+    const orig = getOriginalMouseIds();
+    const cur = [...new Set(state.collectDraft.mouseIds.filter(Number.isInteger))].sort((a, b) => a - b);
+    if (orig.length !== cur.length) return true;
+    return orig.some((v, idx) => cur[idx] !== v);
   }
 
   function toggleCollectMouseId(trackId, { fromCanvas = false } = {}) {
@@ -2607,14 +2959,17 @@
       }
     }
 
+    state.reviewDraft.attachMice = true;
     renderCollectMouseChips();
     renderDirectionalRolesUI();
     renderVisibilityStrip();
     renderMetadataSection();
     drawCurrentFrame();
+    if (state.activeUid) syncReviewFormUI(state.activeUid);
 
     if (fromCanvas) {
-      showToast(added ? `已将 ID ${trackId} 加入采集目标` : `已将 ID ${trackId} 移出采集目标`, "info", 1600);
+      const lbl = formatTrackLabel(trackId);
+      showToast(added ? `已将 ${lbl} 加入目标` : `已将 ${lbl} 移出目标`, "info", 1600);
     }
   }
 
@@ -2653,9 +3008,9 @@
         const isSel = state.collectDraft.mouseIds.includes(tid);
         const dotCls = vis === 0 ? "absent" : vis < spanFrames ? "partial" : "";
         return `
-          <button type="button" class="mouse-chip${isSel ? " selected" : ""}" data-track-id="${tid}" aria-pressed="${isSel ? "true" : "false"}" title="区间内可见 ${vis} / ${spanFrames} 帧">
+          <button type="button" class="mouse-chip${isSel ? " selected" : ""}" data-track-id="${tid}" aria-pressed="${isSel ? "true" : "false"}" title="${escHtml(formatTrackLabel(tid, { short: false }))} · 区间内可见 ${vis} / ${spanFrames} 帧">
             <span class="mouse-chip-dot ${dotCls}" aria-hidden="true"></span>
-            <span class="mouse-chip-id mono">ID ${tid}</span>
+            <span class="mouse-chip-id mono">${escHtml(formatTrackLabel(tid))}</span>
             <span class="mouse-chip-cov mono">${vis}/${spanFrames}帧</span>
           </button>
         `;
@@ -2694,7 +3049,7 @@
         const options = ['<option value="">未指定</option>'];
         for (const id of candidates) {
           options.push(
-            `<option value="${id}"${currentVal === id ? " selected" : ""}>ID ${id}</option>`
+            `<option value="${id}"${currentVal === id ? " selected" : ""}>${escHtml(formatTrackLabel(id))}</option>`
           );
         }
         return `
@@ -2807,7 +3162,7 @@
       <article class="collection-card" data-export-id="${escHtml(expId)}">
         <div class="collection-card-top">
           <div>
-            <div class="collection-card-title">${escHtml(behaviorCn(item.behavior))} · <span class="mono">${escHtml(item.behavior)}</span></div>
+            <div class="collection-card-title">${escHtml(behaviorCn(item.behavior))} · <span class="mono">${escHtml(item.behavior)}</span>${item.dual_label_display_zh ? ` <span class="status-badge dual-label-badge">${escHtml(item.dual_label_display_zh)}</span>` : ""}</div>
             <div class="collection-card-meta mono">${escHtml(expId)}</div>
           </div>
           <span class="status-badge ${verifOk ? "pass" : "collected"}">${verifOk ? "已校验 H.264" : "已导出"}</span>
@@ -2889,25 +3244,34 @@
       return;
     }
 
+    const collectCo = DUAL_LABEL_ELIGIBLE.has(canonicalDualBehavior(behavior))
+      ? normalizeDualCooccurring(behavior, state.collectDraft.cooccurringBehaviors)
+      : null;
     const payload = {
       clip_uid: state.activeUid,
       start_frame: state.cropStart,
       end_frame: state.cropEnd,
       behavior,
+      cooccurring_behaviors: collectCo,
       mouse_ids: [...state.collectDraft.mouseIds],
       participants: buildParticipantsPayload(),
       padding_frames: Number($("collect-padding-select").value) || 0,
       include_overlay: $("collect-include-overlay").checked,
       confidence: "certain",
       note: $("collect-note").value.trim(),
-      overwrite: $("collect-overwrite").checked,
+      overwrite: $("collect-overwrite").checked || Boolean(state.health?.allow_in_place && $("collect-replace-source")?.checked),
+      replace_source: Boolean(state.health?.allow_in_place && $("collect-replace-source")?.checked),
     };
 
     state.collectDraft.submitting = true;
     const btn = $("submit-collect-btn");
     btn.disabled = true;
-    $("submit-collect-label").textContent = "正在编码与校验导出包…";
-    hint.textContent = "正在调用 H.264 编码器裁剪并写入四文件行为包，请稍候…";
+    $("submit-collect-label").textContent = payload.replace_source
+      ? "正在裁剪并替换原视频…"
+      : "正在编码与校验导出包…";
+    hint.textContent = payload.replace_source
+      ? "正在调用 H.264 裁剪并原地替换原视频（同时保留当前鼠 ID 与备份）…"
+      : "正在调用 H.264 编码器裁剪并写入四文件行为包，请稍候…";
     hint.className = "sync-status muted";
 
     try {
@@ -2928,6 +3292,26 @@
         created,
         ...state.allCollections.filter((c) => c.export_id !== created.export_id),
       ];
+
+      if (created.replaced_source && created.updated_clip) {
+        const u = created.updated_clip;
+        const catClip = state.clipsByUid.get(clipUid);
+        if (catClip) {
+          catClip.frame_count = u.frame_count;
+          catClip.duration_s = u.duration_s;
+          catClip.target_mouse_ids = Array.isArray(u.target_mouse_ids) ? [...u.target_mouse_ids] : catClip.target_mouse_ids;
+          if (u.behavior) catClip.behavior = u.behavior;
+        }
+        syncCatalogCollectionCounts();
+        renderBehaviorNav();
+        renderClipList();
+        updateHeaderStats();
+        await selectClip(clipUid);
+        hint.textContent = `已裁剪并直接替换原视频（保留 ID: [${(u.target_mouse_ids || []).join(", ")}]，共 ${u.frame_count} 帧）`;
+        hint.className = "sync-status ok";
+        showToast(`已直接替换原视频并保留 ID（${u.frame_count} 帧）`, "ok", 4000);
+        return;
+      }
 
       // Auto-expand preview on newly exported package for instant verification
       state.expandedPreviews.set(
@@ -2961,7 +3345,27 @@
     } finally {
       state.collectDraft.submitting = false;
       btn.disabled = false;
-      $("submit-collect-label").textContent = "采集并导出片段";
+      syncReplaceSourceUI(false);
+    }
+  }
+
+  function syncReplaceSourceUI(isInitialConnect) {
+    const row = $("collect-replace-source-row");
+    const chk = $("collect-replace-source");
+    const lbl = $("submit-collect-label");
+    if (!row || !chk || !lbl) return;
+    const enabled = Boolean(state.health?.allow_in_place);
+    row.hidden = !enabled;
+    if (enabled && isInitialConnect) {
+      chk.checked = true;
+    } else if (!enabled) {
+      chk.checked = false;
+    }
+    lbl.textContent = enabled && chk.checked ? "裁剪并直接替换原视频" : "采集并导出片段";
+    const cropLabel = $("review-attach-crop-text");
+    if (cropLabel && enabled) {
+      const previewText = $("review-crop-preview")?.textContent || "[0, 0)";
+      cropLabel.innerHTML = `保存当前裁剪区间 <code id="review-crop-preview" class="mono">${escHtml(previewText)}</code>（审核通过时若已缩小区间将自动裁剪替换原视频）`;
     }
   }
 
@@ -3357,14 +3761,20 @@
         applyFiltersAndRender({ preserveSelection: true });
       }, 120);
     });
+    $("session-filter").addEventListener("change", () => {
+      state.sessionFilter = $("session-filter").value;
+      applyFiltersAndRender({ preserveSelection: false });
+    });
     $("status-filter").addEventListener("change", () => {
       state.statusFilter = $("status-filter").value;
       applyFiltersAndRender({ preserveSelection: true });
     });
     $("reset-filters-btn").addEventListener("click", () => {
       state.selectedBehavior = "__ALL__";
+      state.sessionFilter = "__ALL__";
       state.statusFilter = "all";
       state.searchQuery = "";
+      $("session-filter").value = "__ALL__";
       $("status-filter").value = "all";
       $("clip-search").value = "";
       renderBehaviorNav();
@@ -3622,6 +4032,55 @@
       else state.reviewDraft.tags.add(tag);
       syncReviewFormUI(state.activeUid);
     });
+    $("review-behavior-select").addEventListener("change", () => {
+      const val = $("review-behavior-select").value;
+      state.reviewDraft.correctedBehavior = val;
+      $("review-behavior-custom").hidden = val !== "__CUSTOM__";
+      if (val === "__CUSTOM__") $("review-behavior-custom").focus();
+      const effBeh = getEffectiveReviewBehavior() || state.detail?.clip?.behavior || "";
+      state.reviewDraft.cooccurringBehaviors = normalizeDualCooccurring(
+        effBeh,
+        state.reviewDraft.cooccurringBehaviors
+      );
+      if (val && val !== "__CUSTOM__") {
+        state.collectDraft.behavior = val;
+        state.collectDraft.cooccurringBehaviors = [...state.reviewDraft.cooccurringBehaviors];
+        $("collect-behavior-select").value = val;
+        $("collect-behavior-custom").hidden = true;
+        renderDirectionalRolesUI();
+        renderDualLabelPicker("collect", val, state.collectDraft.cooccurringBehaviors);
+      }
+      renderDualLabelPicker("review", effBeh, state.reviewDraft.cooccurringBehaviors);
+      syncReviewFormUI(state.activeUid);
+    });
+    $("review-behavior-custom").addEventListener("input", () => {
+      state.reviewDraft.customBehavior = $("review-behavior-custom").value;
+      renderDualLabelPicker("review", getEffectiveReviewBehavior(), state.reviewDraft.cooccurringBehaviors);
+    });
+    if ($("review-dual-label-chips")) {
+      $("review-dual-label-chips").addEventListener("click", (ev) => {
+        const chip = ev.target.closest(".dual-chip");
+        if (!chip) return;
+        const key = chip.dataset.dualKey;
+        const effBeh = getEffectiveReviewBehavior() || state.detail?.clip?.behavior || "";
+        if (key === "__PURE__") {
+          state.reviewDraft.cooccurringBehaviors = [];
+        } else {
+          const cur = new Set(normalizeDualCooccurring(effBeh, state.reviewDraft.cooccurringBehaviors));
+          if (cur.has(key)) cur.delete(key);
+          else cur.add(key);
+          state.reviewDraft.cooccurringBehaviors = normalizeDualCooccurring(effBeh, [...cur]);
+        }
+        if (canonicalDualBehavior(effBeh) === canonicalDualBehavior(getEffectiveCollectBehavior())) {
+          state.collectDraft.cooccurringBehaviors = [...state.reviewDraft.cooccurringBehaviors];
+          renderDualLabelPicker("collect", getEffectiveCollectBehavior(), state.collectDraft.cooccurringBehaviors);
+        }
+        syncReviewFormUI(state.activeUid);
+      });
+    }
+    $("review-attach-mice").addEventListener("change", () => {
+      state.reviewDraft.attachMice = $("review-attach-mice").checked;
+    });
     $("review-attach-crop").addEventListener("change", () => {
       state.reviewDraft.attachCrop = $("review-attach-crop").checked;
     });
@@ -3643,12 +4102,35 @@
       $("collect-behavior-custom").hidden = val !== "__CUSTOM__";
       if (val === "__CUSTOM__") $("collect-behavior-custom").focus();
       state.collectDraft.roleAssignments = {};
+      state.collectDraft.cooccurringBehaviors = normalizeDualCooccurring(
+        getEffectiveCollectBehavior(),
+        state.collectDraft.cooccurringBehaviors
+      );
       renderDirectionalRolesUI();
+      renderDualLabelPicker("collect", getEffectiveCollectBehavior(), state.collectDraft.cooccurringBehaviors);
       drawCurrentFrame();
     });
     $("collect-behavior-custom").addEventListener("input", () => {
       state.collectDraft.customBehavior = $("collect-behavior-custom").value;
+      renderDualLabelPicker("collect", getEffectiveCollectBehavior(), state.collectDraft.cooccurringBehaviors);
     });
+    if ($("collect-dual-label-chips")) {
+      $("collect-dual-label-chips").addEventListener("click", (ev) => {
+        const chip = ev.target.closest(".dual-chip");
+        if (!chip) return;
+        const key = chip.dataset.dualKey;
+        const effBeh = getEffectiveCollectBehavior();
+        if (key === "__PURE__") {
+          state.collectDraft.cooccurringBehaviors = [];
+        } else {
+          const cur = new Set(normalizeDualCooccurring(effBeh, state.collectDraft.cooccurringBehaviors));
+          if (cur.has(key)) cur.delete(key);
+          else cur.add(key);
+          state.collectDraft.cooccurringBehaviors = normalizeDualCooccurring(effBeh, [...cur]);
+        }
+        renderDualLabelPicker("collect", effBeh, state.collectDraft.cooccurringBehaviors);
+      });
+    }
 
     $("collect-mouse-chips").addEventListener("click", (ev) => {
       const chip = ev.target.closest(".mouse-chip");
@@ -3658,10 +4140,7 @@
     });
     $("sync-orig-targets-btn").addEventListener("click", () => {
       if (!state.detail) return;
-      const orig = Array.isArray(state.detail.annotation?.mouse_ids)
-        ? state.detail.annotation.mouse_ids
-        : state.detail.clip.target_mouse_ids || [];
-      state.collectDraft.mouseIds = [...new Set(orig.filter(Number.isInteger))].sort((a, b) => a - b);
+      state.collectDraft.mouseIds = getOriginalMouseIds();
       state.collectDraft.roleAssignments = {};
       if (Array.isArray(state.detail.annotation?.participants)) {
         for (const p of state.detail.annotation.participants) {
@@ -3670,20 +4149,24 @@
           }
         }
       }
+      state.reviewDraft.attachMice = true;
       renderCollectMouseChips();
       renderDirectionalRolesUI();
       renderVisibilityStrip();
       renderMetadataSection();
       drawCurrentFrame();
+      if (state.activeUid) syncReviewFormUI(state.activeUid);
     });
     $("clear-targets-btn").addEventListener("click", () => {
       state.collectDraft.mouseIds = [];
       state.collectDraft.roleAssignments = {};
+      state.reviewDraft.attachMice = true;
       renderCollectMouseChips();
       renderDirectionalRolesUI();
       renderVisibilityStrip();
       renderMetadataSection();
       drawCurrentFrame();
+      if (state.activeUid) syncReviewFormUI(state.activeUid);
     });
 
     $("participants-fields").addEventListener("change", (ev) => {
@@ -3732,6 +4215,7 @@
       }
     });
     $("collect-padding-select").addEventListener("change", updateCollectDurationReadout);
+    $("collect-replace-source")?.addEventListener("change", () => syncReplaceSourceUI(false));
     $("submit-collect-btn").addEventListener("click", submitManualCollect);
 
     // Exported Package Card Actions (shared delegation for Right Panel & Drawer)

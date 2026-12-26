@@ -34,13 +34,16 @@ def _normalize_behavior_name(value: Any) -> Any:
     return value
 
 
-def primary_reason(row: dict[str, Any]) -> dict[str, str]:
+def primary_reason(row: dict[str, Any]) -> dict[str, Any]:
     """Classify only the selected primary method, never a global rival's label."""
     behavior = _normalize_behavior_name(row["behavior"])
     label = LABELS.get(behavior, behavior)
     primary = _normalize_behavior_name(row.get("primary_predicted_behavior"))
     prediction = LABELS.get(primary, primary) if primary else "专项检测未输出通过结果"
     note = "原因依据本次专项评测记录；候选证据不等于人工复核结论。"
+    predicted_behavior: str | None = str(primary) if isinstance(primary, str) and primary else None
+    predicted_label: str | None = LABELS.get(predicted_behavior, predicted_behavior) if predicted_behavior else None
+    filter_key = ""
     if row["primary_correct"]:
         code, title, summary = "passed", "通过", f"{label}通过当前专项评测。"
         prediction = prediction if primary else f"检测到{label}"
@@ -51,12 +54,12 @@ def primary_reason(row: dict[str, Any]) -> dict[str, str]:
             prediction = f"专项通过 · 15类竞争预测：{pf_label}"
     elif row.get("benchmark_status", "ok") != "ok":
         code, title, summary = "unavailable", "评测异常", "本片段评测未正常完成，不能归为行为漏检。"
-    elif behavior == "Huddling":
+    elif behavior == "Huddling" and row.get("failure_category") != "misclassified":
         diagnostic = row.get("huddle_diagnostics") or {}
         if not diagnostic.get("a1_any_positive"):
             code, title, summary = "not_detected", "未检测到", "整段没有生成扎堆候选。"
         elif not diagnostic.get("a2_any_positive"):
-            code, title = "other_ids", "目标 ID 不符"
+            code, title = "other_ids", "目标 ID 不符（行为已检出）"
             ids = ", ".join(map(str, diagnostic.get("best_huddle_target_ids", [])))
             summary = f"检测到了扎堆，但没有候选匹配完整标注目标；最佳扎堆候选 ID：{ids}。"
             prediction = f"扎堆候选存在，成员 ID 为 {ids}"
@@ -67,15 +70,48 @@ def primary_reason(row: dict[str, Any]) -> dict[str, str]:
             prediction = "正确成员的扎堆候选未达到覆盖门槛"
         note = "此处按扎堆候选、完整目标 ID 和时间覆盖判断；其他鼠的其他行为不作为错判依据。"
     elif row.get("failure_category") == "misclassified":
-        code, title = "other_behavior", "其他行为胜出或触发"
-        rival = primary or _normalize_behavior_name(row.get("pf_pair_predicted_behavior")) or _normalize_behavior_name(row.get("pf_target_predicted_behavior"))
-        rival_label = LABELS.get(rival, rival) if rival else "其他行为"
-        if primary:
-            summary = f"标注为{label}，专项输出为{rival_label}。"
+        code = "other_behavior"
+        rival = (
+            primary
+            or _normalize_behavior_name(row.get("pf_pair_predicted_behavior"))
+            or _normalize_behavior_name(row.get("pf_target_predicted_behavior"))
+            or _normalize_behavior_name(row.get("hier_entity_exact_behavior"))
+            or _normalize_behavior_name(row.get("hier_layer_blind_top1_behavior"))
+        )
+        if rival:
+            rival_label = LABELS.get(rival, rival)
+            predicted_behavior = str(rival)
+            predicted_label = rival_label
+            filter_key = f"misclassified:{rival}"
+            if primary:
+                title = f"误识别为：{rival_label} ({rival})"
+                summary = f"标注为{label}，实际识别为{rival_label} ({rival})。"
+            else:
+                title = f"误触发候选：{rival_label} ({rival})"
+                summary = f"{label}未通过；同目标上触发了{rival_label} ({rival})候选。"
+                prediction = f"{label}未通过；同目标候选：{rival_label}"
         else:
-            summary = f"{label}专项未通过；同目标上触发了{rival_label}候选。"
-            prediction = f"{label}未通过；同目标候选：{rival_label}"
-        note = "仅采用同目标的专项输出或规则触发证据；候选名称与最终专项输出有区别，详见原始原因。"
+            predicted_behavior = None
+            predicted_label = None
+            title = "未记录具体替代行为"
+            summary = f"标注为{label}，但未记录具体误识别行为名称。"
+        note = "仅采用同目标的专项输出或规则触发证据；详见下方具体误判分布与逐段原因。"
+    elif row.get("failure_category") == "other_ids":
+        code = "other_ids"
+        title = "目标 ID 不符（行为已检出）"
+        blind_ids = (
+            row.get("hier_layer_blind_top1_target_ids")
+            or (row.get("huddle_diagnostics") or {}).get("best_huddle_target_ids")
+            or []
+        )
+        ids = ", ".join(map(str, blind_ids))
+        summary = (
+            f"已检出{label}，但命中成员 ID（{ids}）与标注目标不完全一致。"
+            if ids
+            else f"已检出{label}，但成员 ID 与标注目标不完全一致。"
+        )
+        prediction = f"已检出{label}（ID：{ids}）" if ids else f"已检出{label}（ID 不符）"
+        note = "群体层盲测已识别出该行为，但成员 ID 集合有增减（放宽 ID 口径下属命中）。"
     elif behavior in {"Grooming", "Rearing"} and float(row.get("true_target_coverage", 0)) > 0:
         code, title = "short_coverage", "覆盖时间不足"
         summary = f"目标上有{label}证据，但覆盖 {float(row['true_target_coverage']):.1%}，未达到 50%。"
@@ -84,8 +120,18 @@ def primary_reason(row: dict[str, Any]) -> dict[str, str]:
         summary = f"目标上存在{label}证据，但未通过该行为的专项判定；具体门槛见逐段原因。"
     else:
         code, title, summary = "not_detected", "未检测到", f"目标上的{label}规则未达到触发门槛。"
-    return dict(reason_code=code, reason_label=title, summary=summary,
-                prediction_text=prediction, classification_note=note)
+    if not filter_key:
+        filter_key = code
+    return dict(
+        reason_code=code,
+        reason_label=title,
+        reason_filter_key=filter_key,
+        predicted_behavior=predicted_behavior,
+        predicted_label=predicted_label,
+        summary=summary,
+        prediction_text=prediction,
+        classification_note=note,
+    )
 
 
 class ReviewStore:
@@ -139,7 +185,12 @@ class ReviewStore:
         has_c = any(r["dataset"] == "C" for r in clips)
         has_a = any(r["dataset"] == "A" for r in clips)
         full_stats = report.get("full_cohort_stats") if isinstance(report.get("full_cohort_stats"), dict) else {}
-        if has_c and not has_a:
+        custom_cohorts = report.get("cohort_labels")
+        if isinstance(custom_cohorts, dict) and custom_cohorts:
+            cohort_defs = tuple((str(k), str(v)) for k, v in custom_cohorts.items())
+            default_cohort = str(report.get("default_cohort") or next(iter(custom_cohorts)))
+            default_status = str(report.get("default_status") or "failed")
+        elif has_c and not has_a:
             cohort_defs = (("union", "B ∪ C · 新旧清洗集合并"), ("B", "B · 605 清洗集"), ("C", "C · 764 新清洗集"))
             default_cohort = "union"
             default_status = "all"
@@ -165,9 +216,34 @@ class ReviewStore:
                 if raw_fb is None and behavior == "Moving":
                     raw_fb = f_beh_map.get("Locomotion")
                 fb = raw_fb if isinstance(raw_fb, dict) else {}
-                b_entry = dict(behavior=behavior, label=zh, total=len(subset), correct=correct,
-                    failed=len(subset) - correct, accuracy=correct / len(subset) if subset else None,
-                    error_counts=dict(Counter(r["reason_code"] for r in subset if not r["correct"])))
+                failed_rows = [r for r in subset if not r["correct"]]
+                grouped_failures: dict[str, list[dict[str, Any]]] = {}
+                for r in failed_rows:
+                    grouped_failures.setdefault(r["reason_filter_key"], []).append(r)
+                error_breakdown = sorted(
+                    (
+                        {
+                            "filter_key": fk,
+                            "reason_code": group[0]["reason_code"],
+                            "predicted_behavior": group[0]["predicted_behavior"],
+                            "predicted_label": group[0]["predicted_label"],
+                            "label": group[0]["reason_label"],
+                            "count": len(group),
+                        }
+                        for fk, group in grouped_failures.items()
+                    ),
+                    key=lambda item: (-item["count"], 0 if item["predicted_behavior"] else 1, item["label"]),
+                )
+                b_entry = dict(
+                    behavior=behavior,
+                    label=zh,
+                    total=len(subset),
+                    correct=correct,
+                    failed=len(failed_rows),
+                    accuracy=correct / len(subset) if subset else None,
+                    error_counts=dict(Counter(r["reason_code"] for r in failed_rows)),
+                    error_breakdown=error_breakdown,
+                )
                 if fb:
                     b_entry["full_total"] = fb.get("support")
                     b_entry["full_accuracy"] = fb.get("primary_accuracy")
@@ -197,9 +273,11 @@ class ReviewStore:
             if diagnostics.get("source_report_sha256") == digest:
                 gates = {row["clip_id"]: row for row in diagnostics["records"]}
         self.records, self.gates = records, gates
+        raw_default_behavior = _normalize_behavior_name(report.get("default_behavior"))
+        default_behavior = raw_default_behavior if raw_default_behavior in LABELS else None
         self.catalogue = dict(schema="behavior_error_catalogue_v1", generated_at=report.get("generated_at_epoch_s"),
             source_hash=digest, source_code_matches=bool(hashes) and not changed, changed_sources=changed,
-            default_cohort=default_cohort, default_status=default_status,
+            default_cohort=default_cohort, default_status=default_status, default_behavior=default_behavior,
             cohorts=cohorts, clips=clips)
         self.signature = signature
         self._detail.cache_clear()

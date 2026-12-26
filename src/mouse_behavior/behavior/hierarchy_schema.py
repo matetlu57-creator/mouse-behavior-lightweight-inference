@@ -8,7 +8,10 @@ Hierarchy (Top-Down Containment):
 Rules:
 - Intra-layer mutual exclusivity:
   * L1 (group): one mouse belongs to at most 1 group event per frame (strict single-group).
-  * L2 (social): one pair belongs to at most 1 social behavior per frame (no dual-label credit).
+  * L2 (social): authorized concurrent co-occurrence is allowed specifically between
+    ``together`` and ``{nose_head_contact, nose_tail_contact}`` on the same pair/frame;
+    ``nose_head_contact`` and ``nose_tail_contact`` remain strictly mutually exclusive,
+    and ``attack``/``chase``/``approach`` remain mutually exclusive with all other L2 behaviors.
   * L3 (individual): one mouse belongs to at most 1 individual state per frame.
 - Cross-layer top-down containment:
   * L1 events may contain L2 events (mouse_ids subset) and L3 events (member individual states).
@@ -17,7 +20,9 @@ Rules:
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 import re
+from typing import Any
 
 LAYER_GROUP = "group"
 LAYER_SOCIAL = "social"
@@ -65,6 +70,13 @@ DYNAMIC_COLLECTIVE_OVER_ISOLATION_MIN_SCORE_RATIO: float = 0.40
 SOCIAL_BEHAVIORS: frozenset[str] = frozenset(SOCIAL_PRIORITY_ORDER)
 DIRECTED_SOCIAL_BEHAVIORS: frozenset[str] = frozenset(
     {"attack", "chase", "nose_head_contact", "nose_tail_contact", "approach"}
+)
+TOGETHER_CANONICAL: str = "together"
+CONTACT_SOCIAL_BEHAVIORS: frozenset[str] = frozenset(
+    {"nose_head_contact", "nose_tail_contact"}
+)
+TOGETHER_CONTACT_DUAL_BEHAVIORS: frozenset[str] = frozenset(
+    {TOGETHER_CANONICAL, "nose_head_contact", "nose_tail_contact"}
 )
 INDIVIDUAL_BEHAVIORS: frozenset[str] = frozenset(INDIVIDUAL_PRIORITY_ORDER)
 POSTURE_INDIVIDUAL_BEHAVIORS: frozenset[str] = frozenset({"grooming", "rearing"})
@@ -206,3 +218,117 @@ def layer_display_sort_key(canonical_behavior: str) -> tuple[int, int]:
     if layer is None:
         return (99, 99)
     return (LAYER_PRIORITY_RANK[layer], INTRA_LAYER_PRIORITY_RANK.get(c, 99))
+
+
+def are_social_behaviors_cooccurring_allowed(
+    beh_a: str | None,
+    beh_b: str | None,
+) -> bool:
+    """Return True iff one behavior is ``together`` and the other is a nose contact subtype."""
+    ca = canonicalize_hierarchy_behavior(beh_a)
+    cb = canonicalize_hierarchy_behavior(beh_b)
+    return (
+        (ca == TOGETHER_CANONICAL and cb in CONTACT_SOCIAL_BEHAVIORS)
+        or (cb == TOGETHER_CANONICAL and ca in CONTACT_SOCIAL_BEHAVIORS)
+    )
+
+
+def allowed_secondary_dual_labels(primary_behavior: str | None) -> tuple[str, ...]:
+    """Return allowed concurrent secondary canonical behaviors for ``primary_behavior``."""
+    c = canonicalize_hierarchy_behavior(primary_behavior)
+    if c == TOGETHER_CANONICAL:
+        return ("nose_head_contact", "nose_tail_contact")
+    if c in CONTACT_SOCIAL_BEHAVIORS:
+        return (TOGETHER_CANONICAL,)
+    return ()
+
+
+def normalize_dual_labels(
+    primary_behavior: str | None,
+    secondary_behaviors: Sequence[str] | None,
+    *,
+    strict: bool = False,
+) -> list[str]:
+    """Canonicalize and validate/filter secondary dual-label behaviors for ``primary_behavior``."""
+    primary = canonicalize_hierarchy_behavior(primary_behavior)
+    if not secondary_behaviors:
+        return []
+    seen: set[str] = set()
+    accepted: list[str] = []
+    for raw in secondary_behaviors:
+        if raw is None:
+            continue
+        sec = canonicalize_hierarchy_behavior(str(raw))
+        if not sec or sec == primary or sec in seen:
+            continue
+        if not are_social_behaviors_cooccurring_allowed(primary, sec):
+            if strict:
+                raise ValueError(
+                    f"disallowed co-occurring dual label {raw!r} ({sec!r}) for primary behavior {primary_behavior!r} ({primary!r})"
+                )
+            continue
+        seen.add(sec)
+        accepted.append(sec)
+    accepted.sort(key=lambda b: INTRA_LAYER_PRIORITY_RANK.get(b, 99))
+    return accepted
+
+
+def classify_social_dual_state(
+    primary_behavior: str | None,
+    cooccurring_behaviors: Sequence[str] | None = None,
+) -> dict[str, Any] | None:
+    """Classify dual-label state and bilingual displays for Together / nose-contact behaviors."""
+    primary = canonicalize_hierarchy_behavior(primary_behavior)
+    if primary not in TOGETHER_CONTACT_DUAL_BEHAVIORS:
+        return None
+    co = normalize_dual_labels(primary, cooccurring_behaviors, strict=False)
+    co_set = set(co)
+    primary_display = CANONICAL_TO_DISPLAY_NAME[primary]
+    co_displays = [CANONICAL_TO_DISPLAY_NAME[c] for c in co]
+
+    if primary == TOGETHER_CANONICAL:
+        has_head = "nose_head_contact" in co_set
+        has_tail = "nose_tail_contact" in co_set
+        if has_head and has_tail:
+            state = "together_with_both_contacts"
+            display = "Together + Snout-head_contact + Snout-rear_contact"
+            display_zh = "一起 + 鼻头接触 + 鼻尾接触"
+        elif has_head:
+            state = "together_with_nose_head_contact"
+            display = "Together + Snout-head_contact"
+            display_zh = "一起 + 鼻头接触"
+        elif has_tail:
+            state = "together_with_nose_tail_contact"
+            display = "Together + Snout-rear_contact"
+            display_zh = "一起 + 鼻尾接触"
+        else:
+            state = "together_only"
+            display = "Together (pure)"
+            display_zh = "一起（纯共处·无接触）"
+    elif primary == "nose_head_contact":
+        if TOGETHER_CANONICAL in co_set:
+            state = "nose_head_contact_with_together"
+            display = "Snout-head_contact + Together"
+            display_zh = "鼻头接触 + 一起"
+        else:
+            state = "nose_head_contact_only"
+            display = "Snout-head_contact (standalone)"
+            display_zh = "纯鼻头接触（非一起）"
+    else:
+        if TOGETHER_CANONICAL in co_set:
+            state = "nose_tail_contact_with_together"
+            display = "Snout-rear_contact + Together"
+            display_zh = "鼻尾接触 + 一起"
+        else:
+            state = "nose_tail_contact_only"
+            display = "Snout-rear_contact (standalone)"
+            display_zh = "纯鼻尾接触（非一起）"
+
+    return {
+        "social_dual_state": state,
+        "dual_labels": [primary_display, *co_displays],
+        "cooccurring_canonical_behaviors": list(co),
+        "cooccurring_behaviors": co_displays,
+        "dual_label_display": display,
+        "dual_label_display_zh": display_zh,
+    }

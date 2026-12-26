@@ -26,6 +26,7 @@ from mouse_behavior.behavior.segment_clipping_social_contact import (
     attach_social_roles as attach_social_roles,
     build_social_roles as build_social_roles,
     refine_contact_and_together_segments as refine_contact_and_together_segments,
+    sync_together_contact_dual_labels as sync_together_contact_dual_labels,
 )
 
 __all__ = [
@@ -38,4 +39,5 @@ __all__ = [
     "refine_attack_segments",
     "refine_chasing_segments",
     "refine_contact_and_together_segments",
+    "sync_together_contact_dual_labels",
 ]

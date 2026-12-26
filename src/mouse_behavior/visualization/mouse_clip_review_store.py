@@ -12,17 +12,26 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
 import shutil
 import threading
+import time
+import uuid
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import cv2
 
+from mouse_behavior.behavior.hierarchy_schema import (
+    TOGETHER_CONTACT_DUAL_BEHAVIORS,
+    canonicalize_hierarchy_behavior,
+    classify_social_dual_state,
+    normalize_dual_labels,
+)
 from mouse_behavior.evaluation.review_transaction import safe_path, write_json
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -134,6 +143,48 @@ def _parse_target_mouse_ids(annotation: Mapping[str, Any] | None) -> list[int]:
     return result
 
 
+def _parse_target_animal_ids(annotation: Mapping[str, Any] | None) -> list[str]:
+    if not isinstance(annotation, Mapping):
+        return []
+    raw_ids = annotation.get("animal_ids")
+    if not isinstance(raw_ids, list):
+        return []
+    return [str(item).strip() for item in raw_ids if isinstance(item, str) and item.strip()]
+
+
+def _extract_clip_dual_label_info(
+    annotation: Mapping[str, Any] | None,
+    behavior: str,
+) -> dict[str, Any]:
+    """Extract normalized Together/contact dual-label metadata from an annotation or manifest item."""
+    if canonicalize_hierarchy_behavior(behavior) not in TOGETHER_CONTACT_DUAL_BEHAVIORS:
+        return {
+            "cooccurring_behaviors": [],
+            "social_dual_state": None,
+            "dual_label_display_zh": None,
+        }
+    raw_co: list[str] = []
+    if isinstance(annotation, Mapping):
+        for key in ("cooccurring_canonical_behaviors", "cooccurring_behaviors", "dual_labels"):
+            vals = annotation.get(key)
+            if isinstance(vals, list) and vals:
+                raw_co = [str(v) for v in vals if isinstance(v, str)]
+                break
+    co_can = normalize_dual_labels(behavior, raw_co, strict=False)
+    info = classify_social_dual_state(behavior, co_can)
+    if info is None:
+        return {
+            "cooccurring_behaviors": [],
+            "social_dual_state": None,
+            "dual_label_display_zh": None,
+        }
+    return {
+        "cooccurring_behaviors": info["cooccurring_behaviors"],
+        "social_dual_state": info["social_dual_state"],
+        "dual_label_display_zh": info["dual_label_display_zh"],
+    }
+
+
 class MouseClipReviewStore:
     """Read-only index for ``F:\\mouse`` clips plus writable review/collection ledgers."""
 
@@ -141,13 +192,27 @@ class MouseClipReviewStore:
         self,
         source_dir: Path = DEFAULT_SOURCE_DIR,
         output_dir: Path = DEFAULT_OUTPUT_DIR,
+        *,
+        allow_in_place: bool = False,
+        behaviors: Sequence[str] | None = None,
+        clip_uids: Sequence[str] | None = None,
     ) -> None:
         src_resolved, out_resolved = validate_output_dir_separate(source_dir, output_dir)
         self.source_dir = src_resolved
         self.output_dir = out_resolved
+        self.allow_in_place = bool(allow_in_place)
+        cleaned_behaviors = tuple(str(b).strip() for b in (behaviors or ()) if str(b).strip())
+        self.allowed_behaviors: frozenset[str] | None = (
+            frozenset(b.lower() for b in cleaned_behaviors) if cleaned_behaviors else None
+        )
+        cleaned_uids = tuple(str(u).strip() for u in (clip_uids or ()) if str(u).strip())
+        self.allowed_clip_uids: frozenset[str] | None = (
+            frozenset(cleaned_uids) if cleaned_uids else None
+        )
         self.reviews_path = self.output_dir / "reviews.json"
         self.collections_path = self.output_dir / "collections_manifest.json"
         self.collected_clips_dir = self.output_dir / "collected_clips"
+        self.replaced_backups_dir = self.output_dir / "replaced_backups"
 
         self._catalog_lock = threading.RLock()
         self._reviews_lock = threading.RLock()
@@ -156,8 +221,352 @@ class MouseClipReviewStore:
         self._catalog_loaded = False
         self._tracks_cache: OrderedDict[str, tuple[list[dict[str, Any]], list[dict[str, Any]]]] = OrderedDict()
 
+    def _allocate_clip_uid(self, folder_behavior: str, raw_clip_id: str, video_path: Path, used_uids: set[str]) -> str:
+        base_uid = make_clip_uid(folder_behavior, raw_clip_id)
+        clip_uid = base_uid
+        if clip_uid in used_uids:
+            digest = hashlib.sha1(str(video_path).encode("utf-8")).hexdigest()[:8]
+            clip_uid = f"{base_uid}_{digest}"
+        used_uids.add(clip_uid)
+        return clip_uid
+
+    def _scan_behavior_dir(
+        self,
+        behavior_dir: Path,
+        records: dict[str, dict[str, Any]],
+        used_uids: set[str],
+        *,
+        session_name: str = "",
+    ) -> None:
+        folder_behavior = behavior_dir.name
+        entries = sorted(behavior_dir.iterdir(), key=lambda p: p.name.lower())
+        for entry in entries:
+            if entry.is_dir():
+                video_path = entry / "clip.mp4"
+                if not video_path.is_file():
+                    continue
+                clip_dir = entry
+                clip_id = entry.name
+                ann_path = clip_dir / "annotation.json"
+                meta_path = clip_dir / "metadata.json"
+                tracks_path = clip_dir / "tracks.json"
+            elif entry.is_file() and entry.suffix.lower() == ".mp4":
+                video_path = entry
+                clip_dir = behavior_dir
+                clip_id = entry.stem
+                ann_path = behavior_dir / f"{entry.stem}.annotation.json"
+                meta_path = behavior_dir / f"{entry.stem}.metadata.json"
+                tracks_path = behavior_dir / f"{entry.stem}.tracks.json"
+            else:
+                continue
+
+            has_annotation = ann_path.is_file()
+            has_metadata = meta_path.is_file()
+            has_tracks = tracks_path.is_file()
+
+            annotation: dict[str, Any] | None = None
+            if has_annotation:
+                try:
+                    loaded_ann = _read_json_readonly(ann_path)
+                    if isinstance(loaded_ann, dict):
+                        annotation = loaded_ann
+                except Exception:
+                    annotation = None
+
+            metadata: dict[str, Any] | None = None
+            if has_metadata:
+                try:
+                    loaded_meta = _read_json_readonly(meta_path)
+                    if isinstance(loaded_meta, dict):
+                        metadata = loaded_meta
+                except Exception:
+                    metadata = None
+
+            clip_meta = metadata.get("clip", {}) if isinstance(metadata, dict) else {}
+            fps = clip_meta.get("fps") if isinstance(clip_meta, dict) else None
+            width = clip_meta.get("width") if isinstance(clip_meta, dict) else None
+            height = clip_meta.get("height") if isinstance(clip_meta, dict) else None
+            frame_count = clip_meta.get("frame_count") if isinstance(clip_meta, dict) else None
+
+            valid_meta = (
+                isinstance(fps, (int, float))
+                and not isinstance(fps, bool)
+                and math.isfinite(float(fps))
+                and float(fps) > 0
+                and _is_strict_int(width)
+                and width > 0
+                and _is_strict_int(height)
+                and height > 0
+                and _is_strict_int(frame_count)
+                and frame_count > 0
+            )
+            if valid_meta:
+                fps_f = float(fps)
+                width_i = int(width)
+                height_i = int(height)
+                count_i = int(frame_count)
+            else:
+                fps_f, width_i, height_i, count_i = _probe_video_header(video_path)
+
+            behavior_name = (
+                str(annotation.get("behavior")).strip()
+                if annotation and isinstance(annotation.get("behavior"), str) and annotation.get("behavior").strip()
+                else folder_behavior
+            )
+            uid_key = f"{session_name}__{clip_id}" if session_name else clip_id
+            clip_uid = self._allocate_clip_uid(folder_behavior, uid_key, video_path, used_uids)
+
+            resolved_session = session_name
+            if not resolved_session and annotation and isinstance(annotation.get("source_session"), str):
+                resolved_session = annotation["source_session"].strip()
+
+            source_info = metadata.get("source", {}) if isinstance(metadata, dict) else {}
+            source_video = str(source_info.get("video_filename", "")) if isinstance(source_info, dict) else ""
+            if not source_video and resolved_session:
+                source_video = resolved_session
+            duration_s = round(count_i / fps_f, 4) if fps_f > 0 and count_i > 0 else 0.0
+
+            dual_meta = _extract_clip_dual_label_info(annotation, behavior_name)
+            records[clip_uid] = {
+                "clip_uid": clip_uid,
+                "behavior": behavior_name,
+                "folder_behavior": folder_behavior,
+                "clip_id": clip_id,
+                "session_name": resolved_session,
+                "fps": fps_f,
+                "width": width_i,
+                "height": height_i,
+                "frame_count": count_i,
+                "duration_s": duration_s,
+                "annotation_range": _parse_annotation_range(annotation, count_i),
+                "target_mouse_ids": _parse_target_mouse_ids(annotation),
+                "target_animal_ids": _parse_target_animal_ids(annotation),
+                "cooccurring_behaviors": dual_meta["cooccurring_behaviors"],
+                "social_dual_state": dual_meta["social_dual_state"],
+                "dual_label_display_zh": dual_meta["dual_label_display_zh"],
+                "source_video": source_video,
+                "has_tracks": has_tracks,
+                "has_annotation": has_annotation,
+                "has_metadata": has_metadata,
+                "clip_dir": clip_dir,
+                "video_path": video_path,
+                "annotation_path": ann_path if has_annotation else None,
+                "metadata_path": meta_path if has_metadata else None,
+                "tracks_path": tracks_path if has_tracks else None,
+            }
+
+    def _scan_session_manifest_fast(
+        self,
+        session_dir: Path,
+        records: dict[str, dict[str, Any]],
+        used_uids: set[str],
+    ) -> bool:
+        manifest_path = session_dir / "manifest.json"
+        if not manifest_path.is_file():
+            return False
+        try:
+            manifest = _read_json_readonly(manifest_path)
+        except Exception:
+            return False
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("clips"), list):
+            return False
+
+        clips_root = session_dir / "clips"
+        session_name = session_dir.name
+        session_resolved = safe_path(session_dir, [self.source_dir])
+        clips_root_resolved: Path | None = None
+        if clips_root.is_dir():
+            clips_root_resolved = safe_path(clips_root, [self.source_dir])
+
+        # Pre-index existing behavior/clip directories with a single os.scandir pass
+        # (does not follow symlinks) to avoid O(N) Path.resolve()/stat syscalls.
+        scandir_clips: dict[str, dict[str, Path]] = {}
+        clips_root_norm = os.path.normcase(str(clips_root_resolved)) if clips_root_resolved is not None else ""
+        session_norm = os.path.normcase(str(session_resolved))
+        if clips_root_resolved is not None:
+            for b_entry in os.scandir(clips_root_resolved):
+                if not b_entry.is_dir(follow_symlinks=False):
+                    continue
+                sub_map: dict[str, Path] = {}
+                for c_entry in os.scandir(b_entry.path):
+                    if c_entry.is_dir(follow_symlinks=False):
+                        sub_map[os.path.normcase(c_entry.name)] = Path(c_entry.path)
+                scandir_clips[os.path.normcase(b_entry.name)] = sub_map
+
+        binding_src: dict[str, Any] = {}
+        binding_path = session_dir / "input_binding.json"
+        if binding_path.is_file():
+            try:
+                loaded_binding = _read_json_readonly(binding_path)
+                if isinstance(loaded_binding, dict) and isinstance(loaded_binding.get("source_video"), dict):
+                    binding_src = loaded_binding["source_video"]
+            except Exception:
+                binding_src = {}
+
+        default_width = int(binding_src["width"]) if _is_strict_int(binding_src.get("width")) else 0
+        default_height = int(binding_src["height"]) if _is_strict_int(binding_src.get("height")) else 0
+        default_fps = (
+            float(binding_src["fps"])
+            if isinstance(binding_src.get("fps"), (int, float))
+            and not isinstance(binding_src.get("fps"), bool)
+            and math.isfinite(float(binding_src["fps"]))
+            and float(binding_src["fps"]) > 0
+            else 30.0
+        )
+        default_source_video = Path(str(binding_src.get("path") or session_name)).name
+
+        for item in manifest["clips"]:
+            if not isinstance(item, dict):
+                continue
+            behavior_name = str(item.get("behavior") or item.get("canonical_behavior") or "").strip()
+            clip_id = str(item.get("event_id") or "").strip()
+            if not behavior_name or not clip_id:
+                continue
+            if self.allowed_behaviors is not None and behavior_name.lower() not in self.allowed_behaviors:
+                continue
+
+            clip_dir: Path | None = None
+            raw_path_str = item.get("path")
+            if clips_root_norm and isinstance(raw_path_str, str) and raw_path_str.strip():
+                raw_text = raw_path_str.strip()
+                raw_norm = os.path.normcase(os.path.normpath(raw_text))
+                if not os.path.isabs(raw_text):
+                    for base_norm in (session_norm, clips_root_norm):
+                        joined = os.path.normcase(os.path.normpath(os.path.join(base_norm, raw_text)))
+                        parent_dir, clip_leaf = os.path.split(joined)
+                        grand_dir, beh_leaf = os.path.split(parent_dir)
+                        if grand_dir == clips_root_norm and beh_leaf in scandir_clips:
+                            hit = scandir_clips[beh_leaf].get(clip_leaf)
+                            if hit is not None:
+                                clip_dir = hit
+                                break
+                else:
+                    parent_dir, clip_leaf = os.path.split(raw_norm)
+                    grand_dir, beh_leaf = os.path.split(parent_dir)
+                    if grand_dir == clips_root_norm and beh_leaf in scandir_clips:
+                        clip_dir = scandir_clips[beh_leaf].get(clip_leaf)
+
+            if clip_dir is None and scandir_clips:
+                clip_dir = scandir_clips.get(os.path.normcase(behavior_name), {}).get(os.path.normcase(clip_id))
+
+            sha_map = item.get("sha256") if isinstance(item.get("sha256"), Mapping) else {}
+            ver = item.get("verification") if isinstance(item.get("verification"), dict) else {}
+            manifest_verified_clip = bool(
+                clip_dir is not None
+                and isinstance(sha_map.get("clip.mp4"), str)
+                and sha_map.get("clip.mp4")
+                and _is_strict_int(ver.get("bytes"))
+                and int(ver["bytes"]) > 0
+            )
+
+            if clip_dir is None:
+                candidates: list[Path] = []
+                if isinstance(raw_path_str, str) and raw_path_str.strip():
+                    raw_p = Path(raw_path_str.strip())
+                    if raw_p.is_absolute():
+                        candidates.append(raw_p)
+                    else:
+                        candidates.append(clips_root / raw_p)
+                        candidates.append(session_dir / raw_p)
+                candidates.append(clips_root / behavior_name / clip_id)
+
+                for cand in candidates:
+                    try:
+                        resolved = safe_path(cand, [self.source_dir])
+                    except Exception:
+                        continue
+                    if resolved.is_dir() and (resolved / "clip.mp4").is_file():
+                        clip_dir = resolved
+                        break
+                if clip_dir is None:
+                    continue
+            elif not manifest_verified_clip and not (clip_dir / "clip.mp4").is_file():
+                continue
+
+            video_path = clip_dir / "clip.mp4"
+            ann_path = clip_dir / "annotation.json"
+            meta_path = clip_dir / "metadata.json"
+            tracks_path = clip_dir / "tracks.json"
+            folder_behavior = clip_dir.parent.name
+
+            raw_fps = ver.get("fps", item.get("fps", default_fps))
+            fps_f = (
+                float(raw_fps)
+                if isinstance(raw_fps, (int, float))
+                and not isinstance(raw_fps, bool)
+                and math.isfinite(float(raw_fps))
+                and float(raw_fps) > 0
+                else default_fps
+            )
+            width_i = int(ver["width"]) if _is_strict_int(ver.get("width")) and ver["width"] > 0 else default_width
+            height_i = int(ver["height"]) if _is_strict_int(ver.get("height")) and ver["height"] > 0 else default_height
+            raw_count = ver.get("frame_count", item.get("playback_frame_count", item.get("frame_count", 0)))
+            count_i = int(raw_count) if _is_strict_int(raw_count) and raw_count > 0 else 0
+            if width_i <= 0 or height_i <= 0 or count_i <= 0:
+                fps_f, width_i, height_i, count_i = _probe_video_header(video_path)
+
+            ann_range: list[int] | None = None
+            offset = item.get("event_offset_in_playback_half_open")
+            if isinstance(offset, dict) and _is_strict_int(offset.get("start")) and _is_strict_int(offset.get("end")):
+                s_off, e_off = int(offset["start"]), int(offset["end"]) - 1
+                if 0 <= s_off <= e_off:
+                    if count_i > 0 and e_off >= count_i:
+                        e_off = count_i - 1
+                    ann_range = [s_off, e_off]
+            elif count_i > 0:
+                ann_range = [0, count_i - 1]
+
+            target_mouse_ids = [
+                int(m) for m in item.get("mouse_ids", []) if _is_strict_int(m)
+            ] if isinstance(item.get("mouse_ids"), list) else []
+            target_animal_ids = [
+                str(a).strip() for a in item.get("animal_ids", []) if isinstance(a, str) and a.strip()
+            ] if isinstance(item.get("animal_ids"), list) else []
+
+            clip_uid = self._allocate_clip_uid(folder_behavior, f"{session_name}__{clip_id}", video_path, used_uids)
+            duration_s = round(count_i / fps_f, 4) if fps_f > 0 and count_i > 0 else 0.0
+
+            if manifest_verified_clip:
+                has_tracks = bool(isinstance(sha_map.get("tracks.json"), str) and sha_map.get("tracks.json"))
+                has_annotation = bool(isinstance(sha_map.get("annotation.json"), str) and sha_map.get("annotation.json"))
+                has_metadata = bool(isinstance(sha_map.get("metadata.json"), str) and sha_map.get("metadata.json"))
+            else:
+                has_tracks = tracks_path.is_file()
+                has_annotation = ann_path.is_file()
+                has_metadata = meta_path.is_file()
+
+            dual_meta = _extract_clip_dual_label_info(item, behavior_name)
+            records[clip_uid] = {
+                "clip_uid": clip_uid,
+                "behavior": behavior_name,
+                "folder_behavior": folder_behavior,
+                "clip_id": clip_id,
+                "session_name": session_name,
+                "fps": fps_f,
+                "width": width_i,
+                "height": height_i,
+                "frame_count": count_i,
+                "duration_s": duration_s,
+                "annotation_range": ann_range,
+                "target_mouse_ids": target_mouse_ids,
+                "target_animal_ids": target_animal_ids,
+                "cooccurring_behaviors": dual_meta["cooccurring_behaviors"],
+                "social_dual_state": dual_meta["social_dual_state"],
+                "dual_label_display_zh": dual_meta["dual_label_display_zh"],
+                "source_video": default_source_video,
+                "has_tracks": has_tracks,
+                "has_annotation": has_annotation,
+                "has_metadata": has_metadata,
+                "clip_dir": clip_dir,
+                "video_path": video_path,
+                "annotation_path": ann_path if has_annotation else None,
+                "metadata_path": meta_path if has_metadata else None,
+                "tracks_path": tracks_path if has_tracks else None,
+            }
+        return True
+
     def scan_catalog(self, *, force: bool = False) -> dict[str, dict[str, Any]]:
-        """Scan ``source_dir`` reading only ``annotation.json`` and ``metadata.json``."""
+        """Scan ``source_dir`` supporting flat behavior folders and multi-session ``clips/`` trees."""
         with self._catalog_lock:
             if self._catalog_loaded and not force:
                 return self._records
@@ -169,122 +578,41 @@ class MouseClipReviewStore:
             records: dict[str, dict[str, Any]] = {}
             used_uids: set[str] = set()
 
-            for behavior_dir in sorted(self.source_dir.iterdir(), key=lambda p: p.name.lower()):
-                if not behavior_dir.is_dir():
-                    continue
-                folder_behavior = behavior_dir.name
-                entries = sorted(behavior_dir.iterdir(), key=lambda p: p.name.lower())
-                for entry in entries:
-                    if entry.is_dir():
-                        video_path = entry / "clip.mp4"
-                        if not video_path.is_file():
-                            continue
-                        clip_dir = entry
-                        clip_id = entry.name
-                        ann_path = clip_dir / "annotation.json"
-                        meta_path = clip_dir / "metadata.json"
-                        tracks_path = clip_dir / "tracks.json"
-                    elif entry.is_file() and entry.suffix.lower() == ".mp4":
-                        video_path = entry
-                        clip_dir = behavior_dir
-                        clip_id = entry.stem
-                        ann_path = behavior_dir / f"{entry.stem}.annotation.json"
-                        meta_path = behavior_dir / f"{entry.stem}.metadata.json"
-                        tracks_path = behavior_dir / f"{entry.stem}.tracks.json"
-                    else:
+            root_clips_dir = self.source_dir / "clips"
+            if root_clips_dir.is_dir():
+                for behavior_dir in sorted(root_clips_dir.iterdir(), key=lambda p: p.name.lower()):
+                    if behavior_dir.is_dir() and self._behavior_allowed(behavior_dir.name):
+                        self._scan_behavior_dir(behavior_dir, records, used_uids, session_name="")
+            else:
+                for entry_dir in sorted(self.source_dir.iterdir(), key=lambda p: p.name.lower()):
+                    if not entry_dir.is_dir():
                         continue
+                    clips_subdir = entry_dir / "clips"
+                    if clips_subdir.is_dir():
+                        if not self._scan_session_manifest_fast(entry_dir, records, used_uids):
+                            for behavior_dir in sorted(clips_subdir.iterdir(), key=lambda p: p.name.lower()):
+                                if behavior_dir.is_dir() and self._behavior_allowed(behavior_dir.name):
+                                    self._scan_behavior_dir(
+                                        behavior_dir,
+                                        records,
+                                        used_uids,
+                                        session_name=entry_dir.name,
+                                    )
+                    elif self._behavior_allowed(entry_dir.name):
+                        self._scan_behavior_dir(entry_dir, records, used_uids, session_name="")
 
-                    has_annotation = ann_path.is_file()
-                    has_metadata = meta_path.is_file()
-                    has_tracks = tracks_path.is_file()
-
-                    annotation: dict[str, Any] | None = None
-                    if has_annotation:
-                        try:
-                            loaded_ann = _read_json_readonly(ann_path)
-                            if isinstance(loaded_ann, dict):
-                                annotation = loaded_ann
-                        except Exception:
-                            annotation = None
-
-                    metadata: dict[str, Any] | None = None
-                    if has_metadata:
-                        try:
-                            loaded_meta = _read_json_readonly(meta_path)
-                            if isinstance(loaded_meta, dict):
-                                metadata = loaded_meta
-                        except Exception:
-                            metadata = None
-
-                    clip_meta = metadata.get("clip", {}) if isinstance(metadata, dict) else {}
-                    fps = clip_meta.get("fps") if isinstance(clip_meta, dict) else None
-                    width = clip_meta.get("width") if isinstance(clip_meta, dict) else None
-                    height = clip_meta.get("height") if isinstance(clip_meta, dict) else None
-                    frame_count = clip_meta.get("frame_count") if isinstance(clip_meta, dict) else None
-
-                    valid_meta = (
-                        isinstance(fps, (int, float))
-                        and not isinstance(fps, bool)
-                        and math.isfinite(float(fps))
-                        and float(fps) > 0
-                        and _is_strict_int(width)
-                        and width > 0
-                        and _is_strict_int(height)
-                        and height > 0
-                        and _is_strict_int(frame_count)
-                        and frame_count > 0
-                    )
-                    if valid_meta:
-                        fps_f = float(fps)
-                        width_i = int(width)
-                        height_i = int(height)
-                        count_i = int(frame_count)
-                    else:
-                        fps_f, width_i, height_i, count_i = _probe_video_header(video_path)
-
-                    behavior_name = (
-                        str(annotation.get("behavior")).strip()
-                        if annotation and isinstance(annotation.get("behavior"), str) and annotation.get("behavior").strip()
-                        else folder_behavior
-                    )
-                    base_uid = make_clip_uid(folder_behavior, clip_id)
-                    clip_uid = base_uid
-                    if clip_uid in used_uids:
-                        digest = hashlib.sha1(str(video_path).encode("utf-8")).hexdigest()[:8]
-                        clip_uid = f"{base_uid}_{digest}"
-                    used_uids.add(clip_uid)
-
-                    source_info = metadata.get("source", {}) if isinstance(metadata, dict) else {}
-                    source_video = str(source_info.get("video_filename", "")) if isinstance(source_info, dict) else ""
-                    duration_s = round(count_i / fps_f, 4) if fps_f > 0 and count_i > 0 else 0.0
-
-                    records[clip_uid] = {
-                        "clip_uid": clip_uid,
-                        "behavior": behavior_name,
-                        "folder_behavior": folder_behavior,
-                        "clip_id": clip_id,
-                        "fps": fps_f,
-                        "width": width_i,
-                        "height": height_i,
-                        "frame_count": count_i,
-                        "duration_s": duration_s,
-                        "annotation_range": _parse_annotation_range(annotation, count_i),
-                        "target_mouse_ids": _parse_target_mouse_ids(annotation),
-                        "source_video": source_video,
-                        "has_tracks": has_tracks,
-                        "has_annotation": has_annotation,
-                        "has_metadata": has_metadata,
-                        "clip_dir": clip_dir,
-                        "video_path": video_path,
-                        "annotation_path": ann_path if has_annotation else None,
-                        "metadata_path": meta_path if has_metadata else None,
-                        "tracks_path": tracks_path if has_tracks else None,
-                    }
+            if self.allowed_clip_uids is not None:
+                records = {uid: rec for uid, rec in records.items() if uid in self.allowed_clip_uids}
 
             self._records = records
             self._catalog_loaded = True
             self._tracks_cache.clear()
             return self._records
+
+    def _behavior_allowed(self, behavior_name: str) -> bool:
+        if self.allowed_behaviors is None:
+            return True
+        return behavior_name.strip().lower() in self.allowed_behaviors
 
     def ensure_source_exists(self) -> None:
         if not self.source_dir.is_dir():
@@ -318,17 +646,33 @@ class MouseClipReviewStore:
             collection_counts = {}
 
         behavior_counts: dict[str, int] = {}
+        session_counts: dict[str, int] = {}
         clips: list[dict[str, Any]] = []
         for rec in records.values():
             b_name = rec["behavior"]
             behavior_counts[b_name] = behavior_counts.get(b_name, 0) + 1
+            s_name = str(rec.get("session_name") or "")
+            if s_name:
+                session_counts[s_name] = session_counts.get(s_name, 0) + 1
             rev = reviews_map.get(rec["clip_uid"])
             rev_status = str(rev.get("status", "pending")) if isinstance(rev, dict) else "pending"
+            eff_beh = (
+                str(rev.get("corrected_behavior")).strip()
+                if isinstance(rev, dict) and isinstance(rev.get("corrected_behavior"), str) and rev["corrected_behavior"].strip()
+                else b_name
+            )
+            if isinstance(rev, dict) and isinstance(rev.get("cooccurring_behaviors"), list):
+                eff_dual = _extract_clip_dual_label_info({"cooccurring_behaviors": rev["cooccurring_behaviors"]}, eff_beh)
+            else:
+                eff_dual = _extract_clip_dual_label_info(
+                    {"cooccurring_behaviors": rec.get("cooccurring_behaviors", [])}, eff_beh
+                )
             clips.append(
                 {
                     "clip_uid": rec["clip_uid"],
                     "behavior": b_name,
                     "clip_id": rec["clip_id"],
+                    "session_name": s_name,
                     "fps": rec["fps"],
                     "width": rec["width"],
                     "height": rec["height"],
@@ -336,6 +680,10 @@ class MouseClipReviewStore:
                     "duration_s": rec["duration_s"],
                     "annotation_range": rec["annotation_range"],
                     "target_mouse_ids": rec["target_mouse_ids"],
+                    "target_animal_ids": rec.get("target_animal_ids", []),
+                    "cooccurring_behaviors": eff_dual["cooccurring_behaviors"],
+                    "social_dual_state": eff_dual["social_dual_state"],
+                    "dual_label_display_zh": eff_dual["dual_label_display_zh"],
                     "source_video": rec["source_video"],
                     "has_tracks": rec["has_tracks"],
                     "has_annotation": rec["has_annotation"],
@@ -349,12 +697,17 @@ class MouseClipReviewStore:
             {"name": name, "count": count}
             for name, count in sorted(behavior_counts.items(), key=lambda kv: kv[0].lower())
         ]
+        sessions = [
+            {"name": name, "count": count}
+            for name, count in sorted(session_counts.items(), key=lambda kv: kv[0].lower())
+        ]
         return {
             "schema": CATALOG_SCHEMA,
             "source_dir": str(self.source_dir),
             "output_dir": str(self.output_dir),
             "total_clips": len(clips),
             "behaviors": behaviors,
+            "sessions": sessions,
             "clips": clips,
         }
 
@@ -424,6 +777,13 @@ class MouseClipReviewStore:
                             det_entry["detection_confidence"] = float(det_conf)
                         if _is_strict_int(det.get("class_id")):
                             det_entry["class_id"] = int(det["class_id"])
+                        animal_id = det.get("animal_id")
+                        if isinstance(animal_id, str) and animal_id.strip():
+                            det_entry["animal_id"] = animal_id.strip()
+                        for opt_key in ("identity_source", "box_source", "association_source"):
+                            opt_val = det.get(opt_key)
+                            if isinstance(opt_val, str) and opt_val.strip():
+                                det_entry[opt_key] = opt_val.strip()
                         dets_out.append(det_entry)
 
                         stat = track_stats.get(tid_i)
@@ -434,12 +794,16 @@ class MouseClipReviewStore:
                                 "first_frame": int(f_idx),
                                 "last_frame": int(f_idx),
                             }
+                            if "animal_id" in det_entry:
+                                track_stats[tid_i]["animal_id"] = det_entry["animal_id"]
                         else:
                             stat["frame_count"] += 1
                             if f_idx < stat["first_frame"]:
                                 stat["first_frame"] = int(f_idx)
                             if f_idx > stat["last_frame"]:
                                 stat["last_frame"] = int(f_idx)
+                            if "animal_id" in det_entry and "animal_id" not in stat:
+                                stat["animal_id"] = det_entry["animal_id"]
 
                 frames.append(
                     {
@@ -502,10 +866,42 @@ class MouseClipReviewStore:
         except CorruptStoreError:
             collections = []
 
+        animal_id_map: dict[str, str] = {}
+        prov = metadata.get("provenance") if isinstance(metadata, dict) else None
+        if isinstance(prov, dict) and isinstance(prov.get("track_id_to_animal_id"), dict):
+            for k, v in prov["track_id_to_animal_id"].items():
+                if isinstance(v, str) and v.strip():
+                    animal_id_map[str(k)] = v.strip()
+        for vt in visible_tracks:
+            aid = vt.get("animal_id")
+            if isinstance(aid, str) and aid.strip():
+                animal_id_map.setdefault(str(vt["track_id"]), aid.strip())
+        if isinstance(annotation, dict):
+            ann_mids = _parse_target_mouse_ids(annotation)
+            ann_aids = _parse_target_animal_ids(annotation)
+            if len(ann_mids) == len(ann_aids):
+                for mid, aid in zip(ann_mids, ann_aids):
+                    animal_id_map.setdefault(str(mid), aid)
+
+        eff_beh = (
+            str(review.get("corrected_behavior")).strip()
+            if isinstance(review, dict)
+            and isinstance(review.get("corrected_behavior"), str)
+            and review["corrected_behavior"].strip()
+            else rec["behavior"]
+        )
+        if isinstance(review, dict) and isinstance(review.get("cooccurring_behaviors"), list):
+            eff_dual = _extract_clip_dual_label_info(
+                {"cooccurring_behaviors": review["cooccurring_behaviors"]}, eff_beh
+            )
+        else:
+            eff_dual = _extract_clip_dual_label_info(annotation, eff_beh)
+
         clip_summary = {
             "clip_uid": rec["clip_uid"],
             "behavior": rec["behavior"],
             "clip_id": rec["clip_id"],
+            "session_name": rec.get("session_name", ""),
             "fps": rec["fps"],
             "width": rec["width"],
             "height": rec["height"],
@@ -513,6 +909,10 @@ class MouseClipReviewStore:
             "duration_s": rec["duration_s"],
             "annotation_range": rec["annotation_range"],
             "target_mouse_ids": rec["target_mouse_ids"],
+            "target_animal_ids": rec.get("target_animal_ids", []),
+            "cooccurring_behaviors": eff_dual["cooccurring_behaviors"],
+            "social_dual_state": eff_dual["social_dual_state"],
+            "dual_label_display_zh": eff_dual["dual_label_display_zh"],
             "source_video": rec["source_video"],
             "has_tracks": rec["has_tracks"],
             "has_annotation": rec["has_annotation"],
@@ -521,13 +921,16 @@ class MouseClipReviewStore:
             "collection_count": len(collections),
         }
 
+        video_version = rec.get("video_version")
+        video_url = f"/api/video/{clip_uid}?v={video_version}" if video_version else f"/api/video/{clip_uid}"
+
         return {
             "schema": DETAIL_SCHEMA,
             "clip": clip_summary,
             "annotation": annotation,
             "metadata": metadata,
             "video": {
-                "url": f"/api/video/{clip_uid}",
+                "url": video_url,
                 "fps": rec["fps"],
                 "frame_count": rec["frame_count"],
                 "width": rec["width"],
@@ -535,6 +938,7 @@ class MouseClipReviewStore:
             },
             "frames": frames,
             "visible_tracks": visible_tracks,
+            "animal_id_map": animal_id_map,
             "review": review,
             "collections": collections,
         }
@@ -575,6 +979,192 @@ class MouseClipReviewStore:
     def load_reviews(self) -> dict[str, Any]:
         with self._reviews_lock:
             return self._load_reviews_unlocked()
+
+    def update_clip_annotation_in_place(
+        self,
+        clip_uid: str,
+        *,
+        mouse_ids: Sequence[int],
+        behavior: str | None = None,
+        cooccurring_behaviors: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Persist updated target mouse_ids (and optional behavior / dual labels) into annotation.json."""
+        if not self.allow_in_place:
+            raise PermissionError("in-place annotation update is disabled on this server")
+        rec = self.get_record(clip_uid)
+        clip_dir = safe_path(rec["clip_dir"], [self.source_dir])
+        ann_path = rec.get("annotation_path")
+        if ann_path is None:
+            ann_path = clip_dir / "annotation.json"
+        else:
+            ann_path = safe_path(Path(ann_path), [self.source_dir])
+
+        ann_obj: dict[str, Any] = {}
+        if ann_path.is_file():
+            loaded = _read_json_readonly(ann_path)
+            if isinstance(loaded, dict):
+                ann_obj = dict(loaded)
+
+        cleaned_ids = sorted({int(m) for m in mouse_ids if _is_strict_int(m) and int(m) >= 0})
+        if "original_mouse_ids" not in ann_obj and isinstance(ann_obj.get("mouse_ids"), list):
+            ann_obj["original_mouse_ids"] = list(ann_obj["mouse_ids"])
+        ann_obj["mouse_ids"] = cleaned_ids
+        if behavior and behavior.strip():
+            ann_obj["behavior"] = behavior.strip()
+        ann_obj.setdefault("behavior", rec["behavior"])
+        eff_beh = str(ann_obj.get("behavior", rec["behavior"]))
+        dual_info: dict[str, Any] | None = None
+        if cooccurring_behaviors is not None:
+            co_can = normalize_dual_labels(eff_beh, cooccurring_behaviors, strict=True)
+            dual_info = classify_social_dual_state(eff_beh, co_can)
+            if dual_info is not None:
+                ann_obj.update(dual_info)
+                ann_obj["dual_label_source"] = "human_review"
+            else:
+                for k in (
+                    "social_dual_state",
+                    "dual_labels",
+                    "dual_label_display",
+                    "dual_label_display_zh",
+                    "cooccurring_canonical_behaviors",
+                    "cooccurring_behaviors",
+                    "dual_label_source",
+                ):
+                    ann_obj.pop(k, None)
+        ann_obj["id_updated_at"] = _utc_now_iso()
+        write_json(ann_path, ann_obj)
+
+        with self._catalog_lock:
+            live_rec = self._records.get(clip_uid)
+            if live_rec is not None:
+                live_rec["target_mouse_ids"] = list(cleaned_ids)
+                live_rec["has_annotation"] = True
+                live_rec["annotation_path"] = ann_path
+                if behavior and behavior.strip():
+                    live_rec["behavior"] = behavior.strip()
+                if cooccurring_behaviors is not None:
+                    live_rec["cooccurring_behaviors"] = dual_info["cooccurring_behaviors"] if dual_info else []
+                    live_rec["social_dual_state"] = dual_info["social_dual_state"] if dual_info else None
+                    live_rec["dual_label_display_zh"] = dual_info["dual_label_display_zh"] if dual_info else None
+        out: dict[str, Any] = {
+            "clip_uid": clip_uid,
+            "target_mouse_ids": cleaned_ids,
+            "behavior": eff_beh,
+            "annotation_path": str(ann_path),
+        }
+        if dual_info is not None:
+            out["cooccurring_behaviors"] = dual_info["cooccurring_behaviors"]
+            out["social_dual_state"] = dual_info["social_dual_state"]
+            out["dual_label_display_zh"] = dual_info["dual_label_display_zh"]
+        return out
+
+    def replace_clip_in_place_from_stage(
+        self,
+        clip_uid: str,
+        stage_dir: Path,
+        *,
+        verification: Mapping[str, Any],
+        annotation_payload: Mapping[str, Any],
+        metadata_payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Atomically replace the clip's 4 files in source_dir with the newly cropped stage package."""
+        if not self.allow_in_place:
+            raise PermissionError("in-place clip replacement is disabled on this server")
+        rec = self.get_record(clip_uid)
+        clip_dir = safe_path(rec["clip_dir"], [self.source_dir])
+        if not clip_dir.is_dir():
+            raise FileNotFoundError(f"clip directory not found: {clip_dir}")
+
+        # 1. Backup original 4 files to output_dir/replaced_backups before replacing
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup_dir = self.replaced_backups_dir / f"{sanitize_dir_segment(rec['clip_id'])}__{stamp}__{uuid.uuid4().hex[:6]}"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        for fname in ("clip.mp4", "annotation.json", "metadata.json", "tracks.json"):
+            orig_f = clip_dir / fname
+            if orig_f.is_file():
+                shutil.copy2(orig_f, backup_dir / fname)
+
+        # 2. Stage copies inside clip_dir first (same filesystem for atomic os.replace on Windows)
+        staged_targets: list[tuple[Path, Path]] = []
+        try:
+            for fname in ("clip.mp4", "annotation.json", "metadata.json", "tracks.json"):
+                src_f = stage_dir / fname
+                if not src_f.is_file():
+                    continue
+                tmp_target = clip_dir / f".replace-{uuid.uuid4().hex[:8]}-{fname}"
+                shutil.copy2(src_f, tmp_target)
+                staged_targets.append((tmp_target, clip_dir / fname))
+            for tmp_target, final_target in staged_targets:
+                os.replace(tmp_target, final_target)
+        except BaseException:
+            for tmp_target, _ in staged_targets:
+                if tmp_target.exists():
+                    try:
+                        tmp_target.unlink()
+                    except OSError:
+                        pass
+            raise
+
+        new_frame_count = int(verification["frame_count"])
+        new_fps = float(verification["fps"])
+        new_width = int(verification["width"])
+        new_height = int(verification["height"])
+        new_duration_s = round(new_frame_count / new_fps, 4) if new_fps > 0 and new_frame_count > 0 else 0.0
+        new_mids = _parse_target_mouse_ids(annotation_payload)
+        new_aids = _parse_target_animal_ids(annotation_payload)
+        new_beh = str(annotation_payload.get("behavior") or rec["behavior"]).strip() or rec["behavior"]
+        video_version = str(int(time.time() * 1000))
+
+        with self._catalog_lock:
+            self._tracks_cache.pop(clip_uid, None)
+            live_rec = self._records.get(clip_uid)
+            if live_rec is not None:
+                live_rec["frame_count"] = new_frame_count
+                live_rec["fps"] = new_fps
+                live_rec["width"] = new_width
+                live_rec["height"] = new_height
+                live_rec["duration_s"] = new_duration_s
+                live_rec["annotation_range"] = _parse_annotation_range(annotation_payload, new_frame_count)
+                live_rec["target_mouse_ids"] = new_mids
+                live_rec["target_animal_ids"] = new_aids
+                live_rec["behavior"] = new_beh
+                live_rec["has_tracks"] = (clip_dir / "tracks.json").is_file()
+                live_rec["has_annotation"] = (clip_dir / "annotation.json").is_file()
+                live_rec["has_metadata"] = (clip_dir / "metadata.json").is_file()
+                live_rec["tracks_path"] = clip_dir / "tracks.json"
+                live_rec["annotation_path"] = clip_dir / "annotation.json"
+                live_rec["metadata_path"] = clip_dir / "metadata.json"
+                live_rec["video_path"] = clip_dir / "clip.mp4"
+                live_rec["video_version"] = video_version
+
+        # Keep existing review record synchronized with retained mouse_ids and valid frame range
+        with self._reviews_lock:
+            try:
+                current = self._load_reviews_unlocked()
+                rev_entry = current.get("reviews", {}).get(clip_uid)
+                if isinstance(rev_entry, dict):
+                    rev_entry["corrected_mouse_ids"] = list(new_mids)
+                    rev_entry["crop_range"] = None
+                    rev_entry["updated_at"] = _utc_now_iso()
+                    current["updated_at"] = rev_entry["updated_at"]
+                    self.output_dir.mkdir(parents=True, exist_ok=True)
+                    write_json(self.reviews_path, current)
+            except CorruptStoreError:
+                pass
+
+        return {
+            "clip_uid": clip_uid,
+            "clip_dir": str(clip_dir),
+            "backup_dir": str(backup_dir),
+            "frame_count": new_frame_count,
+            "duration_s": new_duration_s,
+            "fps": new_fps,
+            "width": new_width,
+            "height": new_height,
+            "target_mouse_ids": new_mids,
+            "behavior": new_beh,
+            "video_version": video_version,
+        }
 
     def save_review(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Validate and atomically persist one clip review decision."""
@@ -627,12 +1217,84 @@ class MouseClipReviewStore:
                 )
             crop_range = [s_frame, e_frame]
 
+        raw_corrected_behavior = payload.get("corrected_behavior")
+        corrected_behavior: str | None = None
+        if raw_corrected_behavior is not None:
+            if not isinstance(raw_corrected_behavior, str):
+                raise ValueError("corrected_behavior must be a string or null")
+            cleaned_beh = raw_corrected_behavior.strip()[:120]
+            corrected_behavior = cleaned_beh or None
+
+        raw_corrected_mouse_ids = payload.get("corrected_mouse_ids")
+        corrected_mouse_ids: list[int] | None = None
+        corrected_animal_ids: list[str] | None = None
+        if raw_corrected_mouse_ids is not None:
+            if not isinstance(raw_corrected_mouse_ids, list) or not all(
+                _is_strict_int(m) and int(m) >= 0 for m in raw_corrected_mouse_ids
+            ):
+                raise ValueError("corrected_mouse_ids must be null or a list of non-negative integers")
+            corrected_mouse_ids = sorted({int(m) for m in raw_corrected_mouse_ids})
+            id_map: dict[str, str] = {}
+            ann_obj, meta_obj = self.read_clip_json_files(clip_uid)
+            prov = meta_obj.get("provenance") if isinstance(meta_obj, dict) else None
+            if isinstance(prov, dict) and isinstance(prov.get("track_id_to_animal_id"), dict):
+                for k, v in prov["track_id_to_animal_id"].items():
+                    if isinstance(v, str) and v.strip():
+                        id_map[str(k)] = v.strip()
+            if isinstance(ann_obj, dict):
+                ann_mids = _parse_target_mouse_ids(ann_obj)
+                ann_aids = _parse_target_animal_ids(ann_obj)
+                if len(ann_mids) == len(ann_aids):
+                    for mid, aid in zip(ann_mids, ann_aids):
+                        id_map.setdefault(str(mid), aid)
+            if not id_map and rec.get("has_tracks"):
+                _, vis_tracks = self.load_tracks_for_clip(clip_uid)
+                for vt in vis_tracks:
+                    aid = vt.get("animal_id")
+                    if isinstance(aid, str) and aid.strip():
+                        id_map.setdefault(str(vt["track_id"]), aid.strip())
+            if id_map:
+                mapped_aids = [id_map[str(mid)] for mid in corrected_mouse_ids if str(mid) in id_map]
+                if mapped_aids:
+                    corrected_animal_ids = mapped_aids
+
+        raw_co = payload.get("cooccurring_behaviors")
+        if raw_co is None and "secondary_behaviors" in payload:
+            raw_co = payload.get("secondary_behaviors")
+        effective_behavior = corrected_behavior or str(rec["behavior"])
+        cooccurring_behaviors: list[str] | None = None
+        social_dual_state: str | None = None
+        if raw_co is not None:
+            if not isinstance(raw_co, list) or not all(isinstance(x, str) for x in raw_co):
+                raise ValueError("cooccurring_behaviors must be null or a list of strings")
+            co_can = normalize_dual_labels(effective_behavior, raw_co, strict=True)
+            dual_info = classify_social_dual_state(effective_behavior, co_can)
+            if dual_info is not None:
+                cooccurring_behaviors = dual_info["cooccurring_behaviors"]
+                social_dual_state = dual_info["social_dual_state"]
+            else:
+                cooccurring_behaviors = []
+                social_dual_state = None
+        elif canonicalize_hierarchy_behavior(effective_behavior) in TOGETHER_CONTACT_DUAL_BEHAVIORS:
+            # Preserve existing state only when caller did not explicitly clear/supply dual labels.
+            dual_info = classify_social_dual_state(
+                effective_behavior,
+                normalize_dual_labels(effective_behavior, rec.get("cooccurring_behaviors", []), strict=False),
+            )
+            if dual_info is not None:
+                social_dual_state = dual_info["social_dual_state"]
+
         now = _utc_now_iso()
         entry = {
             "status": status,
             "tags": tags,
             "note": note,
             "crop_range": crop_range,
+            "corrected_behavior": corrected_behavior,
+            "cooccurring_behaviors": cooccurring_behaviors,
+            "social_dual_state": social_dual_state,
+            "corrected_mouse_ids": corrected_mouse_ids,
+            "corrected_animal_ids": corrected_animal_ids,
             "updated_at": now,
         }
 
@@ -643,7 +1305,24 @@ class MouseClipReviewStore:
             self.output_dir.mkdir(parents=True, exist_ok=True)
             write_json(self.reviews_path, current)
 
-        return {"status": "ok", "clip_uid": clip_uid, "review": entry}
+        updated_clip: dict[str, Any] | None = None
+        if self.allow_in_place and (
+            corrected_mouse_ids is not None
+            or corrected_behavior is not None
+            or cooccurring_behaviors is not None
+        ):
+            effective_ids = corrected_mouse_ids if corrected_mouse_ids is not None else list(rec["target_mouse_ids"])
+            updated_clip = self.update_clip_annotation_in_place(
+                clip_uid,
+                mouse_ids=effective_ids,
+                behavior=corrected_behavior,
+                cooccurring_behaviors=cooccurring_behaviors,
+            )
+
+        out: dict[str, Any] = {"status": "ok", "clip_uid": clip_uid, "review": entry}
+        if updated_clip is not None:
+            out["updated_clip"] = updated_clip
+        return out
 
     def export_reviews_csv(self) -> bytes:
         """Render all stored reviews as UTF-8-BOM CSV bytes."""
@@ -656,7 +1335,13 @@ class MouseClipReviewStore:
         writer.writerow(
             [
                 "clip_uid",
+                "session_name",
                 "behavior",
+                "corrected_behavior",
+                "cooccurring_behaviors",
+                "social_dual_state",
+                "corrected_mouse_ids",
+                "corrected_animal_ids",
                 "clip_id",
                 "source_video",
                 "status",
@@ -673,10 +1358,20 @@ class MouseClipReviewStore:
             c_start = crop_range[0] if isinstance(crop_range, list) and len(crop_range) == 2 else ""
             c_end = crop_range[1] if isinstance(crop_range, list) and len(crop_range) == 2 else ""
             tags = rev.get("tags", []) if isinstance(rev, dict) else []
+            co_behs = rev.get("cooccurring_behaviors") if isinstance(rev, dict) else None
+            dual_state = (rev.get("social_dual_state") or "") if isinstance(rev, dict) else ""
+            corr_mids = rev.get("corrected_mouse_ids") if isinstance(rev, dict) else None
+            corr_aids = rev.get("corrected_animal_ids") if isinstance(rev, dict) else None
             writer.writerow(
                 [
                     clip_uid,
+                    rec.get("session_name", ""),
                     rec.get("behavior", ""),
+                    (rev.get("corrected_behavior") or "") if isinstance(rev, dict) else "",
+                    ";".join(str(b) for b in co_behs) if isinstance(co_behs, list) else "",
+                    dual_state,
+                    ";".join(str(m) for m in corr_mids) if isinstance(corr_mids, list) else "",
+                    ";".join(str(a) for a in corr_aids) if isinstance(corr_aids, list) else "",
                     rec.get("clip_id", ""),
                     rec.get("source_video", ""),
                     rev.get("status", "pending") if isinstance(rev, dict) else "pending",

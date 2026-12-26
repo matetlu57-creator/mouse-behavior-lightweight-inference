@@ -2,8 +2,8 @@
 
 const $ = (id) => document.getElementById(id);
 const reasons = {
-  passed: "判定正确", not_detected: "未检出目标行为", other_ids: "检出其他 ID",
-  short_coverage: "目标行为覆盖不足", other_behavior: "目标被判为其他行为",
+  passed: "判定正确", not_detected: "未检出目标行为", other_ids: "目标 ID 不符（行为已检出）",
+  short_coverage: "目标行为覆盖不足", other_behavior: "未记录具体替代行为",
   incomplete_evidence: "证据不完整", unavailable: "记录不可用"
 };
 const state = { catalogue: null, cohort: "B", behavior: "Huddling", status: "failed", reason: "all", query: "", rows: [], selected: null, detail: null, controller: null, catalogueController: null, frames: new Map(), targetIds: new Set(), frameCallback: null };
@@ -21,6 +21,9 @@ function validClip(clip) {
   return record(clip) && typeof clip.id === "string" && typeof clip.clip_id === "string" && ["A", "B", "C"].includes(clip.dataset)
     && typeof clip.behavior === "string" && typeof clip.label === "string" && numericIds(clip.target_ids)
     && typeof clip.correct === "boolean" && typeof clip.reason_code === "string" && typeof clip.reason_label === "string"
+    && (clip.reason_filter_key === undefined || typeof clip.reason_filter_key === "string")
+    && (clip.predicted_behavior === undefined || clip.predicted_behavior === null || typeof clip.predicted_behavior === "string")
+    && (clip.predicted_label === undefined || clip.predicted_label === null || typeof clip.predicted_label === "string")
     && typeof clip.summary === "string" && typeof clip.prediction_text === "string" && typeof clip.in_union === "boolean"
     && finite(clip.duration_s) && clip.duration_s >= 0 && finite(clip.fps) && clip.fps > 0
     && Number.isInteger(clip.frame_count) && clip.frame_count > 0 && typeof clip.source_video === "string";
@@ -29,13 +32,18 @@ function validClip(clip) {
 function validateCatalogue(data) {
   if (!record(data) || data.schema !== "behavior_error_catalogue_v1" || !finite(data.generated_at)
     || typeof data.source_hash !== "string" || typeof data.source_code_matches !== "boolean" || !Array.isArray(data.changed_sources)
+    || (data.default_behavior !== undefined && data.default_behavior !== null && typeof data.default_behavior !== "string")
     || !record(data.cohorts) || !Array.isArray(data.clips) || !data.clips.every(validClip)) throw new Error("评测目录格式不符合约定。");
   for (const key of Object.keys(data.cohorts)) {
     const cohort = data.cohorts[key];
     if (!record(cohort) || typeof cohort.label !== "string" || ![cohort.total, cohort.correct, cohort.failed].every(Number.isInteger)
       || !(cohort.accuracy === null || finite(cohort.accuracy)) || !Array.isArray(cohort.behaviors)
       || !cohort.behaviors.every((item) => record(item) && typeof item.behavior === "string" && typeof item.label === "string"
-        && [item.total, item.correct, item.failed].every(Number.isInteger) && (item.accuracy === null || finite(item.accuracy)) && record(item.error_counts))) throw new Error("数据集统计格式不符合约定。");
+        && [item.total, item.correct, item.failed].every(Number.isInteger) && (item.accuracy === null || finite(item.accuracy)) && record(item.error_counts)
+        && (item.error_breakdown === undefined || (Array.isArray(item.error_breakdown)
+          && item.error_breakdown.every((b) => record(b) && typeof b.filter_key === "string" && typeof b.label === "string" && Number.isInteger(b.count)))))) {
+      throw new Error("数据集统计格式不符合约定。");
+    }
   }
   return data;
 }
@@ -105,6 +113,9 @@ async function loadCatalogue() {
     if (catalogue.default_cohort && catalogue.cohorts[catalogue.default_cohort]) state.cohort = catalogue.default_cohort;
     else if (!catalogue.cohorts[state.cohort]) state.cohort = Object.keys(catalogue.cohorts)[0] || "B";
     cohortSelect.value = state.cohort;
+    if (catalogue.default_behavior && catalogue.cohorts[state.cohort]?.behaviors?.some((item) => item.behavior === catalogue.default_behavior)) {
+      state.behavior = catalogue.default_behavior;
+    }
     if (catalogue.default_status) { state.status = catalogue.default_status; $("status-filter").value = state.status; }
     $("source-warning").hidden = catalogue.source_code_matches;
     $("source-warning").textContent = catalogue.source_code_matches ? "" : "当前源码与评测时的源码不一致。本页准确率属于保存的评测记录，不能视为当前源码的验证结果。";
@@ -146,6 +157,15 @@ function renderCohort() {
       ? `准确 ${percent(item.full_accuracy)} · P ${percent(item.full_precision)} · R ${percent(item.full_recall)}`
       : `${item.correct}/${item.total} 正确 · ${percent(item.accuracy)}`;
     button.append(row, node("span", statText, "behavior-stat"));
+    if (Array.isArray(item.error_breakdown) && item.error_breakdown.length) {
+      const compact = item.error_breakdown
+        .map((entry) => {
+          const shortName = entry.predicted_label || entry.label.replace(/（.*?）/g, "");
+          return `${shortName} ${entry.count}`;
+        })
+        .join(" · ");
+      button.append(node("span", `错判分布：${compact}`, "behavior-breakdown"));
+    }
     button.addEventListener("click", () => { state.behavior = item.behavior; state.status = state.catalogue.default_status || "failed"; state.reason = "all"; state.query = ""; $("status-filter").value = state.status; $("search").value = ""; renderCohort(); });
     navigation.append(button);
   }
@@ -153,12 +173,61 @@ function renderCohort() {
   $("current-behavior").textContent = current ? `${current.label} · ${current.behavior}` : "暂无行为记录";
   $("behavior-summary").textContent = current
     ? (current.full_total !== undefined
-      ? `全集 ${current.full_total} 段（P=${percent(current.full_precision)}, R=${percent(current.full_recall)}）· 本行为精选 ${current.total} 个实例（${current.correct} 对 / ${current.failed} 错）`
+      ? `全集 ${current.full_total} 段（R=${percent(current.full_recall)}, P=${percent(current.full_precision)}）· 展示错误样本 ${current.failed} 个（${current.correct} 对 / ${current.failed} 错）`
       : `${current.total} 个样本 · ${current.correct} 个正确 · ${current.failed} 个错误`)
     : "数据集中没有行为分类。";
   $("behavior-accuracy").textContent = percent(current?.full_accuracy ?? current?.accuracy);
   renderReasons();
+  renderBreakdown(current);
   renderList();
+}
+
+function renderBreakdown(current) {
+  const container = $("error-breakdown");
+  container.replaceChildren();
+  const entries = Array.isArray(current?.error_breakdown) ? current.error_breakdown : [];
+  if (!entries.length) {
+    container.hidden = true;
+    return;
+  }
+  container.hidden = false;
+  container.append(node("p", `错误识别具体分布（共 ${current.failed} 例，点击可直接按具体行为筛选）：`, "breakdown-heading"));
+  const chips = node("div", undefined, "breakdown-chips");
+  const addChip = (label, filterKey, extraClass = "") => {
+    const btn = node("button", label, `breakdown-chip${extraClass}`);
+    btn.type = "button";
+    btn.dataset.filterKey = filterKey;
+    const isActive = state.status !== "passed" && state.reason === filterKey;
+    btn.classList.toggle("active", isActive);
+    btn.setAttribute("aria-pressed", String(isActive));
+    btn.addEventListener("click", () => {
+      if (state.status === "passed") {
+        state.status = "failed";
+        $("status-filter").value = "failed";
+        renderReasons();
+      }
+      state.reason = filterKey;
+      $("reason-filter").value = filterKey;
+      syncBreakdownChips();
+      renderList();
+    });
+    chips.append(btn);
+  };
+  addChip(`全部错误 · ${current.failed}`, "all");
+  for (const entry of entries) {
+    const extraClass = entry.reason_code === "not_detected" || entry.reason_code === "other_ids" ? " missed" : "";
+    addChip(`${entry.label} · ${entry.count}`, entry.filter_key, extraClass);
+  }
+  container.append(chips);
+}
+
+function syncBreakdownChips() {
+  const chips = $("error-breakdown")?.querySelectorAll(".breakdown-chip") || [];
+  for (const btn of chips) {
+    const active = state.status !== "passed" && state.reason === btn.dataset.filterKey;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  }
 }
 
 function renderReasons() {
@@ -168,22 +237,25 @@ function renderReasons() {
   const counts = new Map();
   for (const row of behaviorRows()) {
     if (state.status === "failed" && row.correct || state.status === "passed" && !row.correct) continue;
-    const item = counts.get(row.reason_code) || { count: 0, label: row.reason_label };
-    item.count += 1; counts.set(row.reason_code, item);
+    const key = row.reason_filter_key || row.reason_code;
+    const item = counts.get(key) || { count: 0, label: row.reason_label };
+    item.count += 1; counts.set(key, item);
   }
-  for (const [code, item] of counts) {
-    const option = node("option", `${item.label || reasons[code] || code} · ${item.count}`);
-    option.value = code; select.append(option);
+  const sortedEntries = [...counts.entries()].sort((a, b) => b[1].count - a[1].count || a[1].label.localeCompare(b[1].label, "zh-CN"));
+  for (const [key, item] of sortedEntries) {
+    const option = node("option", `${item.label || reasons[key] || key} · ${item.count}`);
+    option.value = key; select.append(option);
   }
   if (!counts.has(state.reason)) state.reason = "all";
   select.value = state.reason;
 }
 
 function renderList() {
+  syncBreakdownChips();
   const query = state.query.trim().toLowerCase();
   state.rows = behaviorRows().filter((clip) => (state.status === "all" || (state.status === "passed") === clip.correct)
-    && (state.reason === "all" || clip.reason_code === state.reason)
-    && (!query || `${clip.clip_id} ${clip.id} ${clip.target_ids.map((id) => `id ${id}`).join(" ")}`.toLowerCase().includes(query)));
+    && (state.reason === "all" || (clip.reason_filter_key || clip.reason_code) === state.reason)
+    && (!query || `${clip.clip_id} ${clip.id} ${clip.reason_label} ${clip.predicted_behavior || ""} ${clip.predicted_label || ""} ${clip.target_ids.map((id) => `id ${id}`).join(" ")}`.toLowerCase().includes(query)));
   $("result-count").textContent = `${state.rows.length} 个`;
   const list = $("sample-list"); list.replaceChildren();
   $("list-empty").hidden = state.rows.length > 0;

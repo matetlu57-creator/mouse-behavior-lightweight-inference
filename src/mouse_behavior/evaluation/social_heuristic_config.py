@@ -224,6 +224,7 @@ class SocialHeuristicConfig:
     together_contact_tight_tail_cm: float = 2.5
     together_contact_tight_min_duration_s: float = 0.50
     together_contact_tight_min_fraction: float = 0.50
+    allow_together_contact_cooccurrence: bool = False
 
     def contact_minimum_s(self, kind: str) -> float:
         if kind not in ("head", "tail"):
@@ -286,6 +287,8 @@ class SocialHeuristicConfig:
             raise ValueError("chasing_require_prior_proximity must be bool")
         if not isinstance(self.together_contact_tight_arbitration, bool):
             raise ValueError("together_contact_tight_arbitration must be bool")
+        if not isinstance(self.allow_together_contact_cooccurrence, bool):
+            raise ValueError("allow_together_contact_cooccurrence must be bool")
         positive_fields = (
             "attack_min_duration_s", "dist_attack_max_cm",
             "attack_contact_surface_max_gap_cm", "attack_contact_max_footprint_body_lengths",
@@ -482,5 +485,6 @@ UNIFIED_SOCIAL_HEURISTIC_CONFIG = SocialHeuristicConfig(
     together_wide_max_speed_cm_s=5.5,
     together_wide_min_body_gap_cm=1.8,
     together_wide_min_endpoint_gap_cm=1.2,
+    allow_together_contact_cooccurrence=True,
 )
 

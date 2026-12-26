@@ -2,6 +2,13 @@
 
 新规则核心消费统一后的厘米轨迹。尺度政策（2026-10-05 起，默认 `scale.mode: body_length`）：每个视频在分析时以自身鼻头到尾基像素长度的中位数（经鲁棒参考剔除姿态坏轨）调用统一实测体长 10.7 cm（唯一权威记录 configs/scale/rig_a.json 的 subject_metrics；config 键仅作兜底）换算 cm_per_pixel，其后所有距离/速度分析消费该逐视频尺度；`scale.mode: calibration` 保留为 rig 级固定尺度/homography 手动覆盖（1 m x 1 m 内径场地标定是 10.7 cm 的测量来源，实测与逐视频尺度在该 rig 上偏差 <1%）。鼠宽优先用可靠帧的左右髋距离中位数估计，缺失时回退耳距，均缺失时使用标定平均髋宽 4.1467 cm；扎堆距离按体宽比表示。所有 ID 都是视觉 track ID；规则不从坐标、颜色、亮度或行为推断 RFID/生物学身份。
 
+## 2026-12-21 Together ↔ 鼻头/鼻尾接触并发双标签规则
+
+- **并发范围**：在 `UNIFIED_SOCIAL_HEURISTIC_CONFIG`（`allow_together_contact_cooccurrence=True`）及 L2 层级组装/裁剪/复核链路中，解除 `Together`（一起）与 `{Snout-head_contact, Snout-rear_contact}`（鼻头接触/鼻尾接触）在**同一对鼠同一帧**上的互斥，允许同时输出并双向关联。`DEFAULT_SOCIAL_HEURISTIC_CONFIG` 与 `OPTIMIZED_SOCIAL_HEURISTIC_CONFIG` 保持 `allow_together_contact_cooccurrence=False` 以冻结历史回归口径。
+- **接触门槛与互斥底线**：在 `Together` 激活帧上，鼻头/鼻尾接触仍须满足紧接触阈值（`together_contact_tight_*`），以防非贴合的平行共处误报接触。**鼻头接触与鼻尾接触彼此严格互斥且永不互认**；`Attack`、`Chasing`、`Approach` 仍与所有其他 L2 行为严格互斥。
+- **双向区分字段**：`Together` 区分 `together_only`（纯共处·无接触）、`together_with_nose_head_contact`（一起+鼻头接触）、`together_with_nose_tail_contact`（一起+鼻尾接触）及 `together_with_both_contacts`；鼻头/鼻尾接触分别区分 `*_only`（纯接触·非一起）与 `*_with_together`（接触+一起），同步写出 `dual_labels`、`dual_label_display`、`dual_label_display_zh`、`cooccurring_event_ids` 与 `cooccurring_*_frame_intervals`。
+- **Top-1 评估口径不变**：`blind_top1.py` 与 `reconciled_evaluation.py` 中的 `dual_label_credit_enabled=False` 保持不变，主评估仍只报告严格联合 Top-1。
+
 ## 2026-10-06 v7 接近起点修正
 
 接近自动候选必须在**实际导出的第一帧**满足鼻头到对方关键点最近距离 ≥6.6875 cm，不能用前 0.3 s 窗口中较远的历史帧替代。运动种子稍晚出现时，只能向前恢复最多 0.3 s 的连续有效、运动中、无接触且距离单调接近的真实帧；不能跨过停顿、离开或缺失证据。不能恢复合格起点则保留原片供人工裁剪。截止仍用鼻头到对方身体凸包表面 3.5±0.5 cm，起点和截止是不同距离口径。

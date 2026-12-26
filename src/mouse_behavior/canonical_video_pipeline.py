@@ -25,7 +25,7 @@ import cv2
 import numpy as np
 
 from mouse_behavior.behavior.hierarchy_assembler import assemble_hierarchical_output
-from mouse_behavior.behavior.hierarchy_schema import behavior_layer
+from mouse_behavior.behavior.hierarchy_schema import behavior_layer, classify_social_dual_state
 from mouse_behavior.behavior.individual_rules import DEFAULT_INDIVIDUAL_CONFIG, individual_rule_masks
 from mouse_behavior.behavior.duration_policy import qualify_event_duration
 from mouse_behavior.behavior.event_boundaries import EventBoundary
@@ -590,6 +590,9 @@ def infer_window_events(rows: list[dict], fps: float, scale: dict, params, *,
             ids = [features.track_ids[left], features.track_ids[right]]
             observed = features.valid[:, left] & features.valid[:, right]
             mask = np.asarray(social[name][:, edge], bool)
+            head_mask = np.asarray(social["head_contact"][:, edge], bool)
+            tail_mask = np.asarray(social["tail_contact"][:, edge], bool)
+            together_mask = np.asarray(social["together"][:, edge], bool)
             if (
                 name in {"approach", "chasing", "attack", "head_contact", "tail_contact"}
                 and (name + "_actor") in roles
@@ -598,6 +601,18 @@ def infer_window_events(rows: list[dict], fps: float, scale: dict, params, *,
                 actor = np.asarray(roles[name + "_actor"][:, edge], dtype=int)
                 target = np.asarray(roles[name + "_target"][:, edge], dtype=int)
                 directed = _directed_events(mask, actor, target, ids, canonical, observed, fps=fps)
+                if name in {"head_contact", "tail_contact"}:
+                    for ev in directed:
+                        s_ev, e_ev = int(ev["start_frame"]), int(ev["end_frame"])
+                        span = (np.arange(len(mask)) >= s_ev) & (np.arange(len(mask)) < e_ev)
+                        co_tog_ivs = _runs(together_mask & mask & span)
+                        dual_info = classify_social_dual_state(
+                            canonical, ["together"] if co_tog_ivs else []
+                        )
+                        if dual_info is not None:
+                            ev.update(dual_info)
+                        ev["cooccurring_together_frame_intervals"] = co_tog_ivs
+                        ev["cooccurring_frame_intervals"] = co_tog_ivs
                 result.extend(directed)
             else:
                 interaction = together_contact_evidence(features, edge) if name == "together" else None
@@ -605,15 +620,41 @@ def infer_window_events(rows: list[dict], fps: float, scale: dict, params, *,
                     event = _evidence(_event(canonical, ids, start, end), observed)
                     if interaction is not None:
                         contact, known = interaction
+                        span = (np.arange(len(mask)) >= start) & (np.arange(len(mask)) < end)
+                        co_head_ivs = _runs(head_mask & mask & span)
+                        co_tail_ivs = _runs(tail_mask & mask & span)
+                        co_union_ivs = _runs((head_mask | tail_mask) & mask & span)
+                        co_list = [
+                            beh
+                            for beh, ivs in (
+                                ("nose_head_contact", co_head_ivs),
+                                ("nose_tail_contact", co_tail_ivs),
+                            )
+                            if ivs
+                        ]
+                        dual_info = classify_social_dual_state("together", co_list)
+                        if dual_info is not None:
+                            event.update(dual_info)
+                        event["cooccurring_head_contact_frame_intervals"] = co_head_ivs
+                        event["cooccurring_tail_contact_frame_intervals"] = co_tail_ivs
+                        event["cooccurring_frame_intervals"] = co_union_ivs
                         event.update(
                             interaction_status=("contact_geometry_present" if contact[start:end].any()
                                                 else "no_contact_geometry_observed" if known[start:end].all()
                                                 else "contact_geometry_unknown"),
-                            contact_geometry_frame_intervals=_runs(contact & mask &
-                                (np.arange(len(mask)) >= start) & (np.arange(len(mask)) < end)),
-                            contact_geometry_known_frame_intervals=_runs(known & mask &
-                                (np.arange(len(mask)) >= start) & (np.arange(len(mask)) < end)),
+                            contact_geometry_frame_intervals=_runs(contact & mask & span),
+                            contact_geometry_known_frame_intervals=_runs(known & mask & span),
                             interaction_semantics="endpoint proximity evidence; physical interaction requires review")
+                    elif name in {"head_contact", "tail_contact"}:
+                        span = (np.arange(len(mask)) >= start) & (np.arange(len(mask)) < end)
+                        co_tog_ivs = _runs(together_mask & mask & span)
+                        dual_info = classify_social_dual_state(
+                            canonical, ["together"] if co_tog_ivs else []
+                        )
+                        if dual_info is not None:
+                            event.update(dual_info)
+                        event["cooccurring_together_frame_intervals"] = co_tog_ivs
+                        event["cooccurring_frame_intervals"] = co_tog_ivs
                     result.append(event)
     collective_candidates = () if skip_collective_group else group_rule_candidates(features, params, ())
     candidates = (*collective_candidates, *isolation_candidates(features, params,
@@ -981,6 +1022,7 @@ def infer_video_events(store: TrackStore, binding: dict, scale: dict, params, *,
             enforce_single_group_per_frame=True,
             enforce_social_exclusivity=True,
             enforce_isolation_consistency=True,
+            allow_together_contact_cooccurrence=True,
         )
         arbitrated_canonical = [
             ev for ev in hier_out.flatten_to_events_json()
@@ -994,6 +1036,7 @@ def infer_video_events(store: TrackStore, binding: dict, scale: dict, params, *,
                 enforce_single_group_per_frame=True,
                 enforce_social_exclusivity=True,
                 enforce_isolation_consistency=True,
+                allow_together_contact_cooccurrence=True,
             )
             arbitrated_canonical = hier_out.flatten_to_events_json()
         merged = sorted(
@@ -1262,6 +1305,7 @@ def run_pipeline(video: Path, cache: Path | None, output: Path, config: Path, *,
             enforce_single_group_per_frame=True,
             enforce_social_exclusivity=True,
             enforce_isolation_consistency=True,
+            allow_together_contact_cooccurrence=True,
         )
         _write_json(output / "hierarchical_events.json", hier_export.to_dict())
         rows = []

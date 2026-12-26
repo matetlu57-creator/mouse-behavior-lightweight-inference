@@ -823,3 +823,371 @@ def test_manual_collection_crop_range_streaming_batch_delete_and_corrupt_manifes
     )
     assert status == 409 and err_del["corrupt_store"] is True
     assert manifest_path.read_bytes() == corrupt_manifest
+
+
+@pytest.mark.skipif(not is_ffmpeg_available(), reason="imageio-ffmpeg / ffmpeg not available")
+def test_multisession_manifest_rfid_review_behavior_edit_and_sam2_crop(tmp_path: Path) -> None:
+    """Verify multi-session manifest fast-path, RFID animal_id preservation, SAM2 empty keypoints, and behavior/ID review edits."""
+    src_root = tmp_path / "batch_outputs"
+    out_dir = tmp_path / "review_workspace"
+
+    for sid, tag1, tag2 in (
+        ("session_A", "E0040150F3690001", "E0040150F3690002"),
+        ("session_B", "E0040150F3690003", "E0040150F3690004"),
+    ):
+        sdir = src_root / sid
+        cdir = sdir / "clips" / "Chasing" / f"{sid}_chase_001"
+        cdir.mkdir(parents=True)
+        n_frames = 24
+        fps = 30.0
+        _write_synthetic_h264_mp4(cdir / "clip.mp4", num_frames=n_frames, width=320, height=240, fps=fps)
+        tracks_data = []
+        for f in range(n_frames):
+            # Mix 7-keypoint YOLO frames (even) and bbox-only SAM2 frames with keypoints=[] (odd)
+            dets = []
+            for tid, aid, x0 in ((1, tag1, 40 + f * 3), (2, tag2, 120 + f * 3)):
+                det: dict[str, Any] = {
+                    "track_id": tid,
+                    "animal_id": aid,
+                    "identity_source": "ntrack_sam_rfid",
+                    "box": [float(x0), 60.0, float(x0 + 40), 100.0],
+                    "keypoints": []
+                    if f % 2 == 1
+                    else [[float(x0 + 20), 80.0, 0.9] for _ in range(7)],
+                    "box_source": "sam2_mice" if f % 2 == 1 else "yolo",
+                }
+                dets.append(det)
+            tracks_data.append({"frame": f, "time": round(f / fps, 6), "detections": dets})
+        (cdir / "tracks.json").write_text(json.dumps(tracks_data), encoding="utf-8")
+        (cdir / "annotation.json").write_text(
+            json.dumps(
+                {
+                    "behavior": "Chasing",
+                    "canonical_behavior": "chase",
+                    "mouse_ids": [1, 2],
+                    "animal_ids": [tag1, tag2],
+                    "participants": [
+                        {"role_key": "chasing", "role_name": "Chasing", "track_ids": [1]},
+                        {"role_key": "chased", "role_name": "Chased", "track_ids": [2]},
+                    ],
+                    "frame_range": {"start": 0, "end": n_frames - 1},
+                    "time_range": {"start": 0.0, "end": n_frames / fps},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (cdir / "metadata.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "clip": {"filename": "clip.mp4", "fps": fps, "width": 320, "height": 240, "frame_count": n_frames},
+                    "tracks": {"frame_origin": 0, "time_origin": 0.0, "coordinate_system": "clip_pixels", "identity_semantics": "ntrack_sam_rfid_animal_id"},
+                    "source": {"video_filename": f"{sid}.mp4", "start_frame": 100, "end_frame": 100 + n_frames - 1},
+                    "provenance": {"trajectory_source": "ntrack_sam_identity_tracks", "track_id_to_animal_id": {"1": tag1, "2": tag2}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (sdir / "input_binding.json").write_text(
+            json.dumps({"source_video": {"path": f"/data/{sid}.mp4", "width": 320, "height": 240, "fps": fps}}),
+            encoding="utf-8",
+        )
+        (sdir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "2.0",
+                    "clip_count": 1,
+                    "clips": [
+                        {
+                            "path": str(cdir),
+                            "event_id": f"{sid}_chase_001",
+                            "behavior": "Chasing",
+                            "canonical_behavior": "chase",
+                            "mouse_ids": [1, 2],
+                            "animal_ids": [tag1, tag2],
+                            "fps": fps,
+                            "frame_count": n_frames,
+                            "playback_frame_count": n_frames,
+                            "event_offset_in_playback_half_open": {"start": 0, "end": n_frames},
+                            "verification": {"width": 320, "height": 240, "fps": fps, "frame_count": n_frames},
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    before_src = _snapshot_tree(src_root)
+    server = create_mouse_clip_review_server(source_dir=src_root, output_dir=out_dir, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        _, _, health = _http_json(port, "GET", "/api/health")
+        token = health["session_token"]
+
+        status, _, catalog = _http_json(port, "GET", "/api/catalog")
+        assert status == 200
+        assert catalog["total_clips"] == 2
+        assert [s["name"] for s in catalog["sessions"]] == ["session_A", "session_B"]
+        clip_a = next(c for c in catalog["clips"] if c["session_name"] == "session_A")
+        assert clip_a["target_animal_ids"] == ["E0040150F3690001", "E0040150F3690002"]
+
+        status, _, detail = _http_json(port, "GET", f"/api/clip/{clip_a['clip_uid']}")
+        assert status == 200
+        assert detail["animal_id_map"] == {"1": "E0040150F3690001", "2": "E0040150F3690002"}
+        assert detail["frames"][1]["detections"][0]["keypoints"] == []
+        assert detail["frames"][1]["detections"][0]["animal_id"] == "E0040150F3690001"
+
+        # Save review with behavior modification + selected mouse IDs
+        status, _, saved = _http_json(
+            port,
+            "POST",
+            "/api/reviews",
+            payload={
+                "clip_uid": clip_a["clip_uid"],
+                "status": "pass",
+                "tags": ["类别错误"],
+                "note": "actually attack",
+                "crop_range": [2, 18],
+                "corrected_behavior": "Attack",
+                "corrected_mouse_ids": [2, 1],
+            },
+            token=token,
+        )
+        assert status == 200
+        assert saved["review"]["corrected_behavior"] == "Attack"
+        assert saved["review"]["corrected_mouse_ids"] == [1, 2]
+        assert saved["review"]["corrected_animal_ids"] == ["E0040150F3690001", "E0040150F3690002"]
+
+        status, _, raw_csv = _http_request(port, "GET", "/api/reviews/export?format=csv")
+        assert status == 200
+        csv_text = raw_csv.decode("utf-8-sig")
+        assert "session_A" in csv_text and "Attack" in csv_text and "E0040150F3690001" in csv_text
+
+        # Trim & export with modified behavior and RFID preservation on SAM2 frames
+        status, _, collected = _http_json(
+            port,
+            "POST",
+            "/api/collect",
+            payload={
+                "clip_uid": clip_a["clip_uid"],
+                "behavior": "Attack",
+                "mouse_ids": [1, 2],
+                "participants": [
+                    {"role_key": "attacker", "role_name": "Attacker", "track_ids": [1]},
+                    {"role_key": "attacked", "role_name": "Attacked", "track_ids": [2]},
+                ],
+                "start_frame": 2,
+                "end_frame": 18,
+                "padding_frames": 2,
+                "include_overlay": True,
+            },
+            token=token,
+        )
+        assert status == 200
+        export_dir = Path(collected["collection"]["output_dir"])
+        ann_out = json.loads((export_dir / "annotation.json").read_text(encoding="utf-8"))
+        meta_out = json.loads((export_dir / "metadata.json").read_text(encoding="utf-8"))
+        tracks_out = json.loads((export_dir / "tracks.json").read_text(encoding="utf-8"))
+        assert ann_out["behavior"] == "Attack"
+        assert ann_out["animal_ids"] == ["E0040150F3690001", "E0040150F3690002"]
+        assert ann_out["actor_animal_id"] == "E0040150F3690001"
+        assert ann_out["target_animal_id"] == "E0040150F3690002"
+        assert meta_out["source"]["clip"]["start_frame"] == 100
+        assert meta_out["provenance"]["trajectory_source"] == "ntrack_sam_identity_tracks"
+        assert len(tracks_out) == 20
+        assert tracks_out[1]["detections"][0]["animal_id"] == "E0040150F3690001"
+        assert _snapshot_tree(src_root) == before_src
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_single_root_curated_clips_tree_and_source_session(tmp_path: Path) -> None:
+    src_root = tmp_path / "curated_src"
+    out_root = tmp_path / "curated_ws"
+
+    c1 = src_root / "clips" / "Dispersal" / "disp_0001"
+    c2 = src_root / "clips" / "Huddling" / "huddle_0002"
+    c1.mkdir(parents=True, exist_ok=True)
+    c2.mkdir(parents=True, exist_ok=True)
+    _write_synthetic_h264_mp4(c1 / "clip.mp4", num_frames=10, width=320, height=240, fps=30.0)
+    _write_synthetic_h264_mp4(c2 / "clip.mp4", num_frames=10, width=320, height=240, fps=30.0)
+    for cdir, beh, sess, mid, aid in (
+        (c1, "Dispersal", "session_A", 3, "RFID_3"),
+        (c2, "Huddling", "session_B", 5, "RFID_5"),
+    ):
+        (cdir / "annotation.json").write_text(
+            json.dumps(
+                {
+                    "behavior": beh,
+                    "mouse_ids": [mid],
+                    "animal_ids": [aid],
+                    "source_session": sess,
+                    "confidence": "human_verified",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (cdir / "metadata.json").write_text(
+            json.dumps({"clip": {"fps": 30.0, "width": 320, "height": 240, "frame_count": 10}}),
+            encoding="utf-8",
+        )
+        (cdir / "tracks.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "frame": 0,
+                        "time": 0.0,
+                        "detections": [
+                            {"track_id": mid, "animal_id": aid, "box": [10.0, 10.0, 50.0, 50.0], "keypoints": []}
+                        ],
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+
+    store = MouseClipReviewStore(source_dir=src_root, output_dir=out_root)
+    catalog = store.get_catalog(force_rescan=True)
+    assert catalog["total_clips"] == 2
+    assert catalog["sessions"] == [{"name": "session_A", "count": 1}, {"name": "session_B", "count": 1}]
+    assert {c["behavior"] for c in catalog["clips"]} == {"Dispersal", "Huddling"}
+    detail = store.get_clip_detail(catalog["clips"][0]["clip_uid"])
+    assert detail["animal_id_map"] in ({"3": "RFID_3"}, {"5": "RFID_5"})
+
+
+def test_behaviors_filter_excludes_other_folders_and_exposes_health(
+    synthetic_dataset: tuple[Path, Path, str, str],
+) -> None:
+    source_dir, output_dir, approach_uid, _group_uid = synthetic_dataset
+    server = create_mouse_clip_review_server(
+        source_dir,
+        output_dir,
+        host="127.0.0.1",
+        port=0,
+        behaviors=["Approach"],
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, _, health = _http_json(server.server_port, "GET", "/api/health")
+        assert status == 200
+        assert health["allowed_behaviors"] == ["approach"]
+
+        status, _, catalog = _http_json(server.server_port, "GET", "/api/catalog")
+        assert status == 200
+        assert catalog["total_clips"] == 1
+        assert [b["name"] for b in catalog["behaviors"]] == ["Approach"]
+        assert [c["clip_uid"] for c in catalog["clips"]] == [approach_uid]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_clip_uids_whitelist_filters_catalog_and_preserves_other_reviews(
+    synthetic_dataset: tuple[Path, Path, str, str],
+) -> None:
+    source_dir, output_dir, approach_uid, group_uid = synthetic_dataset
+    # Pre-seed an existing review for group_uid that must remain untouched when filtering to approach_uid
+    full_store = MouseClipReviewStore(source_dir=source_dir, output_dir=output_dir)
+    full_store.save_review({"clip_uid": group_uid, "status": "pass"})
+
+    filtered_store = MouseClipReviewStore(
+        source_dir=source_dir,
+        output_dir=output_dir,
+        clip_uids=[approach_uid],
+    )
+    catalog = filtered_store.get_catalog(force_rescan=True)
+    assert catalog["total_clips"] == 1
+    assert [c["clip_uid"] for c in catalog["clips"]] == [approach_uid]
+
+    filtered_store.save_review(
+        {"clip_uid": approach_uid, "status": "pass", "corrected_behavior": "Static"}
+    )
+    saved = filtered_store.load_reviews()["reviews"]
+    assert set(saved.keys()) == {approach_uid, group_uid}
+    assert saved[group_uid]["status"] == "pass"
+    assert saved[approach_uid]["corrected_behavior"] == "Static"
+
+
+def test_together_contact_dual_label_review_api_csv_and_ui_markers(
+    tmp_path: Path,
+) -> None:
+    import csv as _csv
+    import io as _io
+
+    source_dir = tmp_path / "src_dual"
+    output_dir = tmp_path / "out_dual"
+    cdir = source_dir / "Together" / "tog_001"
+    cdir.mkdir(parents=True)
+    fps, fc, w, h = 10.0, 20, 160, 120
+    writer = cv2.VideoWriter(str(cdir / "clip.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    assert writer.isOpened()
+    for i in range(fc):
+        writer.write(np.full((h, w, 3), i * 8, dtype=np.uint8))
+    writer.release()
+    (cdir / "annotation.json").write_text(
+        json.dumps(
+            {
+                "behavior": "Together",
+                "mouse_ids": [1, 2],
+                "frame_range": {"start": 0, "end": fc - 1},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (cdir / "metadata.json").write_text(
+        json.dumps({"clip": {"fps": fps, "frame_count": fc, "width": w, "height": h}}),
+        encoding="utf-8",
+    )
+    (cdir / "tracks.json").write_text(
+        json.dumps([{"frame": i, "time": i / fps, "detections": []} for i in range(fc)]),
+        encoding="utf-8",
+    )
+
+    store = MouseClipReviewStore(source_dir=source_dir, output_dir=output_dir, allow_in_place=True)
+    cat = store.get_catalog()
+    uid = cat["clips"][0]["clip_uid"]
+    assert cat["clips"][0]["social_dual_state"] == "together_only"
+
+    # Reject disallowed co-occurring pair (head + tail contact)
+    with pytest.raises(ValueError, match="disallowed"):
+        store.save_review(
+            {
+                "clip_uid": uid,
+                "status": "pass",
+                "corrected_behavior": "Snout-head_contact",
+                "cooccurring_behaviors": ["Snout-rear_contact"],
+            }
+        )
+
+    # Save valid dual label and verify in-place annotation writeback + CSV columns
+    res = store.save_review(
+        {
+            "clip_uid": uid,
+            "status": "pass",
+            "cooccurring_behaviors": ["Snout-head_contact"],
+        }
+    )
+    assert res["review"]["social_dual_state"] == "together_with_nose_head_contact"
+    assert res["review"]["cooccurring_behaviors"] == ["Snout-head_contact"]
+    ann_after = json.loads((cdir / "annotation.json").read_text(encoding="utf-8"))
+    assert ann_after["social_dual_state"] == "together_with_nose_head_contact"
+    assert ann_after["dual_labels"] == ["Together", "Snout-head_contact"]
+    assert ann_after["dual_label_source"] == "human_review"
+
+    csv_text = store.export_reviews_csv().decode("utf-8-sig")
+    rows = list(_csv.DictReader(_io.StringIO(csv_text)))
+    assert rows[0]["social_dual_state"] == "together_with_nose_head_contact"
+    assert rows[0]["cooccurring_behaviors"] == "Snout-head_contact"
+
+    # Verify static frontend markers for dual-label controls exist
+    assets = Path(__file__).resolve().parents[2] / "src" / "mouse_behavior" / "visualization" / "clip_review_assets"
+    html = (assets / "index.html").read_text(encoding="utf-8")
+    js = (assets / "app.js").read_text(encoding="utf-8")
+    assert "review-dual-label-section" in html
+    assert "collect-dual-label-section" in html
+    assert "renderDualLabelPicker" in js

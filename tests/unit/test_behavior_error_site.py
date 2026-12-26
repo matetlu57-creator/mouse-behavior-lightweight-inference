@@ -273,3 +273,177 @@ def test_build_bc_error_showcase_caps_per_behavior_and_diversifies(monkeypatch):
     assert any(c["failure_category"] == "ok" for c in picked)
     preds = {c["primary_predicted_behavior"] for c in picked if c["failure_category"] == "misclassified"}
     assert {"Grooming", "Static", "Locomotion"}.issubset(preds)
+
+
+def test_primary_reason_and_catalogue_error_breakdown_show_concrete_behaviors(tmp_path):
+    row = clip_row(
+        tmp_path,
+        behavior="Snout-head_contact",
+        primary_predicted_behavior="Together",
+        failure_category="misclassified",
+    )
+    reason = primary_reason(row)
+    assert reason["reason_code"] == "other_behavior"
+    assert reason["reason_label"] == "误识别为：共处 (Together)"
+    assert reason["reason_filter_key"] == "misclassified:Together"
+    assert reason["predicted_behavior"] == "Together"
+    assert reason["predicted_label"] == "共处"
+    assert "其他行为" not in reason["reason_label"]
+
+    tog_rows = [
+        clip_row(
+            tmp_path,
+            record_key="C:Together:t1",
+            dataset="C",
+            behavior="Together",
+            clip_id="t1",
+            primary_correct=False,
+            primary_predicted_behavior="Snout-rear_contact",
+            failure_category="misclassified",
+        ),
+        clip_row(
+            tmp_path,
+            record_key="C:Together:t2",
+            dataset="C",
+            behavior="Together",
+            clip_id="t2",
+            primary_correct=False,
+            primary_predicted_behavior="Snout-rear_contact",
+            failure_category="misclassified",
+        ),
+        clip_row(
+            tmp_path,
+            record_key="C:Together:t3",
+            dataset="C",
+            behavior="Together",
+            clip_id="t3",
+            primary_correct=False,
+            primary_predicted_behavior="Attack",
+            failure_category="misclassified",
+        ),
+        clip_row(
+            tmp_path,
+            record_key="C:Together:t4",
+            dataset="C",
+            behavior="Together",
+            clip_id="t4",
+            primary_correct=False,
+            primary_predicted_behavior=None,
+            failure_category="missed",
+            true_target_coverage=0.0,
+        ),
+        clip_row(
+            tmp_path,
+            record_key="C:Dispersal:d1",
+            dataset="C",
+            behavior="Dispersal",
+            clip_id="d1",
+            target_mouse_ids=[1, 2, 3],
+            primary_correct=False,
+            primary_predicted_behavior=None,
+            failure_category="other_ids",
+            hier_layer_blind_top1_target_ids=[1, 2, 4],
+        ),
+    ]
+    report_path = tmp_path / "custom_report.json"
+    report_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "reconciled_behavior_evaluation_v1",
+                "cohort_labels": {"C": "验证集"},
+                "default_cohort": "C",
+                "default_status": "failed",
+                "default_behavior": "Together",
+                "clips": tog_rows,
+            }
+        ),
+        encoding="utf-8",
+    )
+    catalogue = ReviewStore(report_path).load()
+    assert catalogue["default_cohort"] == "C"
+    assert catalogue["default_behavior"] == "Together"
+    assert set(catalogue["cohorts"]) == {"C"}
+    tog_entry = next(b for b in catalogue["cohorts"]["C"]["behaviors"] if b["behavior"] == "Together")
+    assert [(e["predicted_behavior"], e["count"]) for e in tog_entry["error_breakdown"]] == [
+        ("Snout-rear_contact", 2),
+        ("Attack", 1),
+        (None, 1),
+    ]
+    disp_entry = next(b for b in catalogue["cohorts"]["C"]["behaviors"] if b["behavior"] == "Dispersal")
+    assert disp_entry["error_breakdown"][0]["reason_code"] == "other_ids"
+    assert disp_entry["error_breakdown"][0]["count"] == 1
+
+
+def test_build_heldout_confusion_review_covers_together_static_and_group_errors(tmp_path):
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "build_heldout_confusion_review.py"
+    spec = importlib.util.spec_from_file_location("build_heldout_confusion_review", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    raw_clips = [
+        clip_row(
+            tmp_path,
+            record_key="H:Together:t1",
+            dataset="H",
+            behavior="Together",
+            layer="social",
+            clip_id="t1",
+            primary_correct=False,
+            primary_predicted_behavior="Snout-head_contact",
+            hier_entity_exact_behavior="Snout-head_contact",
+            hier_entity_exact_correct=False,
+        ),
+        clip_row(
+            tmp_path,
+            record_key="H:Together:t_ok",
+            dataset="H",
+            behavior="Together",
+            layer="social",
+            clip_id="t_ok",
+            primary_correct=True,
+            primary_predicted_behavior="Together",
+            hier_entity_exact_behavior="Together",
+            hier_entity_exact_correct=True,
+        ),
+        clip_row(
+            tmp_path,
+            record_key="H:Static:s1",
+            dataset="H",
+            behavior="Static",
+            layer="individual",
+            clip_id="s1",
+            primary_correct=True,
+            primary_predicted_behavior="Static",
+            hier_entity_exact_behavior="Rearing",
+            hier_entity_exact_correct=False,
+        ),
+        clip_row(
+            tmp_path,
+            record_key="H:Dispersal:d1",
+            dataset="H",
+            behavior="Dispersal",
+            layer="group",
+            clip_id="d1",
+            target_mouse_ids=[1, 2, 3],
+            primary_correct=True,
+            hier_entity_exact_behavior=None,
+            hier_entity_exact_correct=False,
+            hier_layer_blind_top1_behavior="Dispersal",
+            hier_layer_blind_top1_target_ids=[1, 2, 4],
+        ),
+    ]
+    src = tmp_path / "heldout.json"
+    src.write_text(json.dumps({"clips": raw_clips}), encoding="utf-8")
+    out = tmp_path / "review.json"
+    summary = module.build_confusion_review(src, out)
+    assert summary["total_clips"] == 3
+    assert summary["breakdown_by_behavior"]["Together"] == {"Snout-head_contact": 1}
+    assert summary["breakdown_by_behavior"]["Static"] == {"Rearing": 1}
+    assert summary["breakdown_by_behavior"]["Dispersal"] == {"ID不符(行为已检出)": 1}
+
+    catalogue = ReviewStore(out).load()
+    assert catalogue["default_behavior"] == "Together"
+    assert catalogue["cohorts"]["C"]["full_total"] == 4

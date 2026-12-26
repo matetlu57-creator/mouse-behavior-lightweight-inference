@@ -8,6 +8,15 @@ from typing import Any
 import cv2
 import numpy as np
 
+from mouse_behavior.behavior.hierarchy_schema import (
+    INTRA_LAYER_PRIORITY_RANK,
+    TOGETHER_CANONICAL,
+    TOGETHER_CONTACT_DUAL_BEHAVIORS,
+    are_social_behaviors_cooccurring_allowed,
+    canonicalize_hierarchy_behavior,
+    classify_social_dual_state,
+    normalize_dual_labels,
+)
 from mouse_behavior.behavior.segment_clipping_common import (
     _clip_multi_track_series,
     _detection_map,
@@ -34,6 +43,7 @@ __all__ = [
     "attach_social_roles",
     "build_social_roles",
     "refine_contact_and_together_segments",
+    "sync_together_contact_dual_labels",
 ]
 
 _DIRECTED_SOCIAL_ROLE_LABELS: dict[str, tuple[str, str, str, str]] = {
@@ -161,6 +171,93 @@ def _box_gap_cm(box_a: np.ndarray, box_b: np.ndarray, cm_per_px: float) -> float
     dx = max(0.0, max(float(box_a[0]) - float(box_b[2]), float(box_b[0]) - float(box_a[2])))
     dy = max(0.0, max(float(box_a[1]) - float(box_b[3]), float(box_b[1]) - float(box_a[3])))
     return float(np.hypot(dx, dy) * cm_per_px)
+
+
+def _merge_half_open_spans(spans: Sequence[Sequence[int]]) -> list[list[int]]:
+    cleaned = sorted((int(s), int(e)) for s, e in spans if int(e) > int(s))
+    if not cleaned:
+        return []
+    merged: list[list[int]] = [[cleaned[0][0], cleaned[0][1]]]
+    for s, e in cleaned[1:]:
+        if s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return merged
+
+
+def sync_together_contact_dual_labels(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Cross-link concurrent Together <-> nose-contact events on identical unordered 2-mouse pairs."""
+    if not events:
+        return events
+    eligible_by_pair: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    for ev in events:
+        can = canonicalize_hierarchy_behavior(
+            str(ev.get("canonical_behavior") or ev.get("behavior") or "")
+        )
+        if can not in TOGETHER_CONTACT_DUAL_BEHAVIORS:
+            continue
+        mids = sorted({int(m) for m in ev.get("mouse_ids", ()) if not isinstance(m, bool)})
+        if len(mids) != 2:
+            continue
+        eligible_by_pair.setdefault((mids[0], mids[1]), []).append(ev)
+
+    for pair_evs in eligible_by_pair.values():
+        co_ids: dict[int, list[str]] = {id(ev): [] for ev in pair_evs}
+        co_ivs: dict[int, list[list[int]]] = {id(ev): [] for ev in pair_evs}
+        co_beh_ivs: dict[int, dict[str, list[list[int]]]] = {id(ev): {} for ev in pair_evs}
+        for i in range(len(pair_evs)):
+            ea = pair_evs[i]
+            ca = canonicalize_hierarchy_behavior(str(ea.get("canonical_behavior") or ea.get("behavior") or ""))
+            sa, ea_end = int(ea["start_frame"]), int(ea["end_frame"])
+            for j in range(i + 1, len(pair_evs)):
+                eb = pair_evs[j]
+                cb = canonicalize_hierarchy_behavior(str(eb.get("canonical_behavior") or eb.get("behavior") or ""))
+                if not are_social_behaviors_cooccurring_allowed(ca, cb):
+                    continue
+                sb, eb_end = int(eb["start_frame"]), int(eb["end_frame"])
+                ov_s = max(sa, sb)
+                ov_e = min(ea_end, eb_end)
+                if ov_s >= ov_e:
+                    continue
+                eid_a = str(ea.get("event_id") or "")
+                eid_b = str(eb.get("event_id") or "")
+                if eid_b:
+                    co_ids[id(ea)].append(eid_b)
+                if eid_a:
+                    co_ids[id(eb)].append(eid_a)
+                co_ivs[id(ea)].append([ov_s, ov_e])
+                co_ivs[id(eb)].append([ov_s, ov_e])
+                co_beh_ivs[id(ea)].setdefault(cb, []).append([ov_s, ov_e])
+                co_beh_ivs[id(eb)].setdefault(ca, []).append([ov_s, ov_e])
+
+        for ev in pair_evs:
+            can = canonicalize_hierarchy_behavior(str(ev.get("canonical_behavior") or ev.get("behavior") or ""))
+            beh_map = co_beh_ivs[id(ev)]
+            if beh_map:
+                co_can = sorted(beh_map.keys(), key=lambda b: INTRA_LAYER_PRIORITY_RANK.get(b, 99))
+            elif ev.get("dual_label_source") == "human_review":
+                raw_co = ev.get("cooccurring_canonical_behaviors") or ev.get("cooccurring_behaviors") or ()
+                co_can = normalize_dual_labels(can, raw_co, strict=False)
+            else:
+                co_can = []
+            dual_info = classify_social_dual_state(can, co_can)
+            if dual_info is not None:
+                ev.update(dual_info)
+            ev["cooccurring_event_ids"] = list(dict.fromkeys(co_ids[id(ev)]))
+            ev["cooccurring_frame_intervals"] = _merge_half_open_spans(co_ivs[id(ev)])
+            if can == TOGETHER_CANONICAL:
+                ev["cooccurring_head_contact_frame_intervals"] = _merge_half_open_spans(
+                    beh_map.get("nose_head_contact", ())
+                )
+                ev["cooccurring_tail_contact_frame_intervals"] = _merge_half_open_spans(
+                    beh_map.get("nose_tail_contact", ())
+                )
+            elif can in {"nose_head_contact", "nose_tail_contact"}:
+                ev["cooccurring_together_frame_intervals"] = _merge_half_open_spans(
+                    beh_map.get(TOGETHER_CANONICAL, ())
+                )
+    return events
 
 
 def refine_contact_and_together_segments(
@@ -419,4 +516,4 @@ def refine_contact_and_together_segments(
                     attach_social_roles(cropped, canon, actor, target, supp_intervals)
                 refined.append(cropped)
 
-    return refined
+    return sync_together_contact_dual_labels(refined)

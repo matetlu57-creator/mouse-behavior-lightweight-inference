@@ -21,10 +21,13 @@ import numpy as np
 from mouse_behavior.evaluation.segment_export import _get_ffmpeg_exe, _sha256, _verify_video, _write_json
 from mouse_behavior.behavior.hierarchy_schema import (
     ALL_HIERARCHY_CANONICAL_BEHAVIORS,
+    CANONICAL_TO_DISPLAY_NAME,
     DIRECTED_ROLE_LABELS,
     LAYER_GROUP,
     LAYER_INDIVIDUAL,
     LAYER_SOCIAL,
+    TOGETHER_CONTACT_DUAL_BEHAVIORS,
+    are_social_behaviors_cooccurring_allowed,
     behavior_layer,
     canonicalize_hierarchy_behavior,
     layer_display_sort_key,
@@ -186,6 +189,42 @@ def draw_overlay(frame: np.ndarray, row: dict, events: list[dict], source_frame:
                 top_choice_by_track[track] = (sort_key, event, disp_beh)
     top_event_by_track = {track: entry[1] for track, entry in top_choice_by_track.items()}
     top_label_by_track = {track: entry[2] for track, entry in top_choice_by_track.items()}
+    cooccurring_visible_ids: set[int] = set()
+    co_partner_labels_by_obj: dict[int, list[str]] = {}
+    for track, win_ev in top_event_by_track.items():
+        win_can = canonicalize_hierarchy_behavior(
+            str(win_ev.get("canonical_behavior") or win_ev.get("behavior") or "")
+        )
+        if win_can not in TOGETHER_CONTACT_DUAL_BEHAVIORS:
+            continue
+        win_pair = tuple(sorted(event_tracks_by_obj.get(id(win_ev), ())))
+        if len(win_pair) != 2:
+            continue
+        co_names: list[str] = []
+        for other_ev in active_events:
+            if other_ev is win_ev:
+                continue
+            other_can = canonicalize_hierarchy_behavior(
+                str(other_ev.get("canonical_behavior") or other_ev.get("behavior") or "")
+            )
+            if not are_social_behaviors_cooccurring_allowed(win_can, other_can):
+                continue
+            other_pair = tuple(sorted(event_tracks_by_obj.get(id(other_ev), ())))
+            if other_pair != win_pair:
+                continue
+            cooccurring_visible_ids.add(id(other_ev))
+            other_disp = CANONICAL_TO_DISPLAY_NAME.get(other_can, other_can)
+            if other_disp not in co_names:
+                co_names.append(other_disp)
+            win_disp = CANONICAL_TO_DISPLAY_NAME.get(win_can, win_can)
+            co_partner_labels_by_obj.setdefault(id(win_ev), [])
+            if other_disp not in co_partner_labels_by_obj[id(win_ev)]:
+                co_partner_labels_by_obj[id(win_ev)].append(other_disp)
+            co_partner_labels_by_obj.setdefault(id(other_ev), [])
+            if win_disp not in co_partner_labels_by_obj[id(other_ev)]:
+                co_partner_labels_by_obj[id(other_ev)].append(win_disp)
+        if co_names:
+            top_label_by_track[track] = f"{top_label_by_track[track]}+{'+'.join(co_names)}"
     for detection in row["detections"]:
         track = int(detection["track_id"])
         animal_id = detection.get("animal_id")
@@ -223,7 +262,7 @@ def draw_overlay(frame: np.ndarray, row: dict, events: list[dict], source_frame:
             position = (max(left, 0), max(top-7, 16))
             cv2.putText(frame, label, position, cv2.FONT_HERSHEY_SIMPLEX, .55, (0, 0, 0), 4, cv2.LINE_AA)
             cv2.putText(frame, label, position, cv2.FONT_HERSHEY_SIMPLEX, .55, (0, 255, 0), 2, cv2.LINE_AA)
-    winning_event_ids = {id(ev) for ev in top_event_by_track.values()}
+    winning_event_ids = {id(ev) for ev in top_event_by_track.values()} | cooccurring_visible_ids
     visible_events = [
         event for event in active_events
         if id(event) in winning_event_ids or not event_tracks_by_obj.get(id(event))
@@ -240,8 +279,8 @@ def draw_overlay(frame: np.ndarray, row: dict, events: list[dict], source_frame:
         support = event.get("role_support_frame_intervals", [])
         a, b = measured_positions.get(actor), measured_positions.get(target)
         if (actor < 0 or target < 0 or a is None or b is None
-                or top_event_by_track.get(actor) is not event
-                or top_event_by_track.get(target) is not event
+                or (top_event_by_track.get(actor) is not event and id(event) not in cooccurring_visible_ids)
+                or (top_event_by_track.get(target) is not event and id(event) not in cooccurring_visible_ids)
                 or not any(start <= source_frame < end for start, end in support)):
             continue
         names = DIRECTED_ROLE_LABELS.get(beh_cb, ("Actor", "Target"))
@@ -286,7 +325,9 @@ def draw_overlay(frame: np.ndarray, row: dict, events: list[dict], source_frame:
         elif missing:
             relation += f" ({','.join(missing)} not detected)"
         disp_beh = str(event.get("behavior") or can_beh)
-        lines.append(f"{disp_beh} [{ids}]{relation} | {tag}")
+        co_tag_items = co_partner_labels_by_obj.get(id(event)) or list(event.get("cooccurring_behaviors") or ())
+        co_suffix = f" [+{','.join(str(x) for x in co_tag_items)}]" if co_tag_items else ""
+        lines.append(f"{disp_beh} [{ids}]{relation}{co_suffix} | {tag}")
     if len(displayed) > 8:
         lines.append(f"+ {len(displayed) - 8} further active events in annotation/events.json")
     height, width = frame.shape[:2]
@@ -417,6 +458,9 @@ def _annotation(event: dict | None, events: list[dict], count: int, fps: float, 
                        "parent_candidate_event_id", "review_queue_only", "biological_label_confirmed",
                        "review_reason", "source_static", "source_grooming", "source_rearing",
                        "source_event_ids", "source_canonical_behaviors", "process_boundary_status",
+                       "social_dual_state", "dual_labels", "dual_label_display", "dual_label_display_zh",
+                       "cooccurring_event_ids", "cooccurring_canonical_behaviors", "cooccurring_behaviors",
+                       "dual_label_source",
                        "animal_ids", "actor_animal_id", "target_animal_id", "identity_semantics"}:
             annotation[field] = copy.deepcopy(value)
     if event.get("posture_engine") == "v3_decoupled":
@@ -567,7 +611,17 @@ def _package_result(path: Path, event: dict | None, verification: dict, info: di
                 review_reason=event.get("review_reason") if event else None,
                 confidence="heuristic_candidate", requires_review=True)
     if event is not None:
-        for field in ("animal_ids", "actor_animal_id", "target_animal_id"):
+        for field in (
+            "animal_ids",
+            "actor_animal_id",
+            "target_animal_id",
+            "social_dual_state",
+            "dual_labels",
+            "dual_label_display",
+            "dual_label_display_zh",
+            "cooccurring_behaviors",
+            "cooccurring_event_ids",
+        ):
             if field in event:
                 result[field] = copy.deepcopy(event[field])
     if boundary is not None:
@@ -1092,6 +1146,7 @@ def write_manifests(output: Path, rows: list[dict]) -> None:
     fields = ["event_id", "behavior", "canonical_behavior", "path", "start_frame", "end_frame", "frame_count",
               "fps", "mouse_ids", "actor_id", "target_id", "animal_ids", "actor_animal_id", "target_animal_id",
               "participants", "sha256", "requires_review", "interaction_status", "interaction_semantics",
+              "social_dual_state", "dual_labels", "cooccurring_behaviors", "cooccurring_event_ids",
               "review_queue_only", "biological_label_confirmed", "review_reason",
               "boundary_schema_version", "coordinate_system", "source_event_half_open", "playback_crop_half_open",
               "event_offset_in_playback_half_open", "event_frame_count", "playback_frame_count",

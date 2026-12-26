@@ -132,6 +132,11 @@
             </svg>
             <input id="clip-search" type="search" placeholder="搜索 clip_id / 原视频 / track_id" autocomplete="off" aria-label="搜索片段">
           </div>
+          <div class="filter-row" id="session-filter-row" hidden>
+            <select id="session-filter" aria-label="按长片会话筛选">
+              <option value="__ALL__">全部长片会话</option>
+            </select>
+          </div>
           <div class="filter-row">
             <select id="status-filter" aria-label="按状态筛选">
               <option value="all">全部状态</option>
@@ -398,9 +403,31 @@
         </div>
 
         <div class="form-section">
+          <label class="field-label" for="review-behavior-select">修改行为类别（可选）</label>
+          <select id="review-behavior-select" aria-label="修改行为类别"></select>
+          <input id="review-behavior-custom" type="text" class="mt-8" placeholder="输入自定义行为名称" hidden aria-label="审核自定义行为名称">
+        </div>
+
+        <div id="review-dual-label-section" class="form-section dual-label-section" hidden>
+          <div class="section-label-row">
+            <h3>社交双标签区分</h3>
+            <span id="review-dual-label-badge" class="status-badge dual-label-badge"></span>
+          </div>
+          <div id="review-dual-label-chips" class="chip-grid" role="group" aria-label="审核双标签区分"></div>
+          <p class="helper-text">一起可与鼻头接触或鼻尾接触并存；鼻头接触与鼻尾接触彼此互斥，不可同时混标。</p>
+        </div>
+
+        <div class="form-section" hidden>
           <label class="checkbox-line">
-            <input id="review-attach-crop" type="checkbox">
-            <span>保存当前裁剪区间 <code id="review-crop-preview" class="mono">[0, 0)</code> 供后续批量导出</span>
+            <input id="review-attach-mice" type="checkbox" checked>
+            <span>保存当前选中鼠 ID <code id="review-mice-preview" class="mono">[]</code></span>
+          </label>
+        </div>
+
+        <div class="form-section" hidden>
+          <label class="checkbox-line">
+            <input id="review-attach-crop" type="checkbox" checked>
+            <span id="review-attach-crop-text">保存当前裁剪区间 <code id="review-crop-preview" class="mono">[0, 0)</code> 供后续批量导出</span>
           </label>
         </div>
 
@@ -437,6 +464,15 @@
           <label class="field-label" for="collect-behavior-select">采集行为类别</label>
           <select id="collect-behavior-select"></select>
           <input id="collect-behavior-custom" type="text" class="mt-8" placeholder="输入自定义行为名称（如 Fighting）" hidden aria-label="自定义行为名称">
+        </div>
+
+        <div id="collect-dual-label-section" class="form-section dual-label-section" hidden>
+          <div class="section-label-row">
+            <h3>采集社交双标签区分</h3>
+            <span id="collect-dual-label-badge" class="status-badge dual-label-badge"></span>
+          </div>
+          <div id="collect-dual-label-chips" class="chip-grid" role="group" aria-label="采集双标签区分"></div>
+          <p class="helper-text">明确区分纯一起 vs 一起+鼻头/鼻尾接触，以及纯接触 vs 一起中的接触。</p>
         </div>
 
         <div class="form-section">
@@ -491,6 +527,10 @@
         </div>
 
         <div class="form-section options-stack">
+          <label id="collect-replace-source-row" class="checkbox-line" hidden>
+            <input id="collect-replace-source" type="checkbox">
+            <span><strong>裁剪后直接替换原视频</strong>（保留当前修改后的鼠 ID，原文件自动备份）</span>
+          </label>
           <label class="checkbox-line">
             <input id="collect-include-overlay" type="checkbox" checked>
             <span>导出目标高亮视频 (<code>clip_overlay.mp4</code>)</span>

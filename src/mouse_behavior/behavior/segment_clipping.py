@@ -25,6 +25,8 @@ from mouse_behavior.behavior.hierarchy_schema import (
     LAYER_GROUP,
     LAYER_INDIVIDUAL,
     LAYER_SOCIAL,
+    TOGETHER_CONTACT_DUAL_BEHAVIORS,
+    are_social_behaviors_cooccurring_allowed,
     behavior_layer,
     canonicalize_hierarchy_behavior,
 )
@@ -67,6 +69,7 @@ from mouse_behavior.behavior.segment_clipping_social import (
     refine_attack_segments,
     refine_chasing_segments,
     refine_contact_and_together_segments,
+    sync_together_contact_dual_labels,
 )
 from mouse_behavior.evaluation.exported_dataset_models import HeuristicParameters
 
@@ -648,6 +651,7 @@ def project_top_layer_clip_segments(
     binding: Mapping[str, Any] | None = None,
     enforce_duration: bool = True,
     enforce_max_duration: bool = True,
+    allow_together_contact_cooccurrence: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Project 3-layer behavior events into top-layer-only presentation clip segments.
 
@@ -727,6 +731,7 @@ def project_top_layer_clip_segments(
     projected_by_index: dict[int, list[dict[str, Any]]] = {idx: [] for idx in range(len(indexed))}
     group_covered: dict[int, list[tuple[int, int]]] = {}
     social_covered: dict[int, list[tuple[int, int]]] = {}
+    social_covered_typed: dict[int, list[tuple[int, int, str, tuple[int, ...]]]] = {}
     individual_covered: dict[int, list[tuple[int, int]]] = {}
 
     audit: dict[str, Any] = {
@@ -817,19 +822,31 @@ def project_top_layer_clip_segments(
         if item[2] == LAYER_SOCIAL:
             social_by_rank.setdefault(INTRA_LAYER_PRIORITY_RANK.get(item[3], 99), []).append(item)
     for rank in sorted(social_by_rank):
-        rank_claims_social: list[tuple[list[int], int, int]] = []
-        for idx, ev, _, _ in sorted(social_by_rank[rank], key=_intra_sort_key):
+        rank_claims_social: list[tuple[list[int], int, int, str, tuple[int, ...]]] = []
+        for idx, ev, _, can_beh in sorted(social_by_rank[rank], key=_intra_sort_key):
             s, e = int(ev["start_frame"]), int(ev["end_frame"])
             mids = _projection_participant_ids(ev)
+            pair_key = tuple(sorted(mids))
             group_blocked = (
                 _intersect_half_open_interval_lists([group_covered.get(mid, ()) for mid in mids])
                 if mids
                 else []
             )
+            per_mouse_blocked: list[list[tuple[int, int]]] = []
+            for mid in mids:
+                mouse_ivs = list(group_covered.get(mid, ()))
+                for cs, ce, other_beh, other_pair in social_covered_typed.get(mid, ()):
+                    if (
+                        allow_together_contact_cooccurrence
+                        and len(pair_key) == 2
+                        and pair_key == other_pair
+                        and are_social_behaviors_cooccurring_allowed(can_beh, other_beh)
+                    ):
+                        continue
+                    mouse_ivs.append((cs, ce))
+                per_mouse_blocked.append(mouse_ivs)
             blocked = (
-                _intersect_half_open_interval_lists(
-                    [(*group_covered.get(mid, ()), *social_covered.get(mid, ())) for mid in mids]
-                )
+                _intersect_half_open_interval_lists(per_mouse_blocked)
                 if mids
                 else []
             )
@@ -844,7 +861,7 @@ def project_top_layer_clip_segments(
                 continue
             if pieces == [(s, e)]:
                 projected_by_index[idx].append(ev)
-                rank_claims_social.append((mids, s, e))
+                rank_claims_social.append((mids, s, e, can_beh, pair_key))
                 audit["retained_social"] += 1
                 if _is_cross_boundary_social(mids, s, e):
                     audit["retained_cross_boundary_social"] += 1
@@ -863,7 +880,7 @@ def project_top_layer_clip_segments(
                     continue
                 if _duration_qualifies(frag):
                     projected_by_index[idx].append(frag)
-                    rank_claims_social.append((mids, ps, pe))
+                    rank_claims_social.append((mids, ps, pe, can_beh, pair_key))
                     audit["retained_social"] += 1
                     if _is_cross_boundary_social(mids, ps, pe):
                         audit["retained_cross_boundary_social"] += 1
@@ -872,9 +889,10 @@ def project_top_layer_clip_segments(
                     audit["dropped_short_residuals_after_projection"] += 1
             if not kept_any:
                 audit["suppressed_events"] += 1
-        for mids, cs, ce in rank_claims_social:
+        for mids, cs, ce, can_beh, pair_key in rank_claims_social:
             for mid in mids:
                 social_covered.setdefault(mid, []).append((cs, ce))
+                social_covered_typed.setdefault(mid, []).append((cs, ce, can_beh, pair_key))
 
     # Pass 3: Layer 3 (individual) masked by Layer 1 (group) + surviving Layer 2 (social)
     # + strictly higher-priority Layer 3 individual behaviors per mouse.
@@ -934,6 +952,12 @@ def project_top_layer_clip_segments(
                 individual_covered.setdefault(mid, []).append((cs, ce))
 
     output = [ev for idx in range(len(indexed)) for ev in projected_by_index[idx]]
+    if allow_together_contact_cooccurrence and any(
+        canonicalize_hierarchy_behavior(str(ev.get("canonical_behavior") or ev.get("behavior") or ""))
+        in TOGETHER_CONTACT_DUAL_BEHAVIORS
+        for ev in output
+    ):
+        sync_together_contact_dual_labels(output)
     audit["output_count"] = len(output)
     return output, audit
 

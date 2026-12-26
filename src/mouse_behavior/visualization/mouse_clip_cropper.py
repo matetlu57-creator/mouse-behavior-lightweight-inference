@@ -26,6 +26,12 @@ from urllib.parse import quote
 import cv2
 import numpy as np
 
+from mouse_behavior.behavior.hierarchy_schema import (
+    TOGETHER_CONTACT_DUAL_BEHAVIORS,
+    canonicalize_hierarchy_behavior,
+    classify_social_dual_state,
+    normalize_dual_labels,
+)
 from mouse_behavior.evaluation.review_transaction import safe_path, write_json
 from mouse_behavior.visualization.clip_overlay_renderer import (
     _draw_detection_boxes,
@@ -221,6 +227,7 @@ def _draw_collection_overlay(
     detections: Sequence[Mapping[str, Any]],
     target_ids: set[int],
     roles_map: Mapping[str, Sequence[int]],
+    dual_label_display: str | None = None,
 ) -> np.ndarray:
     """Draw measured detection boxes, target highlights, and concise HUD banner."""
     h, w = frame.shape[:2]
@@ -235,7 +242,8 @@ def _draw_collection_overlay(
     status_tag = "ACTIVE" if in_active_behavior else "CONTEXT PADDING"
     status_color = (80, 235, 130) if in_active_behavior else (80, 195, 255)
     targets_str = ",".join(str(t) for t in sorted(target_ids)) if target_ids else "-"
-    l1 = f"MANUAL COLLECTION: {behavior} [{status_tag}]  |  Targets: [{targets_str}]"
+    display_beh = dual_label_display or behavior
+    l1 = f"MANUAL COLLECTION: {display_beh} [{status_tag}]  |  Targets: [{targets_str}]"
     cv2.putText(
         frame,
         l1,
@@ -361,6 +369,9 @@ def _encode_segment_h264(
                 overlay_spec["roles_map"] if overlay_spec is not None else {}
             )
             behavior: str = overlay_spec["behavior"] if overlay_spec is not None else ""
+            dual_label_display: str | None = (
+                overlay_spec.get("dual_label_display") if overlay_spec is not None else None
+            )
             active_start: int = overlay_spec["active_start"] if overlay_spec is not None else clip_start
             active_end: int = overlay_spec["active_end"] if overlay_spec is not None else clip_end
 
@@ -393,6 +404,7 @@ def _encode_segment_h264(
                         detections=tracks_by_frame.get(cur, ()),
                         target_ids=target_ids,
                         roles_map=roles_map,
+                        dual_label_display=dual_label_display,
                     )
                 process.stdin.write(frame.tobytes())
                 written += 1
@@ -493,11 +505,12 @@ def _build_collection_metadata(
 
     old_source = src_meta.get("source") if isinstance(src_meta.get("source"), Mapping) else {}
     old_clip_src = old_source.get("clip") if isinstance(old_source.get("clip"), Mapping) else {}
-    base_origin = (
-        int(old_clip_src["start_frame"])
-        if _is_strict_int(old_clip_src.get("start_frame"))
-        else 0
-    )
+    if _is_strict_int(old_clip_src.get("start_frame")):
+        base_origin = int(old_clip_src["start_frame"])
+    elif _is_strict_int(old_source.get("start_frame")):
+        base_origin = int(old_source["start_frame"])
+    else:
+        base_origin = 0
     orig_clip_start = base_origin + clip_start
     orig_clip_end = base_origin + clip_end - 1
     orig_ann_start = base_origin + start_frame
@@ -548,6 +561,15 @@ def _build_collection_metadata(
     }
     if isinstance(src_meta.get("distance_scale"), Mapping):
         metadata["distance_scale"] = copy.deepcopy(dict(src_meta["distance_scale"]))
+
+    src_prov = src_meta.get("provenance") if isinstance(src_meta.get("provenance"), Mapping) else {}
+    preserved_prov = {
+        key: copy.deepcopy(src_prov[key])
+        for key in ("trajectory_source", "identity_tracks_sha256", "session_manifest_sha256", "track_id_to_animal_id")
+        if key in src_prov
+    }
+    if preserved_prov:
+        metadata["provenance"] = preserved_prov
 
     metadata["manual_collection"] = {
         "export_id": export_id,
@@ -604,9 +626,49 @@ def export_collected_clip(
         behavior = str(raw_behavior).strip()
     safe_behavior = sanitize_dir_segment(behavior)
 
+    raw_co = request.get("cooccurring_behaviors")
+    if raw_co is None and "secondary_behaviors" in request:
+        raw_co = request.get("secondary_behaviors")
+    dual_info: dict[str, Any] | None = None
+    if raw_co is not None:
+        if not isinstance(raw_co, list) or not all(isinstance(x, str) for x in raw_co):
+            raise ValueError("cooccurring_behaviors must be null or a list of strings")
+        co_canonical = normalize_dual_labels(behavior, raw_co, strict=True)
+        dual_info = classify_social_dual_state(behavior, co_canonical)
+    elif canonicalize_hierarchy_behavior(behavior) in TOGETHER_CONTACT_DUAL_BEHAVIORS:
+        inherited_co: list[str] = []
+        try:
+            rev_entry = store.load_reviews().get("reviews", {}).get(clip_uid)
+            if isinstance(rev_entry, Mapping) and isinstance(rev_entry.get("cooccurring_behaviors"), list):
+                inherited_co = normalize_dual_labels(behavior, rev_entry["cooccurring_behaviors"], strict=False)
+        except Exception:
+            inherited_co = []
+        if not inherited_co:
+            try:
+                src_ann_tmp, _ = store.read_clip_json_files(clip_uid)
+                if isinstance(src_ann_tmp, Mapping):
+                    raw_src_co = (
+                        src_ann_tmp.get("cooccurring_canonical_behaviors")
+                        or src_ann_tmp.get("cooccurring_behaviors")
+                        or ()
+                    )
+                    if isinstance(raw_src_co, list):
+                        inherited_co = normalize_dual_labels(behavior, raw_src_co, strict=False)
+            except Exception:
+                inherited_co = []
+        dual_info = classify_social_dual_state(behavior, inherited_co)
+
     raw_mouse_ids = request.get("mouse_ids")
     if raw_mouse_ids is None:
-        mouse_ids = list(rec["target_mouse_ids"])
+        # Preserve any previously saved corrected_mouse_ids from review state when cropping
+        saved_mids: list[int] | None = None
+        try:
+            rev_entry = store.load_reviews().get("reviews", {}).get(clip_uid)
+            if isinstance(rev_entry, Mapping) and isinstance(rev_entry.get("corrected_mouse_ids"), list):
+                saved_mids = [int(m) for m in rev_entry["corrected_mouse_ids"] if _is_strict_int(m)]
+        except Exception:
+            saved_mids = None
+        mouse_ids = saved_mids if saved_mids is not None else list(rec["target_mouse_ids"])
     else:
         if not isinstance(raw_mouse_ids, list) or not all(_is_strict_int(m) for m in raw_mouse_ids):
             raise ValueError("mouse_ids must be a list of integers")
@@ -623,7 +685,10 @@ def export_collected_clip(
         raise ValueError(f"padding_frames must be an integer in [0, {_MAX_PADDING_FRAMES}]")
 
     include_overlay = bool(request.get("include_overlay", True))
-    overwrite = bool(request.get("overwrite", False))
+    replace_source = bool(request.get("replace_source", False))
+    if replace_source and not store.allow_in_place:
+        raise ValueError("in-place clip replacement is disabled (start server with --allow-in-place)")
+    overwrite = bool(request.get("overwrite", False)) or replace_source
 
     confidence = request.get("confidence", "certain")
     if not isinstance(confidence, str) or not confidence.strip():
@@ -708,6 +773,7 @@ def export_collected_clip(
                     "target_ids": set(mouse_ids),
                     "roles_map": roles_map,
                     "behavior": behavior,
+                    "dual_label_display": dual_info["dual_label_display"] if dual_info else None,
                     "active_start": start_frame,
                     "active_end": end_frame,
                 },
@@ -716,6 +782,28 @@ def export_collected_clip(
 
         rebased_tracks = _build_rebased_tracks(source_frames, clip_start, clip_end, fps)
         write_json(stage_dir / "tracks.json", rebased_tracks)
+
+        animal_id_map: dict[int, str] = {}
+        src_prov = source_metadata.get("provenance") if isinstance(source_metadata, Mapping) else None
+        if isinstance(src_prov, Mapping) and isinstance(src_prov.get("track_id_to_animal_id"), Mapping):
+            for k, v in src_prov["track_id_to_animal_id"].items():
+                if isinstance(v, str) and v.strip():
+                    try:
+                        animal_id_map[int(k)] = v.strip()
+                    except (TypeError, ValueError):
+                        pass
+        for row in source_frames:
+            for det in row.get("detections", ()):
+                tid = det.get("track_id")
+                aid = det.get("animal_id")
+                if _is_strict_int(tid) and isinstance(aid, str) and aid.strip():
+                    animal_id_map.setdefault(int(tid), aid.strip())
+
+        if animal_id_map:
+            for part in participants:
+                p_aids = [animal_id_map[int(t)] for t in part.get("track_ids", []) if int(t) in animal_id_map]
+                if p_aids:
+                    part["animal_ids"] = p_aids
 
         annotation_payload: dict[str, Any] = {
             "behavior": behavior,
@@ -743,6 +831,20 @@ def export_collected_clip(
                 "created_at": created_at,
             },
         }
+        mapped_mouse_aids = [animal_id_map[mid] for mid in mouse_ids if mid in animal_id_map]
+        if mapped_mouse_aids:
+            annotation_payload["animal_ids"] = mapped_mouse_aids
+            annotation_payload["identity_semantics"] = "ntrack_sam_rfid_animal_id"
+            if len(participants) >= 2:
+                init_tids = participants[0].get("track_ids", [])
+                tgt_tids = participants[1].get("track_ids", [])
+                if init_tids and int(init_tids[0]) in animal_id_map:
+                    annotation_payload["actor_animal_id"] = animal_id_map[int(init_tids[0])]
+                if tgt_tids and int(tgt_tids[0]) in animal_id_map:
+                    annotation_payload["target_animal_id"] = animal_id_map[int(tgt_tids[0])]
+        if dual_info is not None:
+            annotation_payload.update(dual_info)
+            annotation_payload["dual_label_source"] = "human_review" if raw_co is not None else "inherited"
         write_json(stage_dir / "annotation.json", annotation_payload)
 
         metadata_payload = _build_collection_metadata(
@@ -759,6 +861,16 @@ def export_collected_clip(
             created_at=created_at,
         )
         write_json(stage_dir / "metadata.json", metadata_payload)
+
+        in_place_info: dict[str, Any] | None = None
+        if replace_source:
+            in_place_info = store.replace_clip_in_place_from_stage(
+                clip_uid,
+                stage_dir,
+                verification=verification,
+                annotation_payload=annotation_payload,
+                metadata_payload=metadata_payload,
+            )
 
         with _EXPORT_DIR_LOCK:
             backup_dir: Path | None = None
@@ -816,6 +928,20 @@ def export_collected_clip(
         ),
         "note": note,
         "created_at": created_at,
+        **(
+            {
+                "social_dual_state": dual_info["social_dual_state"],
+                "dual_labels": dual_info["dual_labels"],
+                "dual_label_display": dual_info["dual_label_display"],
+                "dual_label_display_zh": dual_info["dual_label_display_zh"],
+                "cooccurring_behaviors": dual_info["cooccurring_behaviors"],
+                "cooccurring_canonical_behaviors": dual_info["cooccurring_canonical_behaviors"],
+            }
+            if dual_info is not None
+            else {}
+        ),
+        "replaced_source": bool(in_place_info is not None),
+        **({"backup_dir": in_place_info["backup_dir"], "updated_clip": in_place_info} if in_place_info is not None else {}),
     }
     store.record_collection(collection_record)
     return collection_record

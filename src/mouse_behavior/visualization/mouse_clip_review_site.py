@@ -12,6 +12,7 @@ import re
 import secrets
 import socket
 import sys
+from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -156,12 +157,21 @@ def create_mouse_clip_review_server(
     host: str = "127.0.0.1",
     port: int = DEFAULT_PORT,
     assets_dir: Path = ASSETS_DIR,
+    allow_in_place: bool = False,
+    behaviors: Sequence[str] | None = None,
+    clip_uids: Sequence[str] | None = None,
 ) -> ExclusiveThreadingHTTPServer:
     """Create the loopback HTTP server for behavior review & clip collection."""
     if host not in _ALLOWED_BIND_HOSTS:
         raise ValueError(f"server only binds to loopback hosts {sorted(_ALLOWED_BIND_HOSTS)}, got {host!r}")
 
-    store = MouseClipReviewStore(source_dir=source_dir, output_dir=output_dir)
+    store = MouseClipReviewStore(
+        source_dir=source_dir,
+        output_dir=output_dir,
+        allow_in_place=allow_in_place,
+        behaviors=behaviors,
+        clip_uids=clip_uids,
+    )
     batch_manager = BatchCollectionManager(store=store)
     session_token = secrets.token_urlsafe(32)
     resolved_assets = Path(assets_dir).resolve()
@@ -367,7 +377,10 @@ def create_mouse_clip_review_server(
                             "source_dir": str(store.source_dir),
                             "output_dir": str(store.output_dir),
                             "source_exists": store.source_dir.is_dir(),
-                            "read_only_source": True,
+                            "read_only_source": not store.allow_in_place,
+                            "allow_in_place": store.allow_in_place,
+                            "allowed_behaviors": sorted(store.allowed_behaviors) if store.allowed_behaviors else None,
+                            "allowed_clip_uids_count": len(store.allowed_clip_uids) if store.allowed_clip_uids else None,
                             "ffmpeg_available": is_ffmpeg_available(),
                             "session_token": session_token,
                         },

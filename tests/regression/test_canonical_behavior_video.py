@@ -701,15 +701,21 @@ def test_clips_reuses_verified_full_four_files_without_rendering_again(completed
     assert result["clip_count"] == result["clip_top_layer_projection"]["output_count"] > 0
     assert result["clip_count"] < receipt["event_count"]
     assert len(list((output / "full").iterdir())) == 4
-    rows = json.loads((output / "manifest.json").read_text())["clips"]
+    rows = json.loads((output / "manifest.json").read_text(encoding="utf-8"))["clips"]
     assert {(row["canonical_behavior"], tuple(row["mouse_ids"])) for row in rows} == {
         ("nose_head_contact", (1, 99)),
+        ("together", (1, 99)),
         ("stationary", (1000,)),
     }
     hier_doc = json.loads((output / "hierarchical_events.json").read_text(encoding="utf-8"))
-    assert len(hier_doc["layers"]["social"]) == 1
+    assert len(hier_doc["layers"]["social"]) == 2
+    assert len(hier_doc["cooccurring_social_links"]) == 1
+    assert {ev["social_dual_state"] for ev in hier_doc["layers"]["social"]} == {
+        "nose_head_contact_with_together",
+        "together_with_nose_head_contact",
+    }
     assert len(hier_doc["layers"]["individual"]) == 3
-    metadata = json.loads((Path(rows[0]["path"]) / "metadata.json").read_text())
+    metadata = json.loads((Path(rows[0]["path"]) / "metadata.json").read_text(encoding="utf-8"))
     qualification = metadata["provenance"]["event_qualification"]
     assert qualification["export_unit"] == "standalone_candidate_process_interval"
     assert qualification["standalone_duration_qualification"]["ok"] is True
